@@ -461,6 +461,9 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if !ok || ev.SessionID == "" {
 				return
 			}
+			if ev.Response == "" {
+				ev.Response = rec.Response // read from the transcript (see agent.TurnResponse)
+			}
 			if ev.Name == "UserPromptSubmit" && agent.IsSuggestionPrompt(ag.Name, ev.TranscriptPath, ev.Prompt) {
 				return // raw log from an older hook
 			}
