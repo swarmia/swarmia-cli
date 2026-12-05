@@ -8,6 +8,8 @@ This is a public, open-source repository. Never include customer names, customer
 
 ## Commands
 
+The Go version is pinned in `go.mod` only; `mise.toml` reads it from there. Change it in `go.mod`.
+
 - `make build` — build `./swarmia-cli`
 - `make test` — run unit tests (`go test ./...`); single test: `go test ./internal/attribution -run TestName`
 - `make vet` — `go vet`, including the `e2e`-tagged package

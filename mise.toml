@@ -1,0 +1,6 @@
+# hard: oldest release that reads an exact go line in go.mod.
+min_version = { hard = "2026.10.9" }
+
+[settings]
+# Read Go from go.mod, which CI also uses, without duplicating the pin.
+idiomatic_version_file_enable_tools = ["go"]

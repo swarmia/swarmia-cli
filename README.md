@@ -433,6 +433,10 @@ itself or checks for updates. The contract is
 
 ## Development
 
+The Go version is pinned in `go.mod`. With [mise](https://mise.jdx.dev),
+`mise install` provides it (see `mise.toml`); without it, `go` downloads the
+pinned toolchain itself.
+
 ```sh
 make build         # compile ./swarmia-cli
 make test          # unit tests, golden cases and fuzzers (with CI thresholds)
