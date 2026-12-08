@@ -342,7 +342,8 @@ func TestLogHookSkipsReadOnlyShellCommands(t *testing.T) {
 }
 
 // Session end, or a log past the size threshold, starts a background fold;
-// only session end's waits for a run in progress.
+// only session end's waits for a run in progress. A large log starts one at
+// most every largeLogInterval.
 func TestLogHookStartsBackgroundProcess(t *testing.T) {
 	var started []string
 	var waits []bool
@@ -379,6 +380,26 @@ func TestLogHookStartsBackgroundProcess(t *testing.T) {
 	}
 	if !waits[0] || waits[1] {
 		t.Errorf("waits = %v, want session end's run to wait and the large log's not to", waits)
+	}
+
+	// The log is still large, as if that run failed: no new run until
+	// largeLogInterval has passed.
+	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"s"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(started) != 2 {
+		t.Fatalf("a large log started runs back to back: %v", started)
+	}
+	stamp := filepath.Join(filepath.Dir(path), largeLogProcessStamp)
+	past := time.Now().Add(-largeLogInterval - time.Minute)
+	if err := os.Chtimes(stamp, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"s"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(started) != 3 {
+		t.Errorf("a large log didn't start a run after the interval: %v", started)
 	}
 }
 

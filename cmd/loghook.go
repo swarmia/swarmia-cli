@@ -307,33 +307,41 @@ func snapshotMarker(err error) string {
 }
 
 // shouldProcess decides when to fold the log in the background: when a session
-// ends, whenever the log has grown large, and at the end of a turn once a
+// ends, when the log has grown large (at most every largeLogInterval, in case
+// runs keep failing before they empty it), and at the end of a turn once a
 // resend interval has passed, so a session that never ends (a remote-control
 // session in a container that is killed) is still delivered while it runs.
 func shouldProcess(ev agent.Event, logPath string) bool {
 	if ev.Name == "SessionEnd" {
 		return true
 	}
-	if fi, err := os.Stat(logPath); err == nil && fi.Size() >= backgroundLogSize {
+	stateDir, now := filepath.Dir(logPath), time.Now()
+	if fi, err := os.Stat(logPath); err == nil && fi.Size() >= backgroundLogSize &&
+		processDue(stateDir, largeLogProcessStamp, largeLogInterval, now) {
 		return true
 	}
-	return ev.Name == "Stop" && periodicProcessDue(filepath.Dir(logPath), time.Now())
+	return ev.Name == "Stop" && processDue(stateDir, periodicProcessStamp, deliver.MinResendInterval, now)
 }
 
-// periodicProcessStamp is touched in the state directory whenever a turn end
-// starts a periodic run, so concurrent sessions share one interval.
-const periodicProcessStamp = "periodic-process"
+// Stamps touched in the state directory when a run starts for a large log or
+// at a turn end, so concurrent sessions share one interval.
+const (
+	largeLogProcessStamp = "large-log-process"
+	periodicProcessStamp = "periodic-process"
+)
 
-// periodicProcessDue reports whether MinResendInterval has passed since the
-// last periodic run (or there was none), and if so restarts the interval.
-func periodicProcessDue(stateDir string, now time.Time) bool {
-	stamp := filepath.Join(stateDir, periodicProcessStamp)
-	fi, err := os.Stat(stamp)
-	if err == nil && now.Sub(fi.ModTime()) < deliver.MinResendInterval {
+const largeLogInterval = 5 * time.Minute
+
+// processDue reports whether interval has passed since stamp was last touched
+// (or it never was), and if so touches it.
+func processDue(stateDir, stamp string, interval time.Duration, now time.Time) bool {
+	path := filepath.Join(stateDir, stamp)
+	fi, err := os.Stat(path)
+	if err == nil && now.Sub(fi.ModTime()) < interval {
 		return false
 	}
-	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		return false
 	}
-	return os.Chtimes(stamp, now, now) == nil
+	return os.Chtimes(path, now, now) == nil
 }
