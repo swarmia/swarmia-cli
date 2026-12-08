@@ -340,6 +340,9 @@ If the command leaves such an operation stopped without naming the commit it
 applies (a rebase at a `break`), nothing is recorded: the record is marked
 `snapshot: git-operation`. Files over 1 MB and binary files are skipped; human
 edits saved while a command runs are indistinguishable from the command's.
+A worktree outside the directory the agent was started in is snapshotted only
+if its own git config holds nothing beyond what `git clone` writes, since git
+can run commands named there (`snapshot: untrusted-worktree` otherwise).
 
 Commands that can only read (`grep`, `cat`, `sed -n 1,80p`, `git log`,
 `gh pr view`, …, recognized conservatively: no redirections to files, command

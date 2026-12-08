@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -34,6 +35,11 @@ const Budget = 500 * time.Millisecond
 
 // ErrBudget means a snapshot ran out of its Budget.
 var ErrBudget = errors.New("snapshot exceeded its time budget")
+
+// ErrUntrustedWorktree means a worktree outside the user's project has git
+// config beyond what cloning writes, which could make git run commands: it may
+// be one the agent merely read a file in, such as an extracted archive.
+var ErrUntrustedWorktree = errors.New("worktree outside the project has git config of its own")
 
 // ErrUnknownSource means the command left a git operation stopped part way
 // without saying which commit it is applying, so the worktree holds content
@@ -71,9 +77,12 @@ type Change struct {
 	Hunks []attribution.Hunk
 }
 
-// Store keeps pending snapshots and file contents under Dir.
+// Store keeps pending snapshots and file contents under Dir. Worktrees in
+// Project, the directory the agent was started in, are trusted to run git in;
+// others only if their config is plain (see trust).
 type Store struct {
-	Dir string
+	Dir     string
+	Project string
 }
 
 // pendingPath is where a command's Pending waits. The ".repos" suffix keeps
@@ -92,6 +101,9 @@ func (s Store) lastPath(root string) string {
 
 // Take snapshots the worktree's dirty files.
 func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
+	if err := s.trust(ctx, repo.Root); err != nil {
+		return Snapshot{}, err
+	}
 	st, err := repo.ReadState()
 	if err != nil {
 		return Snapshot{}, err
@@ -184,6 +196,9 @@ func (s Store) Load(id string) (Pending, bool) {
 // such an operation stopped without saying which commit it applies, nothing
 // is recorded (ErrUnknownSource): a gap beats crediting someone else's lines.
 func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]Change, error) {
+	if err := s.trust(ctx, repo.Root); err != nil {
+		return nil, err
+	}
 	st, err := repo.ReadState()
 	if err != nil {
 		return nil, err
@@ -419,3 +434,37 @@ func sortedKeys(m map[string]bool) []string {
 	sort.Strings(keys)
 	return keys
 }
+
+// trust returns nil if git may run in the worktree at root. One in the project
+// may: the user started the agent there. Any other may only if its own config
+// (includes followed) sets nothing beyond what git init and clone write, since
+// git status can run commands named there (core.fsmonitor, filter drivers, a
+// promisor remote's fetch); git config itself runs none.
+func (s Store) trust(ctx context.Context, root string) error {
+	if s.Project != "" {
+		if rel, err := filepath.Rel(s.Project, root); err == nil && filepath.IsLocal(rel) {
+			return nil
+		}
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", root, "config", "--local", "--includes", "--list",
+		"-z").Output()
+	if ctx.Err() != nil {
+		return ErrBudget
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		key, _, _ := strings.Cut(entry, "\n")
+		if entry != "" && !plainConfig.MatchString(key) {
+			return ErrUntrustedWorktree
+		}
+	}
+	return nil
+}
+
+// plainConfig matches the config keys git init and clone write, and others
+// that never make git run a command.
+var plainConfig = regexp.MustCompile(`^(` +
+	`core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol)|` +
+	`remote\..+\.(url|fetch|pushurl)|branch\..+\.(remote|merge|rebase)|user\.(name|email))$`)
