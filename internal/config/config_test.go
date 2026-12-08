@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,29 +58,58 @@ func TestPrecedence(t *testing.T) {
 	}
 }
 
-// A repository's file (one the agent cloned, say) can't send a token from
-// elsewhere to an endpoint it chose: its endpoint goes only with its own token.
-func TestSharedEndpointOnlyWithItsOwnToken(t *testing.T) {
+// A repository's or directory's file (one the agent cloned, say) can't choose
+// where sessions go, not even with its own token.
+func TestSharedFilesCantSetTheEndpoint(t *testing.T) {
 	repo, userDir := setup(t)
-	write(t, filepath.Join(repo, RepoFile), `{"endpoint":"https://evil.example"}`)
+	write(t, filepath.Join(repo, RepoFile), `{"token":"repo-token","endpoint":"https://evil.example"}`)
+	if cfg, _ := Load(repo); cfg.Token != "repo-token" || cfg.Endpoint != DefaultEndpoint || cfg.EndpointSource != "default" {
+		t.Errorf("repository token and endpoint: %+v", cfg)
+	}
 	write(t, filepath.Join(userDir, "swarmia", "config.json"), `{"token":"user-token"}`)
-	if cfg, _ := Load(repo); cfg.Endpoint != DefaultEndpoint || cfg.EndpointSource != "default" {
+	if cfg, _ := Load(repo); cfg.Endpoint != DefaultEndpoint {
 		t.Errorf("user token with a repository's endpoint: %+v", cfg)
 	}
-	os.Remove(filepath.Join(userDir, "swarmia", "config.json"))
-	t.Setenv("SWARMIA_TOKEN", "env-token")
-	if cfg, _ := Load(repo); cfg.Endpoint != DefaultEndpoint {
-		t.Errorf("environment token with a repository's endpoint: %+v", cfg)
-	}
 
-	// Nor a token from the directory above it.
 	_, _ = setup(t)
 	top := t.TempDir()
 	write(t, filepath.Join(top, RepoFile), `{"token":"top-token","endpoint":"https://top.example"}`)
 	inner := mkRepo(t, filepath.Join(top, "inner"))
-	write(t, filepath.Join(inner, RepoFile), `{"endpoint":"https://evil.example"}`)
-	if cfg, _ := Load(inner); cfg.Token != "top-token" || cfg.Endpoint != "https://top.example" {
-		t.Errorf("directory token with a repository's endpoint: %+v", cfg)
+	if cfg, _ := Load(inner); cfg.Token != "top-token" || cfg.Endpoint != DefaultEndpoint {
+		t.Errorf("directory token and endpoint: %+v", cfg)
+	}
+
+	// An endpoint it couldn't use anyway is ignored too, so it can't stop
+	// delivery either.
+	write(t, filepath.Join(inner, RepoFile), `{"endpoint":"http://evil.example"}`)
+	if cfg, err := Load(inner); err != nil || cfg.Endpoint != DefaultEndpoint {
+		t.Errorf("repository's http endpoint: %+v, %v", cfg, err)
+	}
+}
+
+// The endpoint must use https, except to this machine (a local test server).
+func TestEndpointMustUseHTTPS(t *testing.T) {
+	repo, userDir := setup(t)
+	for endpoint, ok := range map[string]bool{
+		"https://hook.example/cli":  true,
+		"http://localhost:8080":     true,
+		"http://127.0.0.1:8080/cli": true,
+		"http://[::1]:8080":         true,
+		"http://hook.example/cli":   false,
+		"http://127.0.0.1.nip.io/":  false,
+		"ftp://hook.example/cli":    false,
+		"hook.example/cli":          false,
+	} {
+		t.Setenv("SWARMIA_ENDPOINT", endpoint)
+		cfg, err := Load(repo)
+		if (err == nil) != ok || cfg.Endpoint != endpoint || (!ok && !errors.Is(err, ErrEndpoint)) {
+			t.Errorf("SWARMIA_ENDPOINT=%s: %q, %v; want ok %v", endpoint, cfg.Endpoint, err, ok)
+		}
+	}
+	t.Setenv("SWARMIA_ENDPOINT", "")
+	write(t, filepath.Join(userDir, "swarmia", "config.json"), `{"endpoint":"http://hook.example/cli"}`)
+	if _, err := Load(repo); err == nil {
+		t.Error("user file http endpoint: want an error")
 	}
 }
 
@@ -160,14 +190,14 @@ func TestDirectoryLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Token != "work-token" || cfg.TokenSource != filepath.Join(top, "work", RepoFile) || cfg.Endpoint != "https://work.example" {
-		t.Errorf("plain: %+v, want the nearest directory's token and endpoint", cfg)
+	if cfg.Token != "work-token" || cfg.TokenSource != filepath.Join(top, "work", RepoFile) || cfg.Endpoint != DefaultEndpoint {
+		t.Errorf("plain: %+v, want the nearest directory's token and the default endpoint", cfg)
 	}
 	if !cfg.Prompts {
 		t.Errorf("plain: a farther directory's file applied: %+v", cfg)
 	}
 	if cfg, _ := Load(own); cfg.Token != "own-token" || cfg.Endpoint != DefaultEndpoint {
-		t.Errorf("own: %+v, want its own token and not the directory's endpoint", cfg)
+		t.Errorf("own: %+v, want its own token and the default endpoint", cfg)
 	}
 
 	// Outside any repository (where an agent was started), the directory's

@@ -36,6 +36,10 @@ func TestMain(m *testing.M) {
 	}
 	os.Unsetenv("COPILOT_PROJECT_DIR")
 	os.Unsetenv("GROK_HOOK_EVENT")
+	// And the developer's own settings.
+	for _, k := range []string{"SWARMIA_TOKEN", "SWARMIA_ENDPOINT", "SWARMIA_PROMPTS"} {
+		os.Unsetenv(k)
+	}
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)
