@@ -13,6 +13,7 @@ node_modules/
 
 # Personal, machine-specific Claude Code config
 .claude/settings.local.json
+CLAUDE.local.md
 
 # Go test / coverage artifacts
 *.out
