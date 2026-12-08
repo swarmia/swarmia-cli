@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -90,6 +91,52 @@ func TestLogHookToleratesFlagsFromOtherVersions(t *testing.T) {
 	}
 
 	run("--skip-if-project-hooks=maybe") // a known flag with a bad value
+}
+
+func TestLogHookRecoversFromPanic(t *testing.T) {
+	startBackgroundProcess = func(string, bool) { panic("boom") }
+	t.Setenv("SWARMIA_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+	t.Setenv("CLAUDE_PROJECT_DIR", t.TempDir())
+	t.Cleanup(func() {
+		startBackgroundProcess = func(string, bool) {}
+		rootCmd.SetArgs(nil)
+		rootCmd.SetIn(nil)
+	})
+	stdout, stderr := captureFile(t, &os.Stdout), captureFile(t, &os.Stderr)
+
+	rootCmd.SetArgs([]string{"log-hook"})
+	rootCmd.SetIn(strings.NewReader(`{"hook_event_name":"SessionEnd","session_id":"s"}`))
+	if err := rootCmd.Execute(); err != nil {
+		t.Errorf("log-hook: %v, want no error (exit 0)", err)
+	}
+	if out := stdout(); out != "" {
+		t.Errorf("stdout = %q, want nothing", out)
+	}
+	if got, want := stderr(), "swarmia-cli log-hook: panic: boom\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+// captureFile points *f at a pipe until the returned function is called, which
+// restores it and returns what was written.
+func captureFile(t *testing.T, f **os.File) func() string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := *f
+	*f = w
+	t.Cleanup(func() {
+		*f = orig
+		r.Close()
+	})
+	return func() string {
+		*f = orig
+		w.Close()
+		data, _ := io.ReadAll(r)
+		return string(data)
+	}
 }
 
 func TestCodexSuggestionSessions(t *testing.T) {
