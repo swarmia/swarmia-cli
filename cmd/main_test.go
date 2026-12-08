@@ -26,7 +26,9 @@ func TestMain(m *testing.M) {
 	} {
 		os.Setenv(k, v)
 	}
-	os.Unsetenv("CLAUDE_PROJECT_DIR")
+	for _, k := range []string{"CLAUDE_PROJECT_DIR", "SWARMIA_TOKEN", "SWARMIA_ENDPOINT", "SWARMIA_PROMPTS"} {
+		os.Unsetenv(k)
+	}
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

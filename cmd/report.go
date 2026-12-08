@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -68,7 +69,9 @@ func runReport(out io.Writer) error {
 		return err
 	}
 	cfg, err := config.Load(configDir(repo.Root))
-	if err != nil {
+	if errors.Is(err, config.ErrEndpoint) {
+		fmt.Fprintf(os.Stderr, "Warning: %v; nothing will be sent.\n", err)
+	} else if err != nil {
 		return err
 	}
 	var payloads []payload.Payload
