@@ -229,7 +229,8 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 //
 // Records a newer swarmia-cli wrote, in a format this one doesn't know, and
 // records of sessions stored in a newer format (newer, by id) stay in the log,
-// byte for byte, for a newer swarmia-cli to fold.
+// byte for byte, for a newer swarmia-cli to fold. So do all records of a
+// session in which a record panicked (see Fold).
 func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]bool, fallbackRoot string) (int, error) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -252,8 +253,13 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	if len(bytes.TrimSpace(data)) == 0 {
 		return 0, nil
 	}
+	type logLine struct {
+		line  []byte
+		id    string // its session's
+		newer bool   // for a newer swarmia-cli to fold
+	}
+	var all []logLine
 	var recs []events.Record
-	var kept []byte
 	touched := map[string]bool{}
 	for line := range bytes.Lines(data) {
 		rec, ok := events.Parse(line)
@@ -264,11 +270,9 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			SessionID string `json:"session_id"`
 		}
 		json.Unmarshal(rec.Event, &p)
-		if rec.Newer() || newer[p.SessionID] {
-			kept = append(kept, line...)
-			if !bytes.HasSuffix(line, []byte("\n")) {
-				kept = append(kept, '\n')
-			}
+		newerRec := rec.Newer() || newer[p.SessionID]
+		all = append(all, logLine{line, p.SessionID, newerRec})
+		if newerRec {
 			continue
 		}
 		recs = append(recs, rec)
@@ -279,7 +283,19 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	if len(recs) == 0 {
 		return 0, nil // nothing this version can fold; leave the log as it is
 	}
-	Fold(byID, recs, fallbackRoot)
+	failed := Fold(byID, recs, fallbackRoot)
+	var kept []byte
+	folded := 0
+	for _, l := range all {
+		if !l.newer && !failed[l.id] {
+			folded++
+			continue
+		}
+		kept = append(kept, l.line...)
+		if !bytes.HasSuffix(l.line, []byte("\n")) {
+			kept = append(kept, '\n')
+		}
+	}
 	var changed []*Session
 	for id := range touched {
 		if s, ok := byID[id]; ok && !s.isEmptyCodexSession() {
@@ -297,7 +313,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			return 0, err
 		}
 	}
-	return len(recs), nil
+	return folded, nil
 }
 
 func processLock(stateDir string, wait bool) (func(), error) {

@@ -236,7 +236,9 @@ func writeReportJSON(out io.Writer, sessions []*report.Session, cfg config.Confi
 	ctx := payloadContext(cfg)
 	payloads := []payload.Payload{}
 	for _, s := range sessions {
-		if p, ok := payload.Build(s, ctx); ok {
+		var p payload.Payload
+		var ok bool
+		if s.Try(report.FailedPayload, func() { p, ok = payload.Build(s, ctx) }) && ok {
 			payloads = append(payloads, p)
 		}
 	}

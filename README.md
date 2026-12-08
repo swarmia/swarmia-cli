@@ -394,6 +394,14 @@ and before `report`. A lock keeps it to one run at a time: the run at session en
 waits for one in progress, since that one may have read the log before the
 session's last events, and the others skip.
 
+If a step panics on a session, the step is skipped for that session, which is
+marked with a fixed code for the step (`panic_fold`, `panic_usage`,
+`panic_attribute` or `panic_payload`). The other sessions go through. If a
+record panics while folding, its session stays as it was and all of the
+session's new records stay in the log. A session whose payload can't be built
+isn't delivered. Every run tries the failed steps again. A panic while listing a
+repository's commits marks every session that edited in it.
+
 ### Attribution
 
 - **Candidate commits:** non-merge commits reachable from any ref, made after
