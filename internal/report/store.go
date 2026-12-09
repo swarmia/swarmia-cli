@@ -134,10 +134,15 @@ func (s *Session) isEmptyCodexSession() bool {
 // sessions whose last event is older than Retention. A recently resumed
 // session may go on, so retention uses EndedAt. Events received after
 // deletion would make a new session that the server takes for the whole of it.
+// A session marked FailedFold is kept: its newer events wait in the log.
 func (st *Store) Prune(sessions []*Session, now time.Time) ([]*Session, int) {
 	var kept []*Session
 	pruned := 0
 	for _, s := range sessions {
+		if slices.Contains(s.Failed, FailedFold) {
+			kept = append(kept, s)
+			continue
+		}
 		emptyCodex := s.isEmptyCodexSession()
 		if emptyCodex || now.Sub(s.EndedAt) > Retention {
 			path := st.path(s.ID)

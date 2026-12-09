@@ -413,6 +413,36 @@ func TestProcessPrunesOldSessions(t *testing.T) {
 	}
 }
 
+// A session whose new events failed to fold is kept past retention: its
+// stored state is from before those events, which wait in the log.
+func TestProcessKeepsSessionWhoseFoldFailedPastRetention(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	f.agentWrite(t0, "x.go", "func old() { return stale() }\n", nil)
+	writeLog(t, logPath, f.recs)
+	f.process(t, state, t0)
+
+	resumed := t0.Add(Retention + time.Hour)
+	f.recs = nil
+	f.log(resumed, map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "again"})
+	writeLog(t, logPath, f.recs)
+	stageHook = func(code string, s *Session, after bool) {
+		if code == FailedFold {
+			panic("bad data")
+		}
+	}
+	t.Cleanup(func() { stageHook = nil })
+	if res := f.process(t, state, resumed); res.Pruned != 0 || len(res.Sessions) != 1 || len(res.Sessions[0].Edits) != 1 {
+		t.Fatalf("after the panic: pruned=%d sessions=%d, want the stored session kept", res.Pruned, len(res.Sessions))
+	}
+
+	stageHook = nil
+	if s := f.process(t, state, resumed).Sessions[0]; len(s.Edits) != 1 || len(s.Turns) != 1 || s.Failed != nil {
+		t.Errorf("retry: edits=%d turns=%d failed=%v, want 1, 1, none", len(s.Edits), len(s.Turns), s.Failed)
+	}
+}
+
 func TestProcessDropsPreviouslyCapturedCodexSuggestions(t *testing.T) {
 	state := t.TempDir()
 	logPath := filepath.Join(state, "events.jsonl")
