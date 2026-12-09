@@ -71,6 +71,14 @@ func runReport(out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var payloads []payload.Payload
+	if reportJSON {
+		// Built before the sessions are saved, so a payload that panics is recorded.
+		opts.AfterAttribute = func(sessions []*report.Session) error {
+			payloads = buildPayloads(selectSessions(sessions), cfg)
+			return nil
+		}
+	}
 	res, err := report.Process(opts)
 	if err != nil {
 		return err
@@ -78,7 +86,9 @@ func runReport(out io.Writer) error {
 	sessions := selectSessions(res.Sessions)
 
 	if reportJSON {
-		return writeReportJSON(out, sessions, cfg)
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(payloads)
 	}
 	if len(sessions) == 0 {
 		fmt.Fprintf(out, "No agent sessions logged yet (%s).\n", opts.StateDir)
@@ -229,10 +239,10 @@ func classBreakdown(f report.File) string {
 	return "  (" + strings.Join(parts, ", ") + ")"
 }
 
-// writeReportJSON prints the payloads delivery would send for the sessions —
+// buildPayloads builds the payloads delivery would send for the sessions —
 // the same builder, with redaction, prompt opt-out and the pushed-only rule —
 // leaving out those in no repository Swarmia could know, as delivery does.
-func writeReportJSON(out io.Writer, sessions []*report.Session, cfg config.Config) error {
+func buildPayloads(sessions []*report.Session, cfg config.Config) []payload.Payload {
 	ctx := payloadContext(cfg)
 	payloads := []payload.Payload{}
 	for _, s := range sessions {
@@ -242,9 +252,7 @@ func writeReportJSON(out io.Writer, sessions []*report.Session, cfg config.Confi
 			payloads = append(payloads, p)
 		}
 	}
-	enc := json.NewEncoder(out)
-	enc.SetIndent("", "  ")
-	return enc.Encode(payloads)
+	return payloads
 }
 
 // payloadContext gathers what payloads need beyond the session itself, sent
