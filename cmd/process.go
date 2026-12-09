@@ -119,9 +119,13 @@ const runStartedStamp = "run-started"
 
 func markRunStarted(stateDir string, now time.Time) {
 	path := filepath.Join(stateDir, runStartedStamp)
-	if os.WriteFile(path, nil, 0o600) == nil {
-		os.Chtimes(path, now, now)
+	// No O_TRUNC: only the time matters, and the file may not be ours.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
 	}
+	f.Close()
+	os.Chtimes(path, now, now)
 }
 
 // sinceRunStarted is how long ago a process run last took the lock; a long

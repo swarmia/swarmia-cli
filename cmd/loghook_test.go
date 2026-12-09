@@ -438,3 +438,19 @@ func TestLogHookProcessesPeriodicallyAtTurnEnd(t *testing.T) {
 		t.Errorf("waits = %v, want turn-end runs to skip when one is in progress", waits)
 	}
 }
+
+func TestMarkRunStartedKeepsFileContents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, runStartedStamp)
+	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-time.Hour).Truncate(time.Second)
+	markRunStarted(dir, at)
+	if data, _ := os.ReadFile(path); string(data) != "data" {
+		t.Errorf("contents = %q, want them kept", data)
+	}
+	if since := sinceRunStarted(dir, at.Add(time.Minute)); since != time.Minute {
+		t.Errorf("since = %v, want 1m", since)
+	}
+}
