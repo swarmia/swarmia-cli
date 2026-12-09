@@ -483,10 +483,15 @@ func TestProcessWithoutWaitReportsBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unlock()
-	_, err = Process(ProcessOptions{LogPath: filepath.Join(state, "events.jsonl"), StateDir: state, Now: t0})
-	if !errors.Is(err, ErrBusy) {
-		t.Errorf("err = %v, want ErrBusy", err)
+	locked := 0
+	opts := ProcessOptions{LogPath: filepath.Join(state, "events.jsonl"), StateDir: state, Now: t0, Locked: func() { locked++ }}
+	_, err = Process(opts)
+	if !errors.Is(err, ErrBusy) || locked != 0 {
+		t.Errorf("err = %v, locked %d times; want ErrBusy, never", err, locked)
+	}
+	unlock()
+	if _, err := Process(opts); err != nil || locked != 1 {
+		t.Errorf("err = %v, locked %d times; want nil, once", err, locked)
 	}
 }
 

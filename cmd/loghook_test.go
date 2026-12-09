@@ -343,7 +343,8 @@ func TestLogHookSkipsReadOnlyShellCommands(t *testing.T) {
 
 // Session end, or a log past the size threshold, starts a background fold;
 // only session end's waits for a run in progress. A large log starts one at
-// most every largeLogInterval.
+// most every largeLogInterval after a run took the lock, and again at once if
+// the run it started didn't get the lock.
 func TestLogHookStartsBackgroundProcess(t *testing.T) {
 	var started []string
 	var waits []bool
@@ -353,18 +354,21 @@ func TestLogHookStartsBackgroundProcess(t *testing.T) {
 	}
 	t.Cleanup(func() { startBackgroundProcess = func(string, bool) {} })
 	path := filepath.Join(t.TempDir(), "events.jsonl")
+	stateDir := filepath.Dir(path)
 	t.Setenv("SWARMIA_LOG_FILE", path)
 	t.Setenv("CLAUDE_PROJECT_DIR", t.TempDir())
-	// A periodic run just happened, so the turn end below isn't due one.
-	if err := os.WriteFile(filepath.Join(filepath.Dir(path), periodicProcessStamp), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, ev := range []string{"Stop", "PreToolUse", "SessionEnd"} {
+	hook := func(ev string) {
+		t.Helper()
 		if err := runLogHook(strings.NewReader(`{"hook_event_name":"` + ev + `","session_id":"s"}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// A run just took the lock, so the turn end below isn't due one.
+	markRunStarted(stateDir, time.Now())
+
+	hook("Stop")
+	hook("PreToolUse")
+	hook("SessionEnd")
 	if len(started) != 1 || started[0] != path {
 		t.Fatalf("started = %v, want one run for SessionEnd", started)
 	}
@@ -372,9 +376,13 @@ func TestLogHookStartsBackgroundProcess(t *testing.T) {
 	if err := os.Truncate(path, backgroundLogSize); err != nil {
 		t.Fatal(err)
 	}
-	if err := runLogHook(strings.NewReader(`{"hook_event_name":"Stop","session_id":"s"}`)); err != nil {
-		t.Fatal(err)
+	hook("PreToolUse")
+	if len(started) != 1 {
+		t.Fatalf("a large log started a run right after another took the lock: %v", started)
 	}
+	past := time.Now().Add(-largeLogInterval - time.Minute)
+	markRunStarted(stateDir, past)
+	hook("PreToolUse")
 	if len(started) != 2 {
 		t.Fatalf("a large log didn't start a run: %v", started)
 	}
@@ -382,28 +390,15 @@ func TestLogHookStartsBackgroundProcess(t *testing.T) {
 		t.Errorf("waits = %v, want session end's run to wait and the large log's not to", waits)
 	}
 
-	// The log is still large, as if that run failed: no new run until
-	// largeLogInterval has passed.
-	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"s"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if len(started) != 2 {
-		t.Fatalf("a large log started runs back to back: %v", started)
-	}
-	stamp := filepath.Join(filepath.Dir(path), largeLogProcessStamp)
-	past := time.Now().Add(-largeLogInterval - time.Minute)
-	if err := os.Chtimes(stamp, past, past); err != nil {
-		t.Fatal(err)
-	}
-	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"s"}`)); err != nil {
-		t.Fatal(err)
-	}
+	// That run never took the lock (another held it), so the next event
+	// tries again.
+	hook("PreToolUse")
 	if len(started) != 3 {
-		t.Errorf("a large log didn't start a run after the interval: %v", started)
+		t.Errorf("a large log didn't retry after a run that skipped: %v", started)
 	}
 }
 
-// A turn end folds the log when no periodic run has happened within
+// A turn end folds the log when no run has taken the lock within
 // MinResendInterval, so a session that never ends is still delivered.
 func TestLogHookProcessesPeriodicallyAtTurnEnd(t *testing.T) {
 	var started []string
@@ -414,6 +409,7 @@ func TestLogHookProcessesPeriodicallyAtTurnEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { startBackgroundProcess = func(string, bool) {} })
 	path := filepath.Join(t.TempDir(), "events.jsonl")
+	stateDir := filepath.Dir(path)
 	t.Setenv("SWARMIA_LOG_FILE", path)
 	t.Setenv("CLAUDE_PROJECT_DIR", t.TempDir())
 	stop := func() {
@@ -424,17 +420,16 @@ func TestLogHookProcessesPeriodicallyAtTurnEnd(t *testing.T) {
 	}
 
 	stop()
-	stop()
 	if len(started) != 1 || started[0] != path {
-		t.Fatalf("started = %v, want one run for the first turn end only", started)
+		t.Fatalf("started = %v, want a run for the first turn end", started)
+	}
+	markRunStarted(stateDir, time.Now()) // that run took the lock
+	stop()
+	if len(started) != 1 {
+		t.Fatalf("started = %v, want no run right after one took the lock", started)
 	}
 
-	stamp := filepath.Join(filepath.Dir(path), periodicProcessStamp)
-	past := time.Now().Add(-deliver.MinResendInterval - time.Minute)
-	if err := os.Chtimes(stamp, past, past); err != nil {
-		t.Fatal(err)
-	}
-	stop()
+	markRunStarted(stateDir, time.Now().Add(-deliver.MinResendInterval-time.Minute))
 	stop()
 	if len(started) != 2 {
 		t.Fatalf("started = %v, want a second run once the interval passed", started)

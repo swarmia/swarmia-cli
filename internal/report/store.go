@@ -175,6 +175,8 @@ type ProcessOptions struct {
 	// AfterAttribute, if set, runs on the up-to-date sessions while the lock
 	// is still held, before they are saved — delivery hooks in here.
 	AfterAttribute func([]*Session) error
+	// Locked, if set, runs as soon as the run holds the lock.
+	Locked func()
 }
 
 // ErrBusy means another Process run holds the lock.
@@ -197,6 +199,9 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 		return res, err
 	}
 	defer unlock()
+	if opts.Locked != nil {
+		opts.Locked()
+	}
 
 	st := Store{Dir: filepath.Join(opts.StateDir, "sessions")}
 	sessions, newer, err := st.List()
