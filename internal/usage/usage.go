@@ -146,6 +146,9 @@ func (t *Tracker) Update(format Format, transcriptPath string) error {
 func (t *Tracker) Totals() []Totals {
 	merged := map[string]*Totals{}
 	for _, st := range t.Files {
+		if st == nil {
+			continue // a null entry in a corrupted session file
+		}
 		for k, v := range st.Totals {
 			if m, ok := merged[k]; ok {
 				m.add(*v)
@@ -175,6 +178,9 @@ func (t *Tracker) Totals() []Totals {
 func (t *Tracker) Skills() []Skill {
 	var out []Skill
 	for _, st := range t.Files {
+		if st == nil {
+			continue
+		}
 		out = append(out, st.Skills...)
 	}
 	sort.SliceStable(out, func(a, b int) bool { return out[a].At.Before(out[b].At) })

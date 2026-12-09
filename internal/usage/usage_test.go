@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -286,5 +287,27 @@ func TestCodexSkillsTypedByTheDeveloper(t *testing.T) {
 	want := []Skill{{At: time.Date(2026, 11, 12, 18, 57, 0, 308e6, time.UTC), Name: "greet"}}
 	if got := tr.Skills(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Skills() = %+v, want %+v", got, want)
+	}
+}
+
+// A null entry in a saved tracker counts as a file not read yet.
+func TestNullFileEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sess.jsonl")
+	write(t, path, assistant("m1", "r1", "m", 1, 1, 0, 0))
+	var tr Tracker
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"files":{%q:null}}`, path)), &tr); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.Totals(); len(got) != 0 {
+		t.Errorf("Totals = %+v, want none", got)
+	}
+	if got := tr.Skills(); len(got) != 0 {
+		t.Errorf("Skills = %+v, want none", got)
+	}
+	if err := tr.Update(ClaudeTranscript, path); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.Totals(); len(got) != 1 || got[0].Requests != 1 {
+		t.Errorf("Totals after Update = %+v, want 1 request", got)
 	}
 }
