@@ -48,12 +48,23 @@ var logHookCmd = &cobra.Command{
 	// reported and the event skipped, still exiting 0.
 	FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: true},
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := runLogHook(cmd.InOrStdin()); err != nil {
+		if err := runLogHookRecovered(cmd.InOrStdin()); err != nil {
 			// Non-blocking: surface in the transcript but still exit 0.
 			fmt.Fprintf(os.Stderr, "swarmia-cli log-hook: %v\n", err)
 		}
 		return nil
 	},
+}
+
+// runLogHookRecovered turns a panic in runLogHook into an error. A panic would
+// exit 2, which Claude Code treats as blocking the tool call or the prompt.
+func runLogHookRecovered(stdin io.Reader) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return runLogHook(stdin)
 }
 
 func init() {
