@@ -315,6 +315,7 @@ func (s Store) Prune(now time.Time) {
 	_ = writeAtomic(marker, nil)
 	week := now.Add(-7 * 24 * time.Hour)
 	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour), nil)
+	removeOlderThan(filepath.Join(s.Dir, "copilot-receipts"), now.Add(-24*time.Hour), nil)
 	removeOlderThan(filepath.Join(s.Dir, "last"), week, nil)
 	removeOlderThan(filepath.Join(s.Dir, "sessions"), week, nil)
 	os.Remove(filepath.Join(s.Dir, "last.json")) // where older binaries kept the one worktree's

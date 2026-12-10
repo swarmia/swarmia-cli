@@ -47,10 +47,13 @@ type Record struct {
 	// record of the hook event that ended it (see internal/snapshot).
 	Changes []FileChange `json:"changes,omitempty"`
 	// Snapshot, on a shell command's records, says why its changes weren't
-	// looked for: SnapshotReadOnly, or SnapshotOverBudget / SnapshotFailed /
-	// SnapshotGitOperation when they went unrecorded (in some worktree, if
-	// it was snapshotted in several). Older binaries ignore it, losing only that.
+	// looked for: SnapshotReadOnly, or one of the reasons below when they went
+	// unrecorded (possibly in only one of several worktrees).
 	Snapshot string `json:"snapshot,omitempty"`
+	// Response, on a turn's end, is the agent's final reply when its payload
+	// doesn't carry it (see agent.TurnResponse). Older binaries ignore it,
+	// losing only the reply.
+	Response string `json:"response,omitempty"`
 	// Snapshotted, on a shell command's records, lists the worktree roots it
 	// was snapshotted in (see snapshot.Scope): its changes anywhere else went
 	// unrecorded.
@@ -65,6 +68,9 @@ const (
 	// SnapshotGitOperation: the command left a rebase or the like stopped
 	// without naming the commit it applies (see snapshot.ErrUnknownSource).
 	SnapshotGitOperation = "git-operation"
+	// SnapshotBackground: the command outlived its tool call, so its edits
+	// can't be separated from later work.
+	SnapshotBackground = "background"
 )
 
 // FileChange is one file a shell command changed: its worktree (Root, empty

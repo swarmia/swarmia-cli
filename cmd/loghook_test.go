@@ -454,3 +454,356 @@ func TestMarkRunStartedKeepsFileContents(t *testing.T) {
 		t.Errorf("since = %v, want 1m", since)
 	}
 }
+
+// GitHub Copilot runs a repository's Claude Code hooks too: their log-hook
+// logs its events as Copilot's.
+func TestLogHookCopilotThroughClaudeHooks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	repo := initRepo(t)
+	t.Setenv("CLAUDE_PROJECT_DIR", repo)
+	copilotPayload := `{"hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"2026-11-15T19:26:27.957Z","cwd":"` + repo + `","prompt":"hi"}`
+
+	agents := func() []string {
+		t.Helper()
+		recs, err := events.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range recs {
+			out = append(out, r.Agent)
+		}
+		return out
+	}
+	for _, p := range []string{copilotPayload, `{"hook_event_name":"UserPromptSubmit","session_id":"c","prompt":"hi"}`} {
+		if err := runLogHook(strings.NewReader(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code"}) {
+		t.Errorf("agents = %v", got)
+	}
+
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	for _, p := range []string{copilotPayload, strings.Replace(copilotPayload, "19:26:27", "19:26:28", 1)} {
+		if err := runLogHook(strings.NewReader(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code", "copilot"}) {
+		t.Errorf("want the later identical prompt but not the duplicate delivery; got %v", got)
+	}
+}
+
+func TestLogHookCopilotFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		event      string
+		command    func(string) string
+		executable bool
+		active     bool
+	}{
+		{"different event", "PreToolUse", func(string) string { return "swarmia-cli log-hook --agent copilot" }, false, false},
+		{"missing absolute binary", "UserPromptSubmit", func(path string) string { return failSafeCommand(shellQuote(path), "log-hook --agent copilot") }, false, false},
+		{"available absolute binary", "UserPromptSubmit", func(path string) string { return failSafeCommand(shellQuote(path), "log-hook --agent copilot") }, true, true},
+		{"missing project binary", "UserPromptSubmit", func(string) string { return copilotRootedCommand("bin/swarmia-cli", "log-hook --agent copilot") }, false, false},
+		{"available project binary", "UserPromptSubmit", func(string) string { return copilotRootedCommand("bin/swarmia-cli", "log-hook --agent copilot") }, true, true},
+		{"missing PATH binary", "UserPromptSubmit", func(string) string { return failSafeCommand("swarmia-cli", "log-hook --agent copilot") }, false, false},
+		{"available PATH binary", "UserPromptSubmit", func(string) string { return failSafeCommand("swarmia-cli", "log-hook --agent copilot") }, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			t.Setenv("CLAUDE_PROJECT_DIR", repo)
+			t.Setenv("COPILOT_PROJECT_DIR", repo)
+			t.Setenv("COPILOT_HOME", t.TempDir())
+			t.Setenv("PATH", filepath.Join(repo, "bin"))
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			t.Setenv("SWARMIA_LOG_FILE", path)
+			binary := filepath.Join(repo, "bin", "swarmia-cli")
+			if tc.executable {
+				if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(binary, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hooks := filepath.Join(repo, ".github", "hooks", "swarmia.json")
+			if err := os.MkdirAll(filepath.Dir(hooks), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(map[string]any{"hooks": map[string]any{
+				tc.event: []any{map[string]any{"type": "command", "bash": tc.command(binary)}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(hooks, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			payload := `{"hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"2026-11-15T19:26:27Z","prompt":"hello"}`
+			logAgent = agent.ClaudeCode.Name
+			t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+			if err := runLogHook(strings.NewReader(payload)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.active {
+				logAgent = agent.Copilot.Name
+				if err := runLogHook(strings.NewReader(payload)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recs, err := events.ReadFile(path)
+			if err != nil || len(recs) != 1 || recs[0].Agent != agent.Copilot.Name {
+				t.Fatalf("want exactly one Copilot event; got %+v, %v", recs, err)
+			}
+		})
+	}
+}
+
+func TestLogHookCopilotUserScopeFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		event   string
+		present bool
+	}{
+		{"different event", "PreToolUse", true},
+		{"missing binary", "UserPromptSubmit", false},
+		{"matching hook", "UserPromptSubmit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			t.Setenv("CLAUDE_PROJECT_DIR", repo)
+			t.Setenv("COPILOT_PROJECT_DIR", repo)
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			t.Setenv("SWARMIA_LOG_FILE", path)
+			binary := filepath.Join(repo, "swarmia-cli")
+			if tc.present {
+				if err := os.WriteFile(binary, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hooks := filepath.Join(repo, ".github", "hooks", "swarmia.json")
+			if err := os.MkdirAll(filepath.Dir(hooks), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(map[string]any{"hooks": map[string]any{
+				tc.event: []any{map[string]any{"bash": copilotRootedCommand("swarmia-cli", "log-hook --agent copilot")}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(hooks, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			payload := `{"hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"2026-11-15T19:26:27Z","prompt":"hello"}`
+			logAgent, logSkipIfProjectHooks = agent.Copilot.Name, true
+			t.Cleanup(func() { logAgent, logSkipIfProjectHooks = agent.ClaudeCode.Name, false })
+			if err := runLogHook(strings.NewReader(payload)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.present && tc.event == "UserPromptSubmit" {
+				logSkipIfProjectHooks = false
+				if err := runLogHook(strings.NewReader(payload)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recs, err := events.ReadFile(path)
+			if err != nil || len(recs) != 1 {
+				t.Fatalf("want exactly one event; got %+v, %v", recs, err)
+			}
+		})
+	}
+}
+
+func TestLogHookCopilotDeduplicatesAcrossFolds(t *testing.T) {
+	repo := initRepo(t)
+	t.Setenv("COPILOT_PROJECT_DIR", repo)
+	state := t.TempDir()
+	path := filepath.Join(state, "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	payload := `{"hook_event_name":"PostToolUse","session_id":"s","timestamp":"2026-11-15T19:26:27Z","tool_use_id":"tool-1","tool_name":"Read"}`
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	if err := runLogHook(strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	opts := report.ProcessOptions{LogPath: path, StateDir: state, Now: time.Now()}
+	if res, err := report.Process(opts); err != nil || res.Folded != 1 {
+		t.Fatalf("folded=%d, err=%v; want one event", res.Folded, err)
+	}
+	logAgent = agent.ClaudeCode.Name
+	for _, p := range []string{
+		strings.Replace(payload, "19:26:27", "19:26:28", 1),
+		strings.Replace(payload, "tool-1", "tool-2", 1),
+	} {
+		if err := runLogHook(strings.NewReader(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := report.Process(opts)
+	if err != nil || res.Folded != 1 || len(res.Sessions) != 1 || len(res.Sessions[0].Tools) != 2 {
+		t.Fatalf("want two distinct tool calls across both folds; got %+v, %v", res, err)
+	}
+}
+
+func TestLogHookCopilotConcurrentDeliveries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	t.Setenv("COPILOT_PROJECT_DIR", t.TempDir())
+	const payload = `{"hook_event_name":"PostToolUse","session_id":"s","timestamp":"2026-11-15T19:26:27Z","tool_use_id":"tool-1","tool_name":"Read"}`
+	const count = 8
+	start, done := make(chan struct{}), make(chan error, count)
+	for range count {
+		go func() {
+			<-start
+			done <- runLogHook(strings.NewReader(payload))
+		}()
+	}
+	close(start)
+	for range count {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 1 || recs[0].Agent != agent.Copilot.Name {
+		t.Fatalf("want exactly one Copilot event; got %+v, %v", recs, err)
+	}
+}
+
+func TestLogHookCopilotRetriesFailedAppend(t *testing.T) {
+	state := t.TempDir()
+	path := filepath.Join(state, "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	t.Setenv("COPILOT_PROJECT_DIR", t.TempDir())
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"2026-11-15T19:26:27Z","prompt":"hello"}`
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	if err := runLogHook(strings.NewReader(payload)); err == nil {
+		t.Fatal("wanted a failed append")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	logAgent = agent.ClaudeCode.Name
+	if err := runLogHook(strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 1 || recs[0].Agent != agent.Copilot.Name {
+		t.Fatalf("want the fallback to record the event; got %+v, %v", recs, err)
+	}
+}
+
+func TestLogHookCopilotUserScopeSubagentStop(t *testing.T) {
+	repo := initRepo(t)
+	t.Setenv("COPILOT_PROJECT_DIR", repo)
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	hooks := filepath.Join(repo, ".github", "hooks", "swarmia.json")
+	if err := os.MkdirAll(filepath.Dir(hooks), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := `{"hooks":{"Stop":[{"bash":"swarmia-cli log-hook --agent copilot"}]}}`
+	if err := os.WriteFile(hooks, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"hook_event_name":"Stop","session_id":"sub","parent_agent_id":"parent","timestamp":"2026-11-15T19:26:27Z"}`
+	logAgent, logSkipIfProjectHooks = agent.Copilot.Name, true
+	t.Cleanup(func() { logAgent, logSkipIfProjectHooks = agent.ClaudeCode.Name, false })
+	if err := runLogHook(strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	logSkipIfProjectHooks = false
+	if err := runLogHook(strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("want exactly one subagent stop; got %+v, %v", recs, err)
+	}
+}
+
+func TestLogHookSkipIfProjectMatcherDoesNotMatch(t *testing.T) {
+	repo := initRepo(t)
+	t.Setenv("CLAUDE_PROJECT_DIR", repo)
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	writeSettings(t, repo, map[string]any{"hooks": map[string]any{
+		"PreToolUse": []any{grp("Bash", "swarmia-cli log-hook")},
+	}})
+	logSkipIfProjectHooks = true
+	t.Cleanup(func() { logSkipIfProjectHooks = false })
+	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"Edit"}`)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("want the user hook to log an unmatched tool; got %+v, %v", recs, err)
+	}
+}
+
+func TestLogHookDoesNotAttributeEditsAfterBackgroundShell(t *testing.T) {
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	repo := initRepo(t)
+	t.Setenv("CLAUDE_PROJECT_DIR", repo)
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+
+	start := `"session_id":"s","timestamp":"t","tool_use_id":"toolu_1","tool_name":"Bash","tool_input":{"command":"npm test","mode":"async","shellId":"bg1"}`
+	for _, p := range []string{
+		`{"hook_event_name":"PreToolUse",` + start + `}`,
+		`{"hook_event_name":"PostToolUse",` + start + `,"tool_result":{"result_type":"success","text_result_for_llm":"<command started in background with shellId: bg1>"}}`,
+	} {
+		if err := runLogHook(strings.NewReader(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "human.go"), []byte("package human\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read := `{"hook_event_name":"PostToolUse","session_id":"s","timestamp":"t","tool_use_id":"toolu_2","tool_name":"read_bash","tool_input":{"shellId":"bg1"},"tool_result":{"result_type":"success","text_result_for_llm":"\n<shellId: bg1 completed with exit code 0>"}}`
+	if err := runLogHook(strings.NewReader(read)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 3 {
+		t.Fatalf("got %d records, %v", len(recs), err)
+	}
+	if recs[1].Snapshot != events.SnapshotBackground || len(recs[1].Changes)+len(recs[2].Changes) != 0 {
+		t.Errorf("want an unattributed background command: start=%+v poll=%+v", recs[1], recs[2])
+	}
+}
+
+// Copilot's Stop payload lacks the turn's reply; log-hook reads it from the
+// session's events.
+func TestLogHookReadsCopilotReply(t *testing.T) {
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	t.Setenv("CLAUDE_PROJECT_DIR", t.TempDir())
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	transcript := filepath.Join(t.TempDir(), "events.jsonl")
+	if err := os.WriteFile(transcript, []byte(strings.Join([]string{
+		`{"type":"user.message","data":{"content":"fix it"}}`,
+		`{"type":"assistant.message","data":{"content":"Fixed."}}`,
+		`{"type":"hook.start","data":{"hookType":"agentStop"}}`,
+	}, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stop := `{"hook_event_name":"Stop","session_id":"s","timestamp":"t","transcript_path":"` + transcript + `","stop_reason":"end_turn"}`
+	if err := runLogHook(strings.NewReader(stop)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 1 || recs[0].Response != "Fixed." {
+		t.Fatalf("records = %+v, %v", recs, err)
+	}
+}
