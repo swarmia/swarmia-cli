@@ -79,6 +79,9 @@ type Session struct {
 	// Failed holds the codes of the stages that panicked on this session the
 	// last time they ran (see Try).
 	Failed []string `json:"failed,omitempty"`
+	// LastRecord is the key of the last log record folded into the session
+	// (see Fold).
+	LastRecord string `json:"last_record,omitempty"`
 }
 
 // Delivery is the outcome of the last delivery attempt that reached the
@@ -402,7 +405,9 @@ func sortedSessions(m map[string]*Session) []*Session {
 
 // Fold merges records into sessions (keyed by id), creating sessions as
 // needed. Records identical to one already seen in the same call are skipped:
-// that's an event logged twice by overlapping hooks.
+// that's an event logged twice by overlapping hooks. If recs contain a
+// session's LastRecord, that session's records up to and including it are
+// skipped too: an earlier call folded them in.
 //
 // An edit tool's file is placed in the worktree it is in, whichever repository
 // that is; a shell command's changes, in the worktree they were snapshotted
@@ -416,8 +421,26 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 	failed = map[string]bool{}
 	before := map[string][]byte{} // by id; nil for sessions this call creates
 	seen := map[string]bool{}
+	keys := make([]string, len(recs))
+	marked := map[string]string{}
+	for id, s := range sessions {
+		if s.LastRecord != "" {
+			marked[s.LastRecord] = id
+		}
+	}
+	// By session id: the index after the first copy of its LastRecord, as a
+	// refolded batch comes first in the log.
+	skipUntil := map[string]int{}
+	for i, rec := range recs {
+		keys[i] = recordKey(rec)
+		if id, ok := marked[keys[i]]; ok {
+			if _, found := skipUntil[id]; !found {
+				skipUntil[id] = i + 1
+			}
+		}
+	}
 	loc := newLocator()
-	for _, rec := range recs {
+	for i, rec := range recs {
 		func() {
 			defer func() {
 				if recover() != nil {
@@ -443,10 +466,12 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if err != nil {
 				return
 			}
-			if key := recordKey(rec); seen[key] {
+			if seen[keys[i]] {
 				return
-			} else {
-				seen[key] = true
+			}
+			seen[keys[i]] = true
+			if i < skipUntil[ev.SessionID] {
+				return
 			}
 			s, ok := sessions[ev.SessionID]
 			if _, saved := before[ev.SessionID]; !saved {
@@ -544,6 +569,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: true}, "", false)
 				}
 			}
+			s.LastRecord = keys[i]
 			if stageHook != nil {
 				stageHook(FailedFold, s, true)
 			}

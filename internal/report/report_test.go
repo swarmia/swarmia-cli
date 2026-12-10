@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -484,6 +485,32 @@ func TestFoldKeepsTheModelTheSessionStartedWith(t *testing.T) {
 	Fold(sessions, []events.Record{start(t0.Add(time.Hour), "claude-second")}, "")
 	if s := sessions["s"]; s.Model != "claude-first" || s.Ended {
 		t.Errorf("model %q, ended %v; want claude-first, not ended", s.Model, s.Ended)
+	}
+}
+
+// Folding a batch again, followed by new records, adds nothing to the sessions
+// saved from it, even with records logged twice, and all of it to the others.
+func TestFoldSkipsRecordsSessionsAlreadyHave(t *testing.T) {
+	rec := func(at int, session, event string) events.Record {
+		return events.Record{LoggedAt: t0.Add(time.Duration(at) * time.Second).Format(time.RFC3339),
+			Event: json.RawMessage(`{"hook_event_name":"` + event + `","session_id":"` + session +
+				`","prompt":"p","tool_name":"Bash"}`)}
+	}
+	prompt, last := rec(1, "a", "UserPromptSubmit"), rec(3, "a", "PostToolUse")
+	batch := []events.Record{rec(0, "a", "SessionStart"), prompt, rec(2, "b", "UserPromptSubmit"),
+		last, prompt, rec(4, "b", "PostToolUse")}
+	next := rec(5, "a", "UserPromptSubmit")
+	once := map[string]*Session{}
+	Fold(once, batch, "")
+	Fold(once, []events.Record{next}, "")
+	refolded := map[string]*Session{}
+	Fold(refolded, batch, "")
+	delete(refolded, "b") // the run saved a's file and died before b's
+	Fold(refolded, slices.Concat(batch, []events.Record{next, last}), "")
+	want, _ := json.Marshal(once)
+	got, _ := json.Marshal(refolded)
+	if string(got) != string(want) {
+		t.Errorf("refolded sessions differ from a single fold:\n%s\n%s", got, want)
 	}
 }
 

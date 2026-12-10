@@ -233,9 +233,9 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 
 // foldLog claims the log's contents, folds them into the sessions and saves
 // the affected ones, then empties the log — all under the log's lock, so
-// concurrent hook appends land either in this batch or after it. A crash
-// between saving and truncating would fold that batch again on the next run
-// (records are deduplicated within a batch, not across).
+// concurrent hook appends land either in this batch or after it. If the run
+// dies between saving and truncating, the next run gets the batch again, and
+// Fold skips what each saved session already has.
 //
 // Records a newer swarmia-cli wrote, in a format this one doesn't know, and
 // records of sessions stored in a newer format (newer, by id) stay in the log,
