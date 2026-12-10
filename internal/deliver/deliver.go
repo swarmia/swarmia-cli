@@ -8,7 +8,10 @@
 // latest version per session. A session is sent again only when its payload
 // changes (more activity, a commit pushed), at most every MinResendInterval
 // unless it has just ended. Failures back off; nothing is lost, since the
-// sessions stay in the local store until retention.
+// sessions stay in the local store until retention. A batch the server
+// refuses for its content (a 4xx such as 400) is split to find the session at
+// fault, which is then rejected locally until its payload changes, and the
+// other sessions are still sent.
 //
 // The server can also ask this CLI version to upgrade: with a notice in a
 // 2xx reply (it's deprecated, still accepted), or by refusing it with 426
@@ -57,6 +60,9 @@ const (
 	upgradeMemory = 30 * 24 * time.Hour
 	// maxMessage caps a server message shown to the developer.
 	maxMessage = 300
+	// maxRefusalStreak is how many refusals in a row stop the splitting. Such a
+	// streak counts against the sessions only if a request succeeds after it.
+	maxRefusalStreak = 3
 )
 
 // Request is the body POSTed to <endpoint>/sessions.
@@ -193,36 +199,78 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 		client = &http.Client{Timeout: requestTimeout}
 	}
 	limit := maxBatchSessions // halved on 413
+	var split [][]pending     // halves of a failed batch, sent before the rest of due
+	// Lone sessions refused for their content: streak holds those since the
+	// last successful request, and confirmed those before it.
+	var confirmed, streak []refusal
+	var lastRefusal error
+	delivered := false
 	stateChanged := false
-	for start := 0; start < len(due); {
-		end, size := start, 0
-		for end < len(due) && end-start < limit && (end == start || size+due[end].size <= maxBatchBytes) {
-			size += due[end].size
-			end++
+	// rejectRefused records the confirmed refusals, and those since the last
+	// success if there was one and they are fewer than maxRefusalStreak.
+	rejectRefused := func() {
+		if delivered && len(streak) < maxRefusalStreak {
+			confirmed = append(confirmed, streak...)
 		}
-		batch := due[start:end]
+		streak = nil
+		for _, r := range confirmed {
+			r.session.session.Delivery = &report.Delivery{Hash: r.session.hash, SentAt: opts.Now, Rejected: r.reason}
+			out.Sent++
+			out.Rejected++
+		}
+		confirmed = nil
+	}
+	for start := 0; start < len(due) || len(split) > 0; {
+		var batch []pending
+		if n := len(split); n > 0 {
+			batch, split = split[n-1], split[:n-1]
+		} else {
+			end, size := start, 0
+			for end < len(due) && end-start < limit && (end == start || size+due[end].size <= maxBatchBytes) {
+				size += due[end].size
+				end++
+			}
+			batch, start = due[start:end], end
+		}
 		payloads := make([]payload.Payload, len(batch))
 		for i, p := range batch {
 			payloads[i] = p.payload
 		}
 
 		results, notice, err := post(client, opts, payloads)
-		var refused *upgradeRequiredError
-		if errors.As(err, &refused) {
+		var upgradeErr *upgradeRequiredError
+		if errors.As(err, &upgradeErr) {
 			// Not a failure to back off from: nothing more is sent from this
 			// version, and its sessions are sent as they are once upgraded.
+			rejectRefused()
 			st.Failures, st.NextAttempt, st.LastError = 0, time.Time{}, ""
-			st.setUpgrade(opts.CLIVersion, &Upgrade{Required: true, Message: refused.message, At: opts.Now}, opts.Now)
+			st.setUpgrade(opts.CLIVersion, &Upgrade{Required: true, Message: upgradeErr.message, At: opts.Now}, opts.Now)
 			saveState(opts.StateDir, st)
-			return out, fmt.Errorf("%w (%s): %s", ErrUpgradeRequired, opts.CLIVersion, refused.message)
+			return out, fmt.Errorf("%w (%s): %s", ErrUpgradeRequired, opts.CLIVersion, upgradeErr.message)
 		}
-		if errors.Is(err, errTooLarge) {
-			if len(batch) > 1 {
+		var he *httpError
+		aboutBatch := errors.As(err, &he) && he.aboutBatch()
+		switch {
+		case aboutBatch && len(streak) >= maxRefusalStreak:
+			// Send the rest whole, without splitting, until a request succeeds.
+			lastRefusal = err
+			continue
+		case len(batch) > 1 && (aboutBatch || errors.Is(err, errTooLarge)):
+			if errors.Is(err, errTooLarge) {
 				limit = max(len(batch)/2, 1)
-				continue // retry the same sessions in smaller batches
 			}
+			mid := len(batch) / 2
+			split = append(split, batch[mid:], batch[:mid]) // the first half goes first
+			continue
+		case errors.Is(err, errTooLarge):
 			results, err = []Result{{SessionID: batch[0].session.ID, Status: "rejected", Error: "payload too large"}}, nil
-		} else if err == nil {
+		case aboutBatch:
+			streak = append(streak, refusal{batch[0], fmt.Sprintf("refused by the server (HTTP %d)", he.status)})
+			lastRefusal = err
+			continue
+		case err == nil:
+			delivered = true
+			confirmed, streak = append(confirmed, streak...), nil
 			var u *Upgrade
 			if notice != nil {
 				u = &Upgrade{Message: notice.Message, At: opts.Now}
@@ -230,6 +278,7 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 			stateChanged = st.setUpgrade(opts.CLIVersion, u, opts.Now) || stateChanged
 		}
 		if err != nil {
+			rejectRefused()
 			st.fail(err, opts.Now)
 			saveState(opts.StateDir, st)
 			return out, err
@@ -256,8 +305,13 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 			}
 			p.session.Delivery = d
 		}
-		start = end
 	}
+	if !delivered && lastRefusal != nil {
+		st.fail(lastRefusal, opts.Now)
+		saveState(opts.StateDir, st)
+		return out, lastRefusal
+	}
+	rejectRefused()
 	if st.Failures > 0 || st.LastError != "" || !st.NextAttempt.IsZero() {
 		st.Failures, st.NextAttempt, st.LastError = 0, time.Time{}, ""
 		stateChanged = true
@@ -273,6 +327,12 @@ type pending struct {
 	payload payload.Payload
 	hash    string
 	size    int
+}
+
+// refusal is a session sent alone that the server refused for its content.
+type refusal struct {
+	session pending
+	reason  string
 }
 
 // dueSessions picks the sessions to send: new ones, and changed ones that have
@@ -417,6 +477,18 @@ type httpError struct {
 	status     int
 	msg        string
 	retryAfter string
+}
+
+// aboutBatch reports whether the error likely comes from the batch's content,
+// so that other batches can still get through. A 5xx counts as a server
+// problem even if only one batch gets it.
+func (e *httpError) aboutBatch() bool {
+	switch e.status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed,
+		http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return e.status >= 400 && e.status < 500
 }
 
 func (e *httpError) Error() string {

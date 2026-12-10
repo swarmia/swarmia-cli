@@ -392,7 +392,7 @@ sessions with an `error` instead: they're resent after an upgrade too.
 
 | Status | When | Client behaviour |
 |---|---|---|
-| `400` | Body isn't valid gzip or JSON (or not an object), `schema_version` isn't `1`, `cli_version` or `sent_at` is missing or invalid, or `sessions` is empty. | Backs off exponentially (1 min doubling, max 6 h) and retries. |
+| `400` | Body isn't valid gzip or JSON (or not an object), `schema_version` isn't `1`, `cli_version` or `sent_at` is missing or invalid, or `sessions` is empty. | Splits the batch in halves down to single sessions, and marks a single session that still gets `400` as rejected (`refused by the server (HTTP 400)`), not retried until its payload changes. The other sessions are still sent. A session is marked only if another request in the same run succeeds, and not if it is part of 3 or more refusals in a row that no success follows. After 3 refusals in a row, the client sends the rest without splitting until a request succeeds. If no request in the run succeeds, nothing is marked and the client backs off exponentially (1 min doubling, max 6 h). Other `4xx` codes not listed here are handled the same way, except `403`, which pauses delivery like `401`, and `408`, which backs off like `503`. |
 | `401` | No `Authorization` header, or the token isn't `swm_cli_` followed by 64+ lowercase hex characters. | Pauses delivery for 6 hours. (`swarmia-cli config` and `send` warn about a malformed token up front.) |
 | `404` / `405` | Any path other than `/cli/sessions`, or any method other than `POST`. | Backs off exponentially (a misconfigured `endpoint`). |
 | `413` | More than 25 sessions. | Splits the batch in half and retries (the client never sends more than 25). |
@@ -400,6 +400,10 @@ sessions with an `error` instead: they're resent after an upgrade too.
 | `429` | Rate limited. | Waits for `Retry-After` (seconds) if given, else backs off exponentially. |
 | `503` | None of the sessions could be queued. | Waits for `Retry-After` if given, else backs off exponentially. |
 | other `5xx` | Unexpected failures. | As `503`. |
+
+A problem with one session should come back as a `rejected` result, not a
+`400`. The client splits a batch on `400` in case one session's content still
+makes the whole request fail.
 
 Error bodies are only logged (first ~200 characters). Network errors and
 timeouts (the client waits 30 s) back off like `5xx`. Because the client retries

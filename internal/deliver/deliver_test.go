@@ -274,6 +274,339 @@ func TestTooLargeSplitsBatches(t *testing.T) {
 	}
 }
 
+// refuseIf answers 400 to any request carrying a session for which bad is true.
+func refuseIf(bad func(id string) bool) func(Request, http.ResponseWriter) {
+	return refuseWith(http.StatusBadRequest, bad)
+}
+
+// refuseWith answers status to any request carrying a session for which bad is
+// true.
+func refuseWith(status int, bad func(id string) bool) func(Request, http.ResponseWriter) {
+	return func(req Request, w http.ResponseWriter) {
+		for _, p := range req.Sessions {
+			if bad(p.SessionID) {
+				http.Error(w, "invalid payload", status)
+				return
+			}
+		}
+		acceptAll(req, w)
+	}
+}
+
+func manySessions(n int) []*report.Session {
+	var sessions []*report.Session
+	for i := range n {
+		sessions = append(sessions, sess(fmt.Sprint("s", i), true))
+	}
+	return sessions
+}
+
+// A batch refused for its content is split down to the session at fault,
+// which is rejected locally; the other sessions, in that batch and later ones,
+// are delivered without a backoff.
+func TestContentErrorRejectsOnlyTheBadSession(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = refuseIf(func(id string) bool { return id == "s0" })
+	sessions := manySessions(maxBatchSessions + 5)
+	o := srv.opts(t, now)
+
+	out, err := Deliver(sessions, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Accepted != len(sessions)-1 || out.Rejected != 1 || out.Sent != len(sessions) {
+		t.Errorf("out = %+v", out)
+	}
+	if d := sessions[0].Delivery; d == nil || d.Rejected != "refused by the server (HTTP 400)" {
+		t.Errorf("bad session delivery = %+v", d)
+	}
+	for _, s := range sessions[1:] {
+		if s.Delivery == nil || s.Delivery.Rejected != "" {
+			t.Errorf("%s delivery = %+v", s.ID, s.Delivery)
+		}
+	}
+	if st := loadState(o.StateDir); st.Failures != 0 || !st.NextAttempt.IsZero() {
+		t.Errorf("backoff scheduled: %+v", st)
+	}
+
+	// The rejected session isn't resent until it changes.
+	o.Now = now.Add(time.Hour)
+	if out, _ := Deliver(sessions, o); out.Sent != 0 {
+		t.Errorf("rejected session resent unchanged: %+v", out)
+	}
+}
+
+// When no request gets through, a content error may be about the request
+// itself: no session is rejected, and the run backs off. After a few lone
+// refusals, the rest of each batch is sent whole, once.
+func TestContentErrorOnEveryRequestBacksOff(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = refuseIf(func(string) bool { return true })
+	sessions := manySessions(2*maxBatchSessions + 10)
+	o := srv.opts(t, now)
+
+	if _, err := Deliver(sessions, o); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("err = %v", err)
+	}
+	for _, s := range sessions {
+		if s.Delivery != nil {
+			t.Errorf("%s marked: %+v", s.ID, s.Delivery)
+		}
+	}
+	// The first batch: 25, 12, 6, 3, then 1, 2, 1, 1 for three lone refusals,
+	// then the three halves left over. One request each for the two later
+	// batches.
+	if n := len(srv.requests); n != 13 {
+		t.Errorf("%d requests, want 13", n)
+	}
+	if st := loadState(o.StateDir); st.Failures != 1 || !st.NextAttempt.After(now) {
+		t.Errorf("no backoff: %+v", st)
+	}
+}
+
+// failingTransport fails every request, as a network error would.
+type failingTransport struct{ calls int }
+
+func (f *failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls++
+	return nil, errors.New("connection refused")
+}
+
+// Errors that aren't about the batch stop the run at the first batch and back
+// off, without splitting it.
+func TestRequestErrorsStopTheRun(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+		http.StatusMethodNotAllowed, http.StatusRequestTimeout, http.StatusTooManyRequests,
+		http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			srv := newServer(t)
+			srv.reply = func(req Request, w http.ResponseWriter) { w.WriteHeader(status) }
+			o := srv.opts(t, now)
+			sessions := manySessions(maxBatchSessions + 5)
+			if _, err := Deliver(sessions, o); err == nil {
+				t.Error("no error")
+			}
+			if n := len(srv.requests); n != 1 {
+				t.Errorf("%d requests, want the run to stop after the first", n)
+			}
+			assertUnmarkedAndBackingOff(t, sessions, o)
+		})
+	}
+	t.Run("network", func(t *testing.T) {
+		srv := newServer(t)
+		o := srv.opts(t, now)
+		transport := &failingTransport{}
+		o.Client = &http.Client{Transport: transport}
+		sessions := manySessions(maxBatchSessions + 5)
+		if _, err := Deliver(sessions, o); err == nil {
+			t.Error("no error")
+		}
+		if transport.calls != 1 {
+			t.Errorf("%d requests, want the run to stop after the first", transport.calls)
+		}
+		assertUnmarkedAndBackingOff(t, sessions, o)
+	})
+}
+
+func assertUnmarkedAndBackingOff(t *testing.T, sessions []*report.Session, o Options) {
+	t.Helper()
+	for _, s := range sessions {
+		if s.Delivery != nil {
+			t.Errorf("%s marked: %+v", s.ID, s.Delivery)
+		}
+	}
+	if st := loadState(o.StateDir); st.Failures != 1 || !st.NextAttempt.After(o.Now) {
+		t.Errorf("no backoff: %+v", st)
+	}
+}
+
+// assertDelivered checks that the sessions with the given ids are rejected
+// and all the others are accepted.
+func assertDelivered(t *testing.T, sessions []*report.Session, rejected ...string) {
+	t.Helper()
+	for _, s := range sessions {
+		want := ""
+		for _, id := range rejected {
+			if s.ID == id {
+				want = "refused by the server (HTTP 400)"
+			}
+		}
+		if s.Delivery == nil || s.Delivery.Rejected != want {
+			t.Errorf("%s delivery = %+v, want rejected %q", s.ID, s.Delivery, want)
+		}
+	}
+}
+
+// The first sessions in the queue being refused doesn't keep the others from
+// being sent, and once they are, the refused ones are rejected.
+func TestRefusedSessionsAtTheFront(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = refuseIf(func(id string) bool { return id == "s0" || id == "s1" || id == "s2" })
+	sessions := manySessions(10)
+	o := srv.opts(t, now)
+	if _, err := Deliver(sessions, o); err != nil {
+		t.Fatal(err)
+	}
+	assertDelivered(t, sessions, "s0", "s1", "s2")
+	if st := loadState(o.StateDir); st.Failures != 0 {
+		t.Errorf("backoff scheduled: %+v", st)
+	}
+}
+
+// Several refused sessions in a later batch are all rejected.
+func TestRefusedSessionsInALaterBatch(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = refuseIf(func(id string) bool { return id == "s3" || id == "s25" || id == "s26" || id == "s27" })
+	sessions := manySessions(maxBatchSessions + 5)
+	if _, err := Deliver(sessions, srv.opts(t, now)); err != nil {
+		t.Fatal(err)
+	}
+	assertDelivered(t, sessions, "s3", "s25", "s26", "s27")
+}
+
+// When the server starts refusing every request partway through a run, a
+// streak of 3 or more refusals after the last success isn't blamed on the
+// sessions.
+func TestRefusalsAfterTheServerStartsRefusingEverything(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		if len(srv.requests) == 1 {
+			acceptAll(req, w)
+			return
+		}
+		http.Error(w, "bad request", http.StatusBadRequest)
+	}
+	sessions := manySessions(maxBatchSessions + 5)
+	if _, err := Deliver(sessions, srv.opts(t, now)); err != nil {
+		t.Fatal(err)
+	}
+	assertDelivered(t, sessions[:maxBatchSessions])
+	for _, s := range sessions[maxBatchSessions:] {
+		if s.Delivery != nil {
+			t.Errorf("%s marked: %+v", s.ID, s.Delivery)
+		}
+	}
+}
+
+// A lone session rejected as too large doesn't count as a request getting
+// through, so it doesn't confirm the other refusals.
+func TestLoneTooLargeDoesNotConfirmRefusals(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		if len(req.Sessions) == 1 && req.Sessions[0].SessionID == "huge" {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "bad request", http.StatusBadRequest)
+	}
+	huge := sess("huge", true)
+	others := manySessions(2) // fewer refusals than a streak, so only success would confirm them
+	o := srv.opts(t, now)
+	if _, err := Deliver(append([]*report.Session{huge}, others...), o); err == nil {
+		t.Error("no error")
+	}
+	if huge.Delivery == nil || huge.Delivery.Rejected != "payload too large" {
+		t.Errorf("huge delivery = %+v", huge.Delivery)
+	}
+	assertUnmarkedAndBackingOff(t, others, o)
+}
+
+// A single refused session at the end of the queue is rejected, confirmed by
+// the successes before it.
+func TestRefusedSessionLastInTheQueue(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = refuseIf(func(id string) bool { return id == "s4" })
+	sessions := manySessions(5)
+	if _, err := Deliver(sessions, srv.opts(t, now)); err != nil {
+		t.Fatal(err)
+	}
+	assertDelivered(t, sessions, "s4")
+}
+
+// Any 4xx not about authentication, the endpoint or timing counts as a refusal.
+func TestOtherContentErrorIsARefusal(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = refuseWith(http.StatusUnprocessableEntity, func(id string) bool { return id == "s1" })
+	sessions := manySessions(5)
+	if _, err := Deliver(sessions, srv.opts(t, now)); err != nil {
+		t.Fatal(err)
+	}
+	if d := sessions[1].Delivery; d == nil || d.Rejected != "refused by the server (HTTP 422)" {
+		t.Errorf("s1 delivery = %+v", d)
+	}
+}
+
+// After a streak of refusals, a piece refused whole is left for the next run,
+// and once a request succeeds, splitting starts again.
+func TestSplittingResumesAfterASuccess(t *testing.T) {
+	srv := newServer(t)
+	bad := map[string]bool{"s0": true, "s1": true, "s2": true, "s3": true, "s27": true}
+	srv.reply = refuseIf(func(id string) bool { return bad[id] })
+	sessions := manySessions(maxBatchSessions + 5)
+	if _, err := Deliver(sessions, srv.opts(t, now)); err != nil {
+		t.Fatal(err)
+	}
+	// s3 to s5 are the piece refused whole, after the streak of s0 to s2.
+	assertDelivered(t, sessions[6:], "s27")
+	assertDelivered(t, sessions[:3], "s0", "s1", "s2")
+	for _, s := range sessions[3:6] {
+		if s.Delivery != nil {
+			t.Errorf("%s marked: %+v", s.ID, s.Delivery)
+		}
+	}
+}
+
+// A 426 after a confirmed refusal records the refusal and clears the backoff.
+func TestRefusalThenUpgradeRequired(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		for _, p := range req.Sessions {
+			if p.SessionID == "s29" {
+				w.WriteHeader(http.StatusUpgradeRequired)
+				return
+			}
+		}
+		refuseIf(func(id string) bool { return id == "s0" })(req, w)
+	}
+	sessions := manySessions(maxBatchSessions + 5)
+	o := srv.opts(t, now)
+	saveState(o.StateDir, state{Failures: 2, NextAttempt: now.Add(-time.Minute), LastError: "x"})
+	if _, err := Deliver(sessions, o); !errors.Is(err, ErrUpgradeRequired) {
+		t.Fatalf("err = %v, want ErrUpgradeRequired", err)
+	}
+	assertDelivered(t, sessions[:maxBatchSessions], "s0")
+	for _, s := range sessions[maxBatchSessions:] {
+		if s.Delivery != nil {
+			t.Errorf("%s marked: %+v", s.ID, s.Delivery)
+		}
+	}
+	if st := loadState(o.StateDir); st.Failures != 0 || !st.NextAttempt.IsZero() {
+		t.Errorf("backoff not cleared: %+v", st)
+	}
+}
+
+// A refusal confirmed by an earlier success is recorded even when a later
+// batch fails on a server error.
+func TestRefusalThenServerError(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		for _, p := range req.Sessions {
+			if p.SessionID == "s29" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		refuseIf(func(id string) bool { return id == "s0" })(req, w)
+	}
+	sessions := manySessions(maxBatchSessions + 5)
+	o := srv.opts(t, now)
+	if _, err := Deliver(sessions, o); err == nil {
+		t.Error("no error")
+	}
+	assertDelivered(t, sessions[:maxBatchSessions], "s0")
+	assertUnmarkedAndBackingOff(t, sessions[maxBatchSessions:], o)
+}
+
 func TestForceIgnoresBackoffAndThrottle(t *testing.T) {
 	srv := newServer(t)
 	a := sess("a", false)
