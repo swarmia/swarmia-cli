@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/fslock"
 )
@@ -598,6 +599,8 @@ func TestProcessIsolatesSessionsThatPanic(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			f := newFixture(t)
 			state := t.TempDir()
+			errlog.Setup(state, "process", "v1")
+			t.Cleanup(func() { errlog.Setup("", "", "") })
 			f.commit(t0.Add(-time.Hour), "me@example.com", "base", map[string]string{"README": "hi\n"})
 			code1 := lines(4, "func one%d() string { return \"first session\" }")
 			code2 := lines(4, "func two%d() string { return \"second session\" }")
@@ -656,6 +659,11 @@ func TestProcessIsolatesSessionsThatPanic(t *testing.T) {
 			}
 			if len(res.Sessions) != 2 {
 				t.Errorf("result has %d sessions", len(res.Sessions))
+			}
+			f.process(t, state, t0.Add(2*time.Hour+time.Minute)) // panics the same way
+			logged, _ := os.ReadFile(errlog.Path(state))
+			if n := strings.Count(string(logged), " "+code+" session=sess-2: bad data\n"); n != 1 {
+				t.Errorf("error log has %d entries for the panic after two runs, want 1:\n%s", n, logged)
 			}
 
 			stageHook = nil
@@ -1082,6 +1090,8 @@ func TestProcessKeepsSetAsideFilesUntilTheMarkIsSaved(t *testing.T) {
 func TestProcessLeavesFileThatCantBeSetAside(t *testing.T) {
 	f := newFixture(t)
 	state := t.TempDir()
+	errlog.Setup(state, "process", "v1")
+	t.Cleanup(func() { errlog.Setup("", "", "") })
 	logPath := filepath.Join(state, "events.jsonl")
 	sessions := filepath.Join(state, "sessions")
 	if err := os.MkdirAll(sessions, 0o700); err != nil {
@@ -1125,6 +1135,41 @@ func TestProcessLeavesFileThatCantBeSetAside(t *testing.T) {
 	f.process(t, state, t0.Add(Retention+time.Hour))
 	if got, _ := os.ReadFile(logPath); string(got) != newerRecord {
 		t.Errorf("log = %q, want the expired record dropped and the newer version's kept", got)
+	}
+	logged, _ = os.ReadFile(errlog.Path(state))
+	if n := strings.Count(string(logged), " session_file_corrupt: "); n != 1 {
+		t.Errorf("error log has %d session_file_corrupt entries after two runs, want 1:\n%s", n, logged)
+	}
+	if !strings.Contains(string(logged), " events_expired: dropped 1 record(s) ") {
+		t.Errorf("error log =\n%s\nwant the expired record counted", logged)
+	}
+}
+
+func TestProcessDropsAndCountsUnparseableLogLines(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	errlog.Setup(state, "process", "v1")
+	t.Cleanup(func() { errlog.Setup("", "", "") })
+	logPath := filepath.Join(state, "events.jsonl")
+	f.agentWrite(t0, "a.go", "package a\n", nil)
+	writeLog(t, logPath, f.recs)
+	lf, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf.WriteString(`{"format":1,"logged_at":` + "\n\nnot json\n")
+	lf.Close()
+
+	res := f.process(t, state, t0.Add(time.Hour))
+	if len(res.Sessions) != 1 {
+		t.Errorf("got %d session(s), want the parseable records folded", len(res.Sessions))
+	}
+	if got, _ := os.ReadFile(logPath); len(got) != 0 {
+		t.Errorf("log = %q, want it empty", got)
+	}
+	logged, _ := os.ReadFile(errlog.Path(state))
+	if !strings.Contains(string(logged), " events_unparseable: dropped 2 line(s) ") {
+		t.Errorf("error log =\n%s\nwant the two broken lines counted", logged)
 	}
 }
 

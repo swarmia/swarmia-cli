@@ -9,14 +9,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/agent"
 	"github.com/swarmia/swarmia-cli/internal/attribution"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 	"github.com/swarmia/swarmia-cli/internal/usage"
@@ -449,11 +452,14 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 	for i, rec := range recs {
 		func() {
 			defer func() {
-				if recover() != nil {
+				if r := recover(); r != nil {
 					var p struct {
 						SessionID string `json:"session_id"`
 					}
 					_ = json.Unmarshal(rec.Event, &p)
+					if !failed[p.SessionID] {
+						errlog.Panic(FailedFold, p.SessionID, r, debug.Stack())
+					}
 					failed[p.SessionID] = true
 				}
 			}()
@@ -781,7 +787,7 @@ func attributeSession(s *Session, repos map[string]*repoCommits, keyOf map[strin
 	}
 	for k := range edited {
 		if repos[k].panicked {
-			panic("listing commits panicked") // for Try to record, keeping the last attribution
+			panic(errCommitsPanicked) // for Try to record, keeping the last attribution
 		}
 	}
 	candidates := map[string][]commit{}
@@ -866,6 +872,10 @@ func attributeSession(s *Session, repos map[string]*repoCommits, keyOf map[strin
 	}
 }
 
+// errCommitsPanicked fails the sessions that edited in a repository whose
+// commits couldn't be listed. load logs the panic itself, so Try doesn't.
+var errCommitsPanicked = errors.New("listing commits panicked")
+
 // repoCommits is one repository's candidate commits for Attribute.
 type repoCommits struct {
 	root     string    // a worktree of it, where git runs
@@ -878,8 +888,9 @@ type repoCommits struct {
 
 func (rc *repoCommits) load(opts Options) {
 	defer func() {
-		if recover() != nil {
+		if r := recover(); r != nil {
 			rc.commits, rc.ok, rc.panicked = nil, false, true
+			errlog.Panic(FailedAttribution, "", r, debug.Stack())
 		}
 	}()
 	rc.r = newRepo(rc.root)

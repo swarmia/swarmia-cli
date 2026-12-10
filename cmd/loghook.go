@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/swarmia/swarmia-cli/internal/agent"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
@@ -58,13 +60,34 @@ var logHookCmd = &cobra.Command{
 
 // runLogHookRecovered turns a panic in runLogHook into an error. A panic would
 // exit 2, which Claude Code treats as blocking the tool call or the prompt.
+// It writes the panic or error to the error log.
 func runLogHookRecovered(stdin io.Reader) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic: %v", r)
+			stack := debug.Stack()
+			logHookFailure(func() { errlog.Panic("panic_log_hook", "", r, stack) })
 		}
 	}()
-	return runLogHook(stdin)
+	if err := runLogHook(stdin); err != nil {
+		logHookFailure(func() { errlog.Error("log_hook_failed", "", err) })
+		return err
+	}
+	return nil
+}
+
+// logHookFailure runs log after pointing the error log at the state
+// directory, which it resolves again: the failure may have come before that.
+func logHookFailure(log func()) {
+	defer func() { recover() }()
+	if path, err := eventsPath(logFile); err == nil {
+		dir := errlog.Dir(path)
+		if dir != "" {
+			os.MkdirAll(dir, 0o700)
+		}
+		errlog.Setup(dir, "log-hook", version)
+		log()
+	}
 }
 
 func init() {
@@ -74,6 +97,7 @@ func init() {
 	logHookCmd.Flags().StringVar(&logAgent, "agent", agent.ClaudeCode.Name, "the agent sending the payloads: claude-code or codex")
 	logHookCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		fmt.Fprintf(os.Stderr, "swarmia-cli log-hook: %v\n", err)
+		logHookFailure(func() { errlog.Error("log_hook_flags", "", err) })
 		return nil
 	})
 	rootCmd.AddCommand(logHookCmd)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/swarmia/swarmia-cli/internal/agent"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/report"
@@ -95,10 +96,12 @@ func TestLogHookToleratesFlagsFromOtherVersions(t *testing.T) {
 
 func TestLogHookRecoversFromPanic(t *testing.T) {
 	startBackgroundProcess = func(string, bool) { panic("boom") }
-	t.Setenv("SWARMIA_LOG_FILE", filepath.Join(t.TempDir(), "events.jsonl"))
+	state := t.TempDir()
+	t.Setenv("SWARMIA_LOG_FILE", filepath.Join(state, "events.jsonl"))
 	t.Setenv("CLAUDE_PROJECT_DIR", t.TempDir())
 	t.Cleanup(func() {
 		startBackgroundProcess = func(string, bool) {}
+		errlog.Setup("", "", "")
 		rootCmd.SetArgs(nil)
 		rootCmd.SetIn(nil)
 	})
@@ -114,6 +117,41 @@ func TestLogHookRecoversFromPanic(t *testing.T) {
 	}
 	if got, want := stderr(), "swarmia-cli log-hook: panic: boom\n"; got != want {
 		t.Errorf("stderr = %q, want %q", got, want)
+	}
+	logged, err := os.ReadFile(errlog.Path(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, stack, _ := strings.Cut(string(logged), "\n")
+	if !strings.HasSuffix(header, " log-hook "+version+" panic_log_hook: boom") || !strings.Contains(stack, "runLogHook(") {
+		t.Errorf("error log =\n%s\nwant the panic with its stack", logged)
+	}
+}
+
+func TestLogHookLogsAnError(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "not-created-yet")
+	t.Setenv("SWARMIA_LOG_FILE", filepath.Join(state, "events.jsonl"))
+	t.Setenv("CLAUDE_PROJECT_DIR", t.TempDir())
+	t.Cleanup(func() {
+		logAgent = agent.ClaudeCode.Name
+		errlog.Setup("", "", "")
+		rootCmd.SetArgs(nil)
+		rootCmd.SetIn(nil)
+	})
+	stdout, stderr := captureFile(t, &os.Stdout), captureFile(t, &os.Stderr)
+
+	rootCmd.SetArgs([]string{"log-hook", "--agent", "nope"})
+	rootCmd.SetIn(strings.NewReader(`{"hook_event_name":"Stop","session_id":"s"}`))
+	if err := rootCmd.Execute(); err != nil {
+		t.Errorf("log-hook: %v, want no error (exit 0)", err)
+	}
+	if out := stdout(); out != "" {
+		t.Errorf("stdout = %q, want nothing", out)
+	}
+	stderr()
+	logged, _ := os.ReadFile(errlog.Path(state))
+	if !strings.HasSuffix(string(logged), " log-hook "+version+" log_hook_failed: unknown --agent \"nope\"\n") {
+		t.Errorf("error log = %q, want the error", logged)
 	}
 }
 

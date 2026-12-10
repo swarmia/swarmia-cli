@@ -84,7 +84,9 @@ as a budget:
   runs in a detached background process after a turn or the session ends, never
   while the agent waits.
 - Hooks are passive: they always exit 0 and never print to the agent, so a
-  failure can't block or derail a tool call.
+  failure can't block or derail a tool call. A failure is written to the
+  state directory's `errors.log` instead; the hook only opens that file when
+  something failed.
 - Concurrent hooks are serialized with file locks; nothing is written into your
   repository, git config or git hooks.
 - Delivery failures back off and retry; nothing is lost while the network or
@@ -305,6 +307,19 @@ Ensure your firewall allows outbound connections to the backend endpoint
 (default: `https://hook.swarmia.com/cli`, TCP `hook.swarmia.com:443`). Run
 `swarmia-cli config` to check your configured endpoint.
 
+### Where do I see what failed?
+
+Hooks and background runs have nowhere to print errors, so swarmia-cli writes
+what fails to `errors.log` in the state directory (`swarmia-cli state-dir`).
+That includes failed deliveries, recovered panics with their stack, session
+files that couldn't be read, and runtime crashes of background runs. A
+failure that repeats is logged once a day, and each kind of failure at most
+five times a day. `report` says when the last 7 days have logged errors; it
+doesn't count runtime crashes, which have no timestamp. The file stays on your machine and is capped at 1 MB; the
+oldest entries are dropped first. Paths in the state directory are written
+relative to it, but entries can still name other local paths and
+network hosts, so check the file before sharing it.
+
 ## Internals
 
 ### Capture: `log-hook`
@@ -364,7 +379,8 @@ common dir, so all worktrees of a clone share it:
 | Linux | `$XDG_STATE_HOME/swarmia/repos/<id>/` (default `~/.local/state/…`) |
 
 It holds `events.jsonl`, `sessions/` (one JSON record per session),
-`snapshots/` (for shell commands) and `repo.json` (which repository it is).
+`snapshots/` (for shell commands), `errors.log` (what failed; see
+Troubleshooting) and `repo.json` (which repository it is).
 Files are owner-only (`0600`). A session file that can't be parsed is renamed
 to `<session>.corrupt`, which keeps the file's contents for 30 days. Override
 the base with `$SWARMIA_STATE_DIR`; `swarmia-cli state-dir` prints it.
@@ -483,6 +499,7 @@ internal/
   snapshot/        what shell commands changed in the worktree
   attribution/     matching agent edits to committed files (golden cases in testdata/)
   report/          folding the log into sessions; attributing them to commits
+  errlog/          the local error log
   usage/           token usage from agent transcripts (Claude Code) and rollouts (Codex)
   codex/           Codex's hooks files and hook trust
   jsonedit/        rewriting edited settings files without reformatting them
