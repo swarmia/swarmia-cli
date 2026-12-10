@@ -9,7 +9,7 @@ and — once configured — sends Swarmia line numbers and session metadata.
 Never your source code.
 
 > **Status:** early, but end-to-end tested against real Claude Code and Codex
-> releases. Cursor, Copilot CLI and Gemini CLI are planned. Without a token
+> releases. Grok Build, Copilot CLI and Gemini CLI are planned. Without a token
 > configured, nothing leaves your machine.
 
 ## How it works
