@@ -446,11 +446,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		func() {
 			defer func() {
 				if recover() != nil {
-					var p struct {
-						SessionID string `json:"session_id"`
-					}
-					_ = json.Unmarshal(rec.Event, &p)
-					failed[p.SessionID] = true
+					failed[agent.RecordSessionID(rec.Agent, rec.Event)] = true
 				}
 			}()
 			ag := agent.OfRecord(rec.Agent)
@@ -512,7 +508,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				s.Root = root
 			}
 			switch rec.Snapshot {
-			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
+			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation, events.SnapshotBackground:
 				s.ShellUnrecorded++
 			}
 			// The model the session started with: the first one an event reports

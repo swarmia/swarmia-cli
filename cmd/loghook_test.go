@@ -456,7 +456,7 @@ func TestMarkRunStartedKeepsFileContents(t *testing.T) {
 }
 
 // GitHub Copilot runs a repository's Claude Code hooks too: their log-hook
-// logs its events as Copilot's, unless Copilot's own hooks (any scope) do.
+// logs its events as Copilot's.
 func TestLogHookCopilotThroughClaudeHooks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.jsonl")
 	t.Setenv("SWARMIA_LOG_FILE", path)
@@ -485,27 +485,15 @@ func TestLogHookCopilotThroughClaudeHooks(t *testing.T) {
 		t.Errorf("agents = %v", got)
 	}
 
-	for _, h := range []struct{ file, command string }{
-		{filepath.Join(repo, ".github", "hooks", "swarmia.json"), "swarmia-cli log-hook --agent copilot"},
-		{filepath.Join(os.Getenv("COPILOT_HOME"), "hooks", "swarmia.json"), "swarmia-cli log-hook --agent copilot " + skipIfProjectHooksFlag},
-	} {
-		hooks, _ := json.Marshal(map[string]any{"version": 1, "hooks": map[string]any{
-			"UserPromptSubmit": []any{map[string]any{"type": "command", "bash": h.command}},
-		}})
-		if err := os.MkdirAll(filepath.Dir(h.file), 0o755); err != nil {
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	for _, p := range []string{copilotPayload, strings.Replace(copilotPayload, "19:26:27", "19:26:28", 1)} {
+		if err := runLogHook(strings.NewReader(p)); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(h.file, hooks, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		err := runLogHook(strings.NewReader(copilotPayload))
-		os.Remove(h.file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := agents(); len(got) != 2 {
-			t.Errorf("with %s, the Claude Code hook logged Copilot's event too: %v", h.file, got)
-		}
+	}
+	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code", "copilot"}) {
+		t.Errorf("want the later identical prompt but not the duplicate delivery; got %v", got)
 	}
 }
 
@@ -630,6 +618,89 @@ func TestLogHookCopilotUserScopeFallback(t *testing.T) {
 	}
 }
 
+func TestLogHookCopilotDeduplicatesAcrossFolds(t *testing.T) {
+	repo := initRepo(t)
+	t.Setenv("COPILOT_PROJECT_DIR", repo)
+	state := t.TempDir()
+	path := filepath.Join(state, "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	payload := `{"hook_event_name":"PostToolUse","session_id":"s","timestamp":"2026-11-15T19:26:27Z","tool_use_id":"tool-1","tool_name":"Read"}`
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	if err := runLogHook(strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	opts := report.ProcessOptions{LogPath: path, StateDir: state, Now: time.Now()}
+	if res, err := report.Process(opts); err != nil || res.Folded != 1 {
+		t.Fatalf("folded=%d, err=%v; want one event", res.Folded, err)
+	}
+	logAgent = agent.ClaudeCode.Name
+	for _, p := range []string{
+		strings.Replace(payload, "19:26:27", "19:26:28", 1),
+		strings.Replace(payload, "tool-1", "tool-2", 1),
+	} {
+		if err := runLogHook(strings.NewReader(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := report.Process(opts)
+	if err != nil || res.Folded != 1 || len(res.Sessions) != 1 || len(res.Sessions[0].Tools) != 2 {
+		t.Fatalf("want two distinct tool calls across both folds; got %+v, %v", res, err)
+	}
+}
+
+func TestLogHookCopilotConcurrentDeliveries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	t.Setenv("COPILOT_PROJECT_DIR", t.TempDir())
+	const payload = `{"hook_event_name":"PostToolUse","session_id":"s","timestamp":"2026-11-15T19:26:27Z","tool_use_id":"tool-1","tool_name":"Read"}`
+	const count = 8
+	start, done := make(chan struct{}), make(chan error, count)
+	for range count {
+		go func() {
+			<-start
+			done <- runLogHook(strings.NewReader(payload))
+		}()
+	}
+	close(start)
+	for range count {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 1 || recs[0].Agent != agent.Copilot.Name {
+		t.Fatalf("want exactly one Copilot event; got %+v, %v", recs, err)
+	}
+}
+
+func TestLogHookCopilotRetriesFailedAppend(t *testing.T) {
+	state := t.TempDir()
+	path := filepath.Join(state, "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	t.Setenv("COPILOT_PROJECT_DIR", t.TempDir())
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"2026-11-15T19:26:27Z","prompt":"hello"}`
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	if err := runLogHook(strings.NewReader(payload)); err == nil {
+		t.Fatal("wanted a failed append")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	logAgent = agent.ClaudeCode.Name
+	if err := runLogHook(strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 1 || recs[0].Agent != agent.Copilot.Name {
+		t.Fatalf("want the fallback to record the event; got %+v, %v", recs, err)
+	}
+}
+
 func TestLogHookCopilotUserScopeSubagentStop(t *testing.T) {
 	repo := initRepo(t)
 	t.Setenv("COPILOT_PROJECT_DIR", repo)
@@ -678,33 +749,7 @@ func TestLogHookSkipIfProjectMatcherDoesNotMatch(t *testing.T) {
 	}
 }
 
-func TestHookCommandAvailableQuotedPath(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "space and ' quote")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "swarmia-cli")
-	command := failSafeCommand(shellQuote(path), "log-hook --agent copilot")
-	if hookCommandAvailable(command) {
-		t.Fatal("missing binary reported available")
-	}
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if hookCommandAvailable(command) {
-		t.Fatal("non-executable binary reported available")
-	}
-	if err := os.Chmod(path, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if !hookCommandAvailable(command) {
-		t.Fatal("executable binary reported unavailable")
-	}
-}
-
-// A Copilot background shell's changes are recorded when read_bash finds it
-// finished, not when its call returns.
-func TestLogHookRecordsBackgroundShellChanges(t *testing.T) {
+func TestLogHookDoesNotAttributeEditsAfterBackgroundShell(t *testing.T) {
 	logAgent = agent.Copilot.Name
 	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
 	repo := initRepo(t)
@@ -712,7 +757,7 @@ func TestLogHookRecordsBackgroundShellChanges(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.jsonl")
 	t.Setenv("SWARMIA_LOG_FILE", path)
 
-	start := `"session_id":"s","timestamp":"t","tool_use_id":"toolu_1","tool_name":"Bash","tool_input":{"command":"sleep 2; ./gen.sh","mode":"async","shellId":"bg1"}`
+	start := `"session_id":"s","timestamp":"t","tool_use_id":"toolu_1","tool_name":"Bash","tool_input":{"command":"npm test","mode":"async","shellId":"bg1"}`
 	for _, p := range []string{
 		`{"hook_event_name":"PreToolUse",` + start + `}`,
 		`{"hook_event_name":"PostToolUse",` + start + `,"tool_result":{"result_type":"success","text_result_for_llm":"<command started in background with shellId: bg1>"}}`,
@@ -721,7 +766,7 @@ func TestLogHookRecordsBackgroundShellChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(repo, "gen.go"), []byte("package gen\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "human.go"), []byte("package human\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	read := `{"hook_event_name":"PostToolUse","session_id":"s","timestamp":"t","tool_use_id":"toolu_2","tool_name":"read_bash","tool_input":{"shellId":"bg1"},"tool_result":{"result_type":"success","text_result_for_llm":"\n<shellId: bg1 completed with exit code 0>"}}`
@@ -732,12 +777,8 @@ func TestLogHookRecordsBackgroundShellChanges(t *testing.T) {
 	if err != nil || len(recs) != 3 {
 		t.Fatalf("got %d records, %v", len(recs), err)
 	}
-	if recs[1].Changes != nil {
-		t.Errorf("the call starting it has changes: %+v", recs[1].Changes)
-	}
-	want := []events.FileChange{{Path: "gen.go", Hunks: [][]string{{"+package gen"}}}}
-	if !reflect.DeepEqual(recs[2].Changes, want) {
-		t.Errorf("read_bash's changes = %+v, want %+v", recs[2].Changes, want)
+	if recs[1].Snapshot != events.SnapshotBackground || len(recs[1].Changes)+len(recs[2].Changes) != 0 {
+		t.Errorf("want an unattributed background command: start=%+v poll=%+v", recs[1], recs[2])
 	}
 }
 

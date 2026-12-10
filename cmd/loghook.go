@@ -8,7 +8,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -97,24 +96,12 @@ func runLogHook(stdin io.Reader) error {
 		// Nothing to log; don't write a blank line.
 		return nil
 	}
-	isCopilot := ag == agent.ClaudeCode && agent.IsCopilotPayload(payload)
-	var hookEvent agent.Event
-	if logSkipIfProjectHooks || isCopilot {
-		// Match the hook's original event name, before Copilot folds a
-		// subagent's Stop into SubagentStop.
-		hookEvent, _ = agent.ClaudeCode.Parse(payload)
-	}
-	if logSkipIfProjectHooks && projectHasLogHook(ag, dir, repo.Root, hookEvent) {
-		return nil // the project's own hook logs this event
-	}
-	if isCopilot {
-		// GitHub Copilot runs the repository's Claude Code hooks too. Its
-		// own hooks log the event, if it has them here; else this one does,
-		// as Copilot's.
-		if copilotHasLogHook(dir, repo.Root, hookEvent) {
-			return nil
-		}
+	if ag == agent.ClaudeCode && agent.IsCopilotPayload(payload) {
 		ag = agent.Copilot
+	}
+	ev, _ := ag.Parse(payload)
+	if logSkipIfProjectHooks && ag != agent.Copilot && projectHasLogHook(ag, dir, repo.Root, ev) {
+		return nil // the project's own hook logs this event
 	}
 
 	// Preserve the payload verbatim when it is valid JSON. If it isn't (defensive
@@ -131,13 +118,27 @@ func runLogHook(stdin io.Reader) error {
 		event = encoded
 	}
 
-	ev, _ := ag.Parse(payload)
 	if ev.Name == "UserPromptSubmit" && agent.IsSuggestionPrompt(ag.Name, ev.TranscriptPath, ev.Prompt) {
 		return nil
 	}
 	path, err := eventsPath(logFile)
 	if err != nil {
 		return fmt.Errorf("resolving log file: %w", err)
+	}
+	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), "snapshots")}
+	var receipt *os.File
+	var receiptErr error
+	if ag == agent.Copilot {
+		store.Prune(time.Now())
+		var release func()
+		var recorded bool
+		receipt, release, recorded, receiptErr = claimCopilotEvent(store.Dir, filepath.Base(path), payload)
+		if recorded {
+			return nil
+		}
+		if release != nil {
+			defer release()
+		}
 	}
 	rec := events.Record{LoggedAt: time.Now().UTC().Format(time.RFC3339), Agent: ag.Name, Event: event}
 	// Best-effort: an unreadable repo state must not stop the event being logged.
@@ -146,7 +147,6 @@ func runLogHook(stdin io.Reader) error {
 			rec.Git = &events.Git{Root: repo.Root, Head: st.Head, Branch: st.Branch}
 		}
 	}
-	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), "snapshots")}
 	if ev.Cwd == "" {
 		ev.Cwd = dir // Claude Code's project directory, or where Codex runs hooks
 	}
@@ -162,14 +162,19 @@ func runLogHook(stdin io.Reader) error {
 	}
 	line = append(line, '\n')
 	if err := appendLine(path, line); err != nil {
-		return err
+		return errors.Join(err, receiptErr)
+	}
+	if receipt != nil {
+		if _, err := receipt.WriteString("1"); err != nil {
+			receiptErr = fmt.Errorf("marking Copilot event recorded: %w", err)
+		}
 	}
 	if shouldProcess(ev, path) {
 		// Waiting at session end, so a periodic run already in progress can't
 		// leave the session's last events unsent.
 		startBackgroundProcess(path, ev.Name == "SessionEnd")
 	}
-	return nil
+	return receiptErr
 }
 
 // appendLine appends a single pre-serialized line under an exclusive file lock,
@@ -205,23 +210,7 @@ func appendLine(path string, line []byte) error {
 // already run swarmia-cli log-hook, without our user-scope flag.
 func projectHasLogHook(ag *agent.Agent, projectDir, repoRoot string, ev agent.Event) bool {
 	for _, path := range ag.ProjectHooksFiles(projectDir, repoRoot) {
-		if hooksFileHasEventLogHook(path, ev, false) {
-			return true
-		}
-	}
-	return false
-}
-
-// copilotHasLogHook reports whether GitHub Copilot's own hooks run swarmia-cli
-// log-hook in the project: its project or local hooks, or its user hooks
-// (which, with their skip flag, stand down only for its own project hooks).
-func copilotHasLogHook(projectDir, repoRoot string, ev agent.Event) bool {
-	files := agent.Copilot.ProjectHooksFiles(projectDir, repoRoot)
-	if user, err := agent.Copilot.HooksFile("", agent.ScopeUser); err == nil {
-		files = append(files, user)
-	}
-	for _, path := range files {
-		if hooksFileHasEventLogHook(path, ev, true) {
+		if hooksFileHasEventLogHook(path, ev) {
 			return true
 		}
 	}
@@ -231,7 +220,7 @@ func copilotHasLogHook(projectDir, repoRoot string, ev agent.Event) bool {
 // hooksFileHasEventLogHook checks the event and matcher, not just whether the
 // file has a hook for some other event. User hooks that stand down themselves
 // aren't project hooks.
-func hooksFileHasEventLogHook(path string, ev agent.Event, userScope bool) bool {
+func hooksFileHasEventLogHook(path string, ev agent.Event) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
@@ -254,7 +243,7 @@ func hooksFileHasEventLogHook(path string, ev agent.Event, userScope bool) bool 
 		for _, hook := range append([]any{group}, asSlice(group, "hooks")...) {
 			command := hookCommand(hook)
 			if runsSwarmia(command, "log-hook") &&
-				(userScope || !strings.Contains(command, skipIfProjectHooksFlag)) &&
+				!strings.Contains(command, skipIfProjectHooksFlag) &&
 				hookCommandAvailable(command) {
 				return true
 			}
@@ -267,22 +256,14 @@ func hooksFileHasEventLogHook(path string, ev agent.Event, userScope bool) bool 
 // custom shell commands cannot be evaluated safely, so retain the previous
 // assumption that they run.
 func hookCommandAvailable(command string) bool {
-	for _, root := range []struct {
-		prefix string
-		dir    string
-	}{
-		{`d=${COPILOT_PROJECT_DIR:-$PWD}; until [ -x "$d/`, os.Getenv("COPILOT_PROJECT_DIR")},
-		{`d=$PWD; until [ -x "$d/`, ""},
-	} {
-		if rest, ok := strings.CutPrefix(command, root.prefix); ok {
-			rel, _, found := strings.Cut(rest, `"`)
-			if !found {
-				return true
-			}
-			dir := root.dir
-			if dir == "" {
-				dir, _ = os.Getwd()
-			}
+	if rest, ok := strings.CutPrefix(command, `[ ! -x "${CLAUDE_PROJECT_DIR}/`); ok {
+		if rel, _, found := strings.Cut(rest, `"`); found {
+			return isExecutable(filepath.Join(os.Getenv("CLAUDE_PROJECT_DIR")+"/", rel))
+		}
+	}
+	if rest, ok := strings.CutPrefix(command, `d=$PWD; until [ -x "$d/`); ok {
+		if rel, _, found := strings.Cut(rest, `"`); found {
+			dir, _ := os.Getwd()
 			for dir != "" {
 				if isExecutable(filepath.Join(dir, rel)) {
 					return true
@@ -294,28 +275,6 @@ func hookCommandAvailable(command string) bool {
 				dir = parent
 			}
 			return false
-		}
-	}
-	if rest, ok := strings.CutPrefix(command, `[ ! -x "${CLAUDE_PROJECT_DIR}/`); ok {
-		if rel, _, found := strings.Cut(rest, `"`); found {
-			return isExecutable(filepath.Join(os.Getenv("CLAUDE_PROJECT_DIR")+"/", rel))
-		}
-	}
-	if rest, ok := strings.CutPrefix(command, "[ ! -x "); ok {
-		if raw, _, found := strings.Cut(rest, " ] || exec "); found {
-			path := raw
-			if strings.HasPrefix(raw, "'") && strings.HasSuffix(raw, "'") {
-				path = strings.ReplaceAll(raw[1:len(raw)-1], `'\''`, "'")
-			}
-			if filepath.IsAbs(path) && shellQuote(path) == raw {
-				return isExecutable(path)
-			}
-		}
-	}
-	if rest, ok := strings.CutPrefix(command, "command -v "); ok {
-		if name, _, found := strings.Cut(rest, " >/dev/null 2>&1 || exit 0; exec "); found {
-			_, err := exec.LookPath(name)
-			return err == nil
 		}
 	}
 	return true
@@ -382,28 +341,15 @@ func touchWorkingSet(store snapshot.Store, ev agent.Event) {
 // read-only ones. Errors just mean changes go unrecorded in that worktree —
 // logging the event matters more — and rec.Snapshot says so.
 //
-// A background shell command (see agent.Tool.Background) is still running when
-// its call ends: its snapshot is set aside then, and its changes recorded on
-// the call that finds it finished (agent.Tool.Awaited).
+// When a shell outlives its tool call, discard its snapshot: a later diff
+// would include unrelated work.
 func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Record) {
-	if ev.Tool.Awaited != "" && ev.Name == "PostToolUse" {
-		id := backgroundID(ev.SessionID, ev.Tool.Awaited)
-		if at, ok := store.SavedAt(id); ok && time.Since(at) > backgroundShellLimit {
-			store.Load(id) // drop it
-			rec.Snapshot = events.SnapshotOverBudget
-			return
-		}
-		recordShellChanges(store, ev, rec, id)
-		return
-	}
 	if !ev.Tool.Shell || ev.Tool.UseID == "" {
 		return
 	}
-	if ev.Tool.Background != "" && ev.Name == "PostToolUse" && ev.Tool.Status == "" {
-		if pre, ok := store.Load(ev.Tool.UseID); ok {
-			if err := store.Save(backgroundID(ev.SessionID, ev.Tool.Background), pre); err != nil {
-				rec.Snapshot = events.SnapshotFailed
-			}
+	if ev.Tool.Running {
+		if _, ok := store.Load(ev.Tool.UseID); ok {
+			rec.Snapshot = events.SnapshotBackground
 		}
 		return
 	}
@@ -427,18 +373,6 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 	case "PostToolUse", "PostToolUseFailure":
 		recordShellChanges(store, ev, rec, ev.Tool.UseID)
 	}
-}
-
-// backgroundShellLimit is how long a background shell command may run and
-// still have its changes recorded. Everything that changed in the worktree
-// while it ran is taken as its work, and the longer it runs, the likelier
-// that includes the developer's own edits.
-const backgroundShellLimit = 10 * time.Minute
-
-// backgroundID is the id a background shell command's snapshot is kept under
-// while it runs: its shell's id is only unique within the session.
-func backgroundID(session, shell string) string {
-	return "bg-" + session + "-" + shell
 }
 
 // recordShellChanges records on rec what the shell command whose snapshot was

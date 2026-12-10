@@ -339,7 +339,7 @@ Code's event names, they send Claude-shaped payloads; what differs (edit
 inputs, subagents, background shells, the turn's reply) is in
 [docs/copilot.md](docs/copilot.md). Copilot also runs a repository's Claude
 Code hooks: `log-hook` recognizes its payloads there and logs them as
-Copilot's, unless Copilot's own hooks do.
+Copilot's, deduplicating events delivered by more than one hook.
 
 Around each Bash call, `log-hook` snapshots the worktree's dirty files before
 the command and, when it finishes (`PostToolUse` or `PostToolUseFailure`),
@@ -363,8 +363,9 @@ most 500 ms; past that the command's edits go unrecorded, its record is marked
 
 The log file is `--file`, else `$SWARMIA_LOG_FILE`, else the state directory's
 `events.jsonl`. Appends are serialized with a file lock. User-scope hooks run
-`log-hook --skip-if-project-hooks`, standing down in repositories that have
-their own swarmia-cli hooks.
+`log-hook --skip-if-project-hooks`. For Claude Code and Codex they stand down
+when the project has its own matching hooks; for Copilot the first hook to
+record the event wins, regardless of scope.
 
 ### State directory
 

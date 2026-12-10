@@ -161,16 +161,6 @@ func (s Store) Save(id string, p Pending) error {
 }
 
 // Load retrieves and removes what was saved for id.
-// SavedAt is when the pending snapshot saved under id was saved, if there is
-// one.
-func (s Store) SavedAt(id string) (time.Time, bool) {
-	fi, err := os.Stat(s.pendingPath(id))
-	if err != nil {
-		return time.Time{}, false
-	}
-	return fi.ModTime(), true
-}
-
 func (s Store) Load(id string) (Pending, bool) {
 	path := s.pendingPath(id)
 	data, err := os.ReadFile(path)
@@ -325,6 +315,7 @@ func (s Store) Prune(now time.Time) {
 	_ = writeAtomic(marker, nil)
 	week := now.Add(-7 * 24 * time.Hour)
 	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour), nil)
+	removeOlderThan(filepath.Join(s.Dir, "copilot-receipts"), now.Add(-24*time.Hour), nil)
 	removeOlderThan(filepath.Join(s.Dir, "last"), week, nil)
 	removeOlderThan(filepath.Join(s.Dir, "sessions"), week, nil)
 	os.Remove(filepath.Join(s.Dir, "last.json")) // where older binaries kept the one worktree's

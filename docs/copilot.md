@@ -44,9 +44,11 @@ passes the repository root as `$COPILOT_PROJECT_DIR` (and
 through), so the hook command must never fail. Project hooks look for the
 repository's swarmia-cli and quietly do nothing without it (a teammate's
 fresh clone; Copilot cloud agent's sandbox); hooks running a binary by path or
-from `$PATH` check that it's there first. Only `bash`, the Unix shell's
-command, is set, not `powershell` or the cross-platform `command`: on Windows
-the hooks should have nothing to run (unverified).
+from `$PATH` check that it's there first. If an installed launcher fails
+(for example, because npm skipped its optional platform package), the hook
+keeps the error on stderr but still exits successfully. Only `bash`, the Unix
+shell's command, is set, not `powershell` or the cross-platform `command`: on
+Windows the hooks should have nothing to run (unverified).
 
 ### Claude Code's hooks
 
@@ -55,11 +57,9 @@ Copilot also runs a repository's `.claude/settings.json` and
 repository with swarmia-cli's Claude Code hooks alone already captures
 Copilot sessions. `log-hook --agent claude-code` recognizes a Copilot payload
 (it has a `timestamp`, which Claude Code's don't) and logs it as Copilot's,
-unless Copilot's own swarmia-cli hooks (any scope) log that event, so that with
-both installed every event is logged once. A hook for a different event, or a
-generated hook whose binary is missing, doesn't suppress the fallback. Custom
-shell commands are assumed to run because their behavior cannot be determined
-without executing them.
+just like Copilot's own hooks. When hooks deliver the same event, the first
+successful log append wins. Missing or broken launchers don't prevent another
+hook from recording the event.
 
 ## Payloads
 
@@ -90,13 +90,10 @@ A shell command that exits nonzero is a successful call: only the result text
 says how it exited (`<shellId: 1 completed with exit code 1>`), which is read
 as `failed` with the exit code.
 
-**Background shells** (`mode: async`) keep running after their
-`PostToolUse` ("command started in background"). Their snapshot is set aside
-then, and their changes recorded when `read_bash` reports the command
-finished, if within 10 minutes: everything that changed meanwhile is taken as
-the command's, and the longer it ran, the likelier that includes the
-developer's edits. A command stopped with `stop_bash` (a server, a watcher)
-isn't diffed.
+**Background shells** that keep running after `PostToolUse` are logged but
+not diffed. By the time `read_bash` reports completion or `stop_bash` stops
+the command, its writes can't be separated from later developer or agent
+edits. Commands that complete within the original tool call are still diffed.
 
 **Subagents** send events under their own session id, with
 `parent_agent_id`; they're folded into the parent's session, a subagent's

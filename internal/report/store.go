@@ -277,18 +277,15 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 		if !ok {
 			continue // a torn write
 		}
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		json.Unmarshal(rec.Event, &p)
-		newerRec := rec.Newer() || newer[p.SessionID]
-		all = append(all, logLine{line, p.SessionID, newerRec})
+		id := agent.RecordSessionID(rec.Agent, rec.Event)
+		newerRec := rec.Newer() || newer[id]
+		all = append(all, logLine{line, id, newerRec})
 		if newerRec {
 			continue
 		}
 		recs = append(recs, rec)
-		if p.SessionID != "" {
-			touched[p.SessionID] = true
+		if id != "" {
+			touched[id] = true
 		}
 	}
 	if len(recs) == 0 {

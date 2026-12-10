@@ -61,19 +61,19 @@ var copilotAgent = agentConfig{
 // node_modules, or Copilot cloud agent's sandbox, which runs a repository's
 // hooks too.
 func copilotRootedCommand(rel, args string) string {
-	return fmt.Sprintf(`d=${COPILOT_PROJECT_DIR:-$PWD}; until [ -x "$d/%[1]s" ] || [ -z "$d" ]; do d=${d%%/*}; done; [ -z "$d" ] || exec "$d/%[1]s" %[2]s`, rel, args)
+	return fmt.Sprintf(`d=${COPILOT_PROJECT_DIR:-$PWD}; until [ -x "$d/%[1]s" ] || [ -z "$d" ]; do d=${d%%/*}; done; [ -z "$d" ] || "$d/%[1]s" %[2]s || true`, rel, args)
 }
 
 // failSafeCommand runs cmd with args, but does nothing, quietly, if cmd isn't
 // installed (see copilotRootedCommand): an absolute path is checked for, a
-// name looked up on $PATH. Any other command (a --binary with arguments of its
-// own) can't fail the hook.
+// name looked up on $PATH. A launcher failure must not block Copilot either;
+// its stderr is still visible.
 func failSafeCommand(cmd, args string) string {
 	switch {
 	case strings.HasPrefix(cmd, "/") || strings.HasPrefix(cmd, "'/"):
-		return fmt.Sprintf("[ ! -x %[1]s ] || exec %[1]s %[2]s", cmd, args)
+		return fmt.Sprintf("[ ! -x %[1]s ] || %[1]s %[2]s || true", cmd, args)
 	case !strings.ContainsAny(cmd, " '\"\\$`;&|<>()"):
-		return fmt.Sprintf("command -v %[1]s >/dev/null 2>&1 || exit 0; exec %[1]s %[2]s", cmd, args)
+		return fmt.Sprintf("command -v %[1]s >/dev/null 2>&1 || exit 0; %[1]s %[2]s || true", cmd, args)
 	}
 	return cmd + " " + args + " || true"
 }

@@ -150,7 +150,7 @@ func TestInstallCopilotScopes(t *testing.T) {
 	if doc["model"] != "claude-sonnet-5.5" || doc["version"] != nil {
 		t.Errorf("local settings = %v", doc)
 	}
-	want := "[ ! -x /opt/bin/swarmia-cli ] || exec /opt/bin/swarmia-cli log-hook --agent copilot"
+	want := "[ ! -x /opt/bin/swarmia-cli ] || /opt/bin/swarmia-cli log-hook --agent copilot || true"
 	if got := copilotCommands(t, doc, "PreToolUse"); !reflect.DeepEqual(got, []string{want}) {
 		t.Errorf("PreToolUse = %v", got)
 	}
@@ -177,7 +177,7 @@ func TestInstallCopilotScopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = "command -v swarmia-cli >/dev/null 2>&1 || exit 0; exec swarmia-cli log-hook --agent copilot --skip-if-project-hooks"
+	want = "command -v swarmia-cli >/dev/null 2>&1 || exit 0; swarmia-cli log-hook --agent copilot --skip-if-project-hooks || true"
 	if got := copilotCommands(t, doc, "Stop"); !reflect.DeepEqual(got, []string{want}) {
 		t.Errorf("Stop = %v", got)
 	}
@@ -185,13 +185,41 @@ func TestInstallCopilotScopes(t *testing.T) {
 
 // A hook running swarmia-cli from outside the repository does nothing,
 // successfully, if it isn't there.
+func TestCopilotHookWithMissingNPMPlatform(t *testing.T) {
+	repo := copilotRepo(t)
+	rel := "node_modules/@swarmia/cli/bin/swarmia-cli"
+	path := filepath.Join(repo, rel)
+	launcher, err := os.ReadFile("../npm/cli/bin/swarmia-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, launcher, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, command string }{
+		{"project", copilotRootedCommand(rel, "log-hook --agent copilot")},
+		{"absolute", failSafeCommand(shellQuote(path), "log-hook --agent copilot")},
+		{"PATH", failSafeCommand("swarmia-cli", "log-hook --agent copilot")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("sh", "-c", tc.command)
+			cmd.Dir = repo
+			cmd.Env = append(os.Environ(), "COPILOT_PROJECT_DIR="+repo, "PATH="+filepath.Dir(path)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "no platform package") {
+				t.Fatalf("want a successful hook with the launcher diagnostic; got %q, %v", out, err)
+			}
+		})
+	}
+}
+
 func TestFailSafeCommand(t *testing.T) {
 	for cmd, want := range map[string]string{
-		"/opt/bin/swarmia-cli":   "[ ! -x /opt/bin/swarmia-cli ] || exec /opt/bin/swarmia-cli log-hook",
-		"'/my bin/swarmia-cli'":  "[ ! -x '/my bin/swarmia-cli' ] || exec '/my bin/swarmia-cli' log-hook",
-		"swarmia-cli":            "command -v swarmia-cli >/dev/null 2>&1 || exit 0; exec swarmia-cli log-hook",
+		"/opt/bin/swarmia-cli":   "[ ! -x /opt/bin/swarmia-cli ] || /opt/bin/swarmia-cli log-hook || true",
+		"'/my bin/swarmia-cli'":  "[ ! -x '/my bin/swarmia-cli' ] || '/my bin/swarmia-cli' log-hook || true",
+		"swarmia-cli":            "command -v swarmia-cli >/dev/null 2>&1 || exit 0; swarmia-cli log-hook || true",
 		"npx -y @swarmia/cli":    "npx -y @swarmia/cli log-hook || true",
-		"/nonexistent/swarmia-x": "[ ! -x /nonexistent/swarmia-x ] || exec /nonexistent/swarmia-x log-hook",
+		"/nonexistent/swarmia-x": "[ ! -x /nonexistent/swarmia-x ] || /nonexistent/swarmia-x log-hook || true",
 	} {
 		if got := failSafeCommand(cmd, "log-hook"); got != want {
 			t.Errorf("%s: %q, want %q", cmd, got, want)

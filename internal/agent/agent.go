@@ -245,13 +245,8 @@ type Tool struct {
 	// Shell is set for shell tools, whose changes are found by snapshotting
 	// the worktree around the call.
 	Shell bool
-	// Background is the id of a shell command that runs on after its call
-	// returns (a Copilot async shell): its changes are found when a later
-	// call reports it Awaited.
-	Background string
-	// Awaited is the id of a background shell command this call found
-	// finished.
-	Awaited string
+	// Running means the shell command outlived its tool call.
+	Running bool
 	// Status is how a finished call ended: StatusOK, StatusFailed or
 	// StatusInterrupted, or empty if the agent doesn't say.
 	Status string
@@ -324,7 +319,7 @@ func (a *Agent) Parse(payload []byte) (ev Event, ok bool) {
 		}
 	}
 	if a.copilot {
-		parseCopilot(&ev, p.ToolInput, p.ToolResult, p.ParentAgentID)
+		parseCopilot(&ev, p.ToolInput.Mode == "async", p.ToolResult, p.ParentAgentID)
 	}
 	return ev, true
 }
@@ -335,9 +330,8 @@ type toolInput struct {
 	Command  textOrNone `json:"command"`
 	Skill    textOrNone `json:"skill"`
 	// Copilot's
-	Path    string `json:"path"`
-	Mode    string `json:"mode"`    // a shell's: "sync" or "async"
-	ShellID string `json:"shellId"` // an async shell's, or what read_bash reads
+	Path string `json:"path"`
+	Mode string `json:"mode"`
 }
 
 // UnmarshalJSON reads a tool input that isn't an object (Copilot sends a
@@ -373,12 +367,10 @@ var copilotShellStarted = regexp.MustCompile(`<command started in background wit
 // one the agent wrote, and its turn's end as a SubagentStop.
 //
 // A shell command that exits nonzero still succeeds as a tool call; only its
-// result says how it exited. An async shell (mode "async") keeps running
-// after its PostToolUse: its changes are snapshotted when read_bash reports it
-// finished (see Tool.Background, Tool.Awaited).
-func parseCopilot(ev *Event, in toolInput, result copilotToolResult, parent string) {
+// result says how it exited. A background shell may still be running.
+func parseCopilot(ev *Event, async bool, result copilotToolResult, parent string) {
 	if parent != "" {
-		ev.SessionID = parent
+		ev.SessionID = copilotSessionID(ev.SessionID, parent)
 		switch ev.Name {
 		case "UserPromptSubmit":
 			ev.Injected = true
@@ -387,33 +379,38 @@ func parseCopilot(ev *Event, in toolInput, result copilotToolResult, parent stri
 		}
 	}
 	t := &ev.Tool
-	switch {
-	case t.Shell && in.Mode == "async":
-		t.Background = in.ShellID
-		if m := copilotShellStarted.FindStringSubmatch(result.Text); m != nil {
-			t.Background = m[1]
-		}
-		if t.Background == "" { // can't be paired with its end: snapshot it as a sync one
-			break
-		}
-		if ev.Name == "PostToolUse" && copilotShellStarted.MatchString(result.Text) {
-			t.Status = "" // still running
-			return
-		}
-		fallthrough
-	case t.Shell:
-		if m := copilotShellDone.FindStringSubmatch(result.Text); m != nil && ev.Name == "PostToolUse" && m[2] != "0" {
-			if n, err := strconv.Atoi(m[2]); err == nil {
+	if t.Shell && ev.Name == "PostToolUse" {
+		if copilotShellStarted.MatchString(result.Text) {
+			t.Running, t.Status = true, ""
+		} else if m := copilotShellDone.FindStringSubmatch(result.Text); m != nil {
+			if n, err := strconv.Atoi(m[2]); err == nil && n != 0 {
 				t.Status, t.ExitCode = StatusFailed, &n
 			}
-		}
-	case t.Name == "read_bash":
-		// Only a command that finished: one stopped with stop_bash is a
-		// server or a watcher, which writes no code.
-		if m := copilotShellDone.FindStringSubmatch(result.Text); m != nil && ev.Name == "PostToolUse" {
-			t.Awaited = m[1]
+		} else if async {
+			t.Running, t.Status = true, ""
 		}
 	}
+}
+
+// RecordSessionID returns the session a record belongs to, without parsing
+// the rest of the event. Copilot subagents belong to their parent session.
+func RecordSessionID(agentName string, payload []byte) string {
+	var p struct {
+		SessionID     string `json:"session_id"`
+		ParentAgentID string `json:"parent_agent_id"`
+	}
+	_ = json.Unmarshal(payload, &p)
+	if agentName == Copilot.Name {
+		return copilotSessionID(p.SessionID, p.ParentAgentID)
+	}
+	return p.SessionID
+}
+
+func copilotSessionID(id, parent string) string {
+	if parent != "" {
+		return parent
+	}
+	return id
 }
 
 // toolStatus reads how a finished tool call ended from an agent that reports
