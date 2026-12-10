@@ -55,7 +55,7 @@ func TestTotalsDeduplicatesAndSplitsSubagents(t *testing.T) {
 	)
 
 	var tr Tracker
-	if err := tr.Update(ClaudeTranscript, main); err != nil {
+	if err := tr.Update(ClaudeTranscript, main, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	want := []Totals{
@@ -74,20 +74,20 @@ func TestUpdateIsIncremental(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sess.jsonl")
 	write(t, path, assistant("m1", "r1", "m", 1, 1, 0, 0))
 	var tr Tracker
-	tr.Update(ClaudeTranscript, path)
+	tr.Update(ClaudeTranscript, path, time.Time{})
 
 	partial := assistant("m2", "r2", "m", 1, 1, 0, 0)
 	appendTo(t, path, assistant("m1", "r1", "m", 1, 1, 0, 0)+"\n"+partial[:20])
-	tr.Update(ClaudeTranscript, path)
+	tr.Update(ClaudeTranscript, path, time.Time{})
 	if got := tr.Totals()[0].Requests; got != 1 {
 		t.Fatalf("after partial append: %d requests, want 1", got)
 	}
 	appendTo(t, path, partial[20:]+"\n")
-	tr.Update(ClaudeTranscript, path)
+	tr.Update(ClaudeTranscript, path, time.Time{})
 	if got := tr.Totals()[0].Requests; got != 2 {
 		t.Errorf("after completing the line: %d requests, want 2", got)
 	}
-	tr.Update(ClaudeTranscript, path) // nothing new
+	tr.Update(ClaudeTranscript, path, time.Time{}) // nothing new
 	if got := tr.Totals()[0].Requests; got != 2 {
 		t.Errorf("re-read counted twice: %d", got)
 	}
@@ -99,9 +99,9 @@ func TestRewrittenTranscriptStartsOver(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sess.jsonl")
 	write(t, path, assistant("m1", "r1", "m", 1, 1, 0, 0), assistant("m2", "r2", "m", 1, 1, 0, 0))
 	var tr Tracker
-	tr.Update(ClaudeTranscript, path)
+	tr.Update(ClaudeTranscript, path, time.Time{})
 	write(t, path, assistant("m9", "r9", "m", 1, 1, 0, 0))
-	tr.Update(ClaudeTranscript, path)
+	tr.Update(ClaudeTranscript, path, time.Time{})
 	if got := tr.Totals()[0].Requests; got != 1 {
 		t.Errorf("requests = %d, want 1 after rewrite", got)
 	}
@@ -113,7 +113,7 @@ func TestCacheCreationWithoutBreakdown(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sess.jsonl")
 	write(t, path, `{"type":"assistant","requestId":"r","message":{"id":"m","model":"x","usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":42}}}`)
 	var tr Tracker
-	tr.Update(ClaudeTranscript, path)
+	tr.Update(ClaudeTranscript, path, time.Time{})
 	if got := tr.Totals()[0]; got.CacheCreation5mInputTokens != 42 || got.CacheCreation1hInputTokens != 0 || got.Speed != "standard" {
 		t.Errorf("totals = %+v", got)
 	}
@@ -122,7 +122,7 @@ func TestCacheCreationWithoutBreakdown(t *testing.T) {
 func TestIgnoresMissingAndUnexpectedPaths(t *testing.T) {
 	var tr Tracker
 	for _, p := range []string{"", "relative.jsonl", "/etc/passwd", filepath.Join(t.TempDir(), "missing.jsonl")} {
-		if err := tr.Update(ClaudeTranscript, p); err != nil {
+		if err := tr.Update(ClaudeTranscript, p, time.Time{}); err != nil {
 			t.Errorf("Update(%q) = %v", p, err)
 		}
 	}
@@ -152,7 +152,7 @@ func TestCodexRollout(t *testing.T) {
 		tokenCount(2500, 900, 180, 60),
 	)
 	var tr Tracker
-	if err := tr.Update(CodexRollout, path); err != nil {
+	if err := tr.Update(CodexRollout, path, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	want := []Totals{{Model: "gpt-6", Speed: "standard", Requests: 2,
@@ -163,7 +163,7 @@ func TestCodexRollout(t *testing.T) {
 
 	// Incremental: a new turn on another model counts only its own usage.
 	appendTo(t, path, turnContext("gpt-6-mini")+"\n"+tokenCount(4000, 2000, 200, 60)+"\n")
-	if err := tr.Update(CodexRollout, path); err != nil {
+	if err := tr.Update(CodexRollout, path, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	got := tr.Totals()
@@ -197,12 +197,76 @@ func TestCodexRolloutCountsEachResponseOwnUsage(t *testing.T) {
 		tokenCountWithLast([4]int64{90_000, 10_000, 300, 50}, [4]int64{90_000, 10_000, 300, 50}), // restarted
 	)
 	var tr Tracker
-	if err := tr.Update(CodexRollout, path); err != nil {
+	if err := tr.Update(CodexRollout, path, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	want := []Totals{{Model: "gpt-6", Speed: "standard", Requests: 3,
 		InputTokens: 10_000 + 10_000 + 80_000, CacheReadInputTokens: 60_000 + 70_000 + 10_000,
 		OutputTokens: 1200, ReasoningOutputTokens: 250}}
+	if got := tr.Totals(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("totals = %+v\nwant %+v", got, want)
+	}
+}
+
+// at adds a timestamp to a transcript line.
+func at(ts, line string) string {
+	return fmt.Sprintf(`{"timestamp":%q,`, ts) + line[1:]
+}
+
+// A session forked or resumed under a new id starts with a copy of its parent's
+// transcript, which keeps the parent's timestamps. Only the session's own
+// responses and skills count.
+func TestSkipsHistoryCopiedFromAnotherSession(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "fork.jsonl")
+	write(t, main,
+		at("2026-11-12T09:00:00.000Z", assistant("m1", "r1", "claude-opus-5-5", 2, 100, 1000, 0)),
+		command("2026-11-12T09:01:00.000Z", "greet", ""),
+		skillContent("2026-11-12T09:01:00.100Z", ""),
+		at("2026-11-12T10:00:00.400Z", assistant("m2", "r2", "claude-opus-5-5", 3, 200, 2000, 0)),
+		command("2026-11-12T10:01:00.000Z", "review", ""),
+		skillContent("2026-11-12T10:01:00.100Z", ""),
+	)
+	write(t, filepath.Join(dir, "fork", "subagents", "a.jsonl"),
+		at("2026-11-12T09:30:00.000Z", assistant("s1", "rs1", "claude-fable-5-1", 5, 7, 0, 0)),
+	)
+	var tr Tracker
+	if err := tr.Update(ClaudeTranscript, main, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	want := []Totals{{Model: "claude-opus-5-5", Speed: "standard", Requests: 1,
+		InputTokens: 3, OutputTokens: 200, CacheReadInputTokens: 2000, WebFetchRequests: 1}}
+	if got := tr.Totals(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Totals =\n%+v\nwant\n%+v", got, want)
+	}
+	if got := tr.Skills(); len(got) != 1 || got[0].Name != "review" {
+		t.Errorf("Skills() = %+v, want only review", got)
+	}
+
+	// Counts saved without a session start, by an older version, start over.
+	var old Tracker
+	old.Update(ClaudeTranscript, main, time.Time{})
+	old.Update(ClaudeTranscript, main, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC))
+	if got := old.Totals(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Totals after an older version's counts =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// Codex doesn't copy a parent's lines into a fork, so a rollout's lines from before the session
+// start are its own.
+func TestCodexCountsLinesFromBeforeSessionStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout-2026-10-07T12-00-00-abc.jsonl")
+	write(t, path,
+		turnContext("gpt-6"),
+		tokenCount(1000, 0, 100, 40), // at 12:00
+		strings.Replace(tokenCount(2500, 900, 180, 60), "12:00:00", "13:00:00", 1),
+	)
+	var tr Tracker
+	if err := tr.Update(CodexRollout, path, time.Date(2026, 10, 7, 12, 30, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	want := []Totals{{Model: "gpt-6", Speed: "standard", Requests: 2,
+		InputTokens: 1600, CacheReadInputTokens: 900, OutputTokens: 180, ReasoningOutputTokens: 60}}
 	if got := tr.Totals(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("totals = %+v\nwant %+v", got, want)
 	}
@@ -249,7 +313,7 @@ func TestSkillsTypedByTheDeveloper(t *testing.T) {
 	write(t, filepath.Join(dir, "s", "subagents", "a.jsonl"),
 		command("2026-11-12T10:05:00.000Z", "greet", ""), skillContent("2026-11-12T10:05:00.100Z", ""))
 	var tr Tracker
-	if err := tr.Update(ClaudeTranscript, main); err != nil {
+	if err := tr.Update(ClaudeTranscript, main, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	want := []Skill{{At: time.Date(2026, 11, 12, 10, 3, 0, 1e8, time.UTC), Name: "greet"}}
@@ -259,9 +323,9 @@ func TestSkillsTypedByTheDeveloper(t *testing.T) {
 
 	// The command and its content can land in separate reads.
 	appendTo(t, main, command("2026-11-12T10:06:00.000Z", "plugin:review", "")+"\n")
-	tr.Update(ClaudeTranscript, main)
+	tr.Update(ClaudeTranscript, main, time.Time{})
 	appendTo(t, main, skillContent("2026-11-12T10:06:00.100Z", "")+"\n")
-	tr.Update(ClaudeTranscript, main)
+	tr.Update(ClaudeTranscript, main, time.Time{})
 	if got := tr.Skills(); len(got) != 2 || got[1].Name != "plugin:review" {
 		t.Errorf("Skills() across reads = %+v", got)
 	}
@@ -281,7 +345,7 @@ func TestCodexSkillsTypedByTheDeveloper(t *testing.T) {
 		`{"timestamp":"2026-11-12T18:59:00.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"tools.exec_command({cmd:\"cat .agents/skills/greet/SKILL.md\"})"}}`,
 	)
 	var tr Tracker
-	if err := tr.Update(CodexRollout, path); err != nil {
+	if err := tr.Update(CodexRollout, path, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	want := []Skill{{At: time.Date(2026, 11, 12, 18, 57, 0, 308e6, time.UTC), Name: "greet"}}
@@ -304,10 +368,68 @@ func TestNullFileEntry(t *testing.T) {
 	if got := tr.Skills(); len(got) != 0 {
 		t.Errorf("Skills = %+v, want none", got)
 	}
-	if err := tr.Update(ClaudeTranscript, path); err != nil {
+	if err := tr.Update(ClaudeTranscript, path, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := tr.Totals(); len(got) != 1 || got[0].Requests != 1 {
 		t.Errorf("Totals after Update = %+v, want 1 request", got)
+	}
+}
+
+// Counts saved before the session start changed (or by an older version,
+// without one) are kept while the transcript to recount is gone.
+func TestKeepsCountsWhenTranscriptIsGone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sess.jsonl")
+	write(t, path, assistant("m1", "r1", "m", 1, 1, 0, 0))
+	var tr Tracker
+	if err := tr.Update(ClaudeTranscript, path, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Update(ClaudeTranscript, path, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.Totals(); len(got) != 1 || got[0].Requests != 1 {
+		t.Errorf("Totals = %+v, want the 1 request counted before", got)
+	}
+}
+
+func TestKeepsCountsOfGoneSubagentTranscript(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sess.jsonl")
+	sub := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents", "agent-1.jsonl")
+	write(t, path, assistant("m1", "r1", "m", 1, 1, 0, 0))
+	write(t, sub, assistant("m2", "r2", "m", 1, 1, 0, 0))
+	var tr Tracker
+	if err := tr.Update(ClaudeTranscript, path, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Update(ClaudeTranscript, path, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	var requests int64
+	for _, tot := range tr.Totals() {
+		requests += tot.Requests
+	}
+	if requests != 2 {
+		t.Errorf("Totals = %+v, want both requests counted before", tr.Totals())
+	}
+
+	// Once the file is back, it is counted again with the new start.
+	write(t, sub, at("2026-11-12T09:00:00Z", assistant("m2", "r2", "m", 1, 1, 0, 0)),
+		at("2026-11-12T11:00:00Z", assistant("m3", "r3", "m", 1, 1, 0, 0)))
+	if err := tr.Update(ClaudeTranscript, path, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	requests = 0
+	for _, tot := range tr.Totals() {
+		requests += tot.Requests
+	}
+	if requests != 2 {
+		t.Errorf("Totals = %+v, want the main request and the subagent's own one", tr.Totals())
 	}
 }

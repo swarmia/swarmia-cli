@@ -14,6 +14,10 @@
 // lines with identical usage; only the first counts (the same rule as
 // ccusage).
 //
+// A Claude Code session forked or resumed under a new id starts with a copy of
+// its parent's transcript, timestamps included, so lines from before the session
+// started aren't counted.
+//
 // Codex writes a "rollout" per session, with a token_count event after each
 // model response holding the session's cumulative usage so far; the model is
 // in the turn_context lines before it. A response's usage is the difference
@@ -78,12 +82,18 @@ const (
 // Tracker accumulates usage across a session's transcript files.
 type Tracker struct {
 	Files map[string]*fileState `json:"files"`
+	// Since is the session start the counts skip lines before. When it changes,
+	// or wasn't recorded by an older version, counting starts over.
+	Since time.Time `json:"since"`
 }
 
 type fileState struct {
 	Offset int64              `json:"offset"`
 	Totals map[string]*Totals `json:"totals,omitempty"`
 	Skills []Skill            `json:"skills,omitempty"`
+	// Recount marks counts kept from before Since changed, while the file
+	// couldn't be read. They are redone once it can be.
+	Recount bool `json:"recount,omitempty"`
 	claudeState
 	codexState
 }
@@ -113,14 +123,29 @@ type codexState struct {
 }
 
 // Update reads whatever was appended to the session's transcript (and, for
-// Claude Code, its subagents' transcripts) since the last call. A file that
-// shrank was rewritten, so it is re-read from the start.
-func (t *Tracker) Update(format Format, transcriptPath string) error {
+// Claude Code, its subagents' transcripts) since the last call. Claude Code's
+// lines from before since are skipped. A file that shrank was rewritten, so it is re-read from
+// the start.
+func (t *Tracker) Update(format Format, transcriptPath string, since time.Time) error {
 	if !filepath.IsAbs(transcriptPath) || !strings.HasSuffix(transcriptPath, ".jsonl") {
 		return nil // not a transcript path we recognise
 	}
-	if t.Files == nil {
-		t.Files = map[string]*fileState{}
+	if t.Files == nil || !t.Since.Equal(since) {
+		if _, err := os.Stat(transcriptPath); err != nil {
+			// Keep the counts there are until they can be redone.
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		files := map[string]*fileState{}
+		for path, st := range t.Files {
+			if _, err := os.Stat(path); err != nil && st != nil {
+				st.Recount = true
+				files[path] = st
+			}
+		}
+		t.Files, t.Since = files, since
 	}
 	files := []string{transcriptPath}
 	if format == ClaudeTranscript {
@@ -130,11 +155,17 @@ func (t *Tracker) Update(format Format, transcriptPath string) error {
 	var firstErr error
 	for i, path := range files {
 		st := t.Files[path]
+		if st != nil && st.Recount {
+			if _, err := os.Stat(path); err != nil {
+				continue
+			}
+			st = nil
+		}
 		if st == nil {
 			st = &fileState{}
 			t.Files[path] = st
 		}
-		if err := st.read(path, format, i > 0); err != nil && firstErr == nil && !os.IsNotExist(err) {
+		if err := st.read(path, format, i > 0, since); err != nil && firstErr == nil && !os.IsNotExist(err) {
 			firstErr = err
 		}
 	}
@@ -189,8 +220,9 @@ func (t *Tracker) Skills() []Skill {
 
 // entry is the part of a transcript line usage needs.
 type entry struct {
-	Type      string `json:"type"`
-	RequestID string `json:"requestId"`
+	Type      string    `json:"type"`
+	Timestamp time.Time `json:"timestamp"`
+	RequestID string    `json:"requestId"`
 	Message   struct {
 		ID    string `json:"id"`
 		Model string `json:"model"`
@@ -296,6 +328,12 @@ func (st *fileState) codexLine(line []byte) {
 	st.addTotals(t)
 }
 
+// copied tells if a line is from before the session started, i.e. copied from
+// the session it was forked or resumed from. Lines without a time count.
+func copied(at, since time.Time) bool {
+	return !at.IsZero() && at.Before(since)
+}
+
 func (st *fileState) addTotals(t Totals) {
 	bucket := t.Model + "\x00" + t.Speed
 	if t.Subagent {
@@ -308,7 +346,7 @@ func (st *fileState) addTotals(t Totals) {
 	}
 }
 
-func (st *fileState) read(path string, format Format, subagent bool) error {
+func (st *fileState) read(path string, format Format, subagent bool, since time.Time) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -343,7 +381,7 @@ func (st *fileState) read(path string, format Format, subagent bool) error {
 		if format == CodexRollout {
 			st.codexLine(line)
 		} else {
-			st.claudeLine(line, subagent)
+			st.claudeLine(line, subagent, since)
 		}
 	}
 	st.Offset += int64(end + 1)
@@ -372,13 +410,13 @@ type skillEntry struct {
 
 // claudeSkill notes a typed command, and records it as a skill when the
 // skill's content follows.
-func (st *fileState) claudeSkill(line []byte) {
+func (st *fileState) claudeSkill(line []byte, since time.Time) {
 	command, skill := bytes.Contains(line, commandMarker), bytes.Contains(line, skillMarker)
 	if !command && !skill {
 		return
 	}
 	var e skillEntry
-	if json.Unmarshal(line, &e) != nil || e.Type != "user" {
+	if json.Unmarshal(line, &e) != nil || e.Type != "user" || copied(e.Timestamp, since) {
 		return
 	}
 	text := messageText(e.Message)
@@ -465,9 +503,9 @@ func (st *fileState) codexSkill(line []byte) {
 
 // claudeLine folds in one transcript line if it's an API response's usage,
 // and in the main transcript notes typed skills.
-func (st *fileState) claudeLine(line []byte, subagent bool) {
+func (st *fileState) claudeLine(line []byte, subagent bool, since time.Time) {
 	if !subagent {
-		st.claudeSkill(line)
+		st.claudeSkill(line, since)
 	}
 	if !bytes.Contains(line, usageMarker) {
 		return
@@ -481,6 +519,9 @@ func (st *fileState) claudeLine(line []byte, subagent bool) {
 		return // another content block of the same response
 	}
 	st.LastKey = key
+	if copied(e.Timestamp, since) {
+		return
+	}
 	if e.Message.Model == "" || strings.HasPrefix(e.Message.Model, "<") {
 		return // e.g. <synthetic> placeholders for errors
 	}

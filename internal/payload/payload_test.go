@@ -165,7 +165,7 @@ func TestBuildFallsBackToTheUsageModel(t *testing.T) {
 		return `{"type":"assistant","requestId":"r` + id + `","message":{"id":"m` + id + `","model":"` + model + `","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n"
 	}
 	os.WriteFile(tr, []byte(line("1", "claude-small")+line("2", "claude-big")+line("3", "claude-big")), 0o600)
-	s.Usage.Update(usage.ClaudeTranscript, tr)
+	s.Usage.Update(usage.ClaudeTranscript, tr, time.Time{})
 	if p := only(t, s, contextFor(map[string]RepoInfo{"/src/app": app})); p.Model != "claude-big" {
 		t.Errorf("model = %q, want claude-big", p.Model)
 	}
@@ -253,7 +253,7 @@ func TestBuildSendsTypedSkills(t *testing.T) {
 		{At: at.Add(time.Minute), Text: "now run it"},
 	}
 	s.Usage = &usage.Tracker{}
-	if err := s.Usage.Update(usage.ClaudeTranscript, transcript); err != nil {
+	if err := s.Usage.Update(usage.ClaudeTranscript, transcript, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	withheld := app
@@ -426,12 +426,23 @@ func TestBuildSkipsEmptySessions(t *testing.T) {
 	if p, ok := Build(s, ctx); ok {
 		t.Errorf("payload with no requests read = %+v, want none", p)
 	}
-	s.Usage.Update(usage.ClaudeTranscript, tr)
+	s.Usage.Update(usage.ClaudeTranscript, tr, time.Time{})
 	only(t, s, ctx)
 
 	s.Usage = nil
 	s.Turns = []report.Turn{{At: at, Text: "hi"}}
 	only(t, s, ctx)
+
+	// Once the server has the session, an empty one replaces it.
+	s.Turns = nil
+	s.Delivery = &report.Delivery{Hash: "h", SentAt: at, Rejected: "bad"}
+	if p, ok := Build(s, ctx); ok {
+		t.Errorf("payload for a rejected session = %+v, want none", p)
+	}
+	s.Delivery.Rejected = ""
+	if p := only(t, s, ctx); len(p.Usage) != 0 {
+		t.Errorf("usage = %+v, want none", p.Usage)
+	}
 }
 
 // The last activity is the latest prompt, reply or tool call, not the

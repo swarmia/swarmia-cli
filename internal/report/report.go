@@ -933,7 +933,7 @@ func UpdateUsage(sessions []*Session) {
 			continue
 		}
 		before, _ := json.Marshal(s.Usage)
-		if !s.Try(FailedUsage, func() { _ = s.Usage.Update(ag.Transcript, s.TranscriptPath) }) {
+		if !s.Try(FailedUsage, func() { _ = s.Usage.Update(ag.Transcript, s.TranscriptPath, s.StartedAt) }) {
 			// A half-done update could count some lines twice once retried.
 			s.Usage = &usage.Tracker{}
 			_ = json.Unmarshal(before, s.Usage)

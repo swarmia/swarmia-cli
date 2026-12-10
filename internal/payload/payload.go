@@ -235,9 +235,13 @@ func Build(s *report.Session, ctx Context) (Payload, bool) {
 // isEmpty reports whether nothing happened in s: no turn, tool call or model
 // request. That's a session the agent replaced as soon as it started it
 // (/clear, resuming another) or one quit right away. If anything happens in
-// it later, it is sent then.
+// it later, it is sent then. A session the server accepted before is sent
+// anyway, to replace what it has.
 func isEmpty(s *report.Session) bool {
 	if len(s.Turns) > 0 || len(s.Tools) > 0 || len(s.Edits) > 0 {
+		return false
+	}
+	if s.Delivery != nil && s.Delivery.Rejected == "" {
 		return false
 	}
 	if s.Usage != nil {

@@ -28,7 +28,7 @@ const Retention = 30 * 24 * time.Hour
 // worktree does, and each may have its own swarmia-cli), so bump it when an
 // older binary would lose or misread something in a new session file: older
 // binaries then leave such sessions, and their events, alone.
-const SessionFormat = 5 // 2: tools carry status and exit_code; 3: edits, commits and AI lines carry their worktree; 4: prompts become turns, with their end and the agent's reply; 5: sessions can be partial
+const SessionFormat = 6 // 2: tools carry status and exit_code; 3: edits, commits and AI lines carry their worktree; 4: prompts become turns, with their end and the agent's reply; 5: sessions can be partial; 6: usage records the session start it skips lines before
 
 // Store keeps one JSON file per session under Dir. Files are owner-only: they
 // hold prompts and the agent's code.

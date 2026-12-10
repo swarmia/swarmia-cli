@@ -229,7 +229,9 @@ compute cost — prices change and depend on contracts — so the server prices
 these counts. Each API response counts once (Claude Code writes one transcript
 line per content block, which the client deduplicates by message and request
 id; Codex records each response's usage alongside a cumulative total, and the
-client counts a response when the total changes).
+client counts a response when the total changes). In Claude Code, a session
+forked or resumed under a new id starts with a copy of its parent's transcript; the copied
+responses, from before the session's `started_at`, count only in the parent.
 
 | Field | Type | Description |
 |---|---|---|
