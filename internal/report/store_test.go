@@ -838,3 +838,75 @@ func TestProcessRefoldsSessionWhoseRecordPanicked(t *testing.T) {
 		}
 	}
 }
+
+// A run that saves the sessions but dies before emptying the log leaves the
+// next run the same records again, followed by new ones.
+func TestProcessRefoldingALogAddsNothing(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t0.Add(-time.Hour), "me@example.com", "base", map[string]string{"README": "hi\n"})
+	f.log(t0, map[string]any{"hook_event_name": "SessionStart", "model": "claude-test"})
+	f.log(t0.Add(time.Second), map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "write gen"})
+	code := lines(4, "func generated%d() string { return \"value from the agent\" }")
+	f.agentWrite(t0.Add(2*time.Second), "gen.go", code, nil)
+	shell := func(at time.Time, command, snapshot string, changes []events.FileChange) {
+		raw, _ := json.Marshal(map[string]any{"hook_event_name": "PostToolUse", "session_id": "sess-1",
+			"tool_name": "Bash", "tool_input": map[string]any{"command": command}})
+		f.recs = append(f.recs, events.Record{LoggedAt: at.Format(time.RFC3339), Git: &events.Git{Root: f.root},
+			Event: raw, Snapshot: snapshot, Changes: changes})
+	}
+	shell(t0.Add(3*time.Second), "./codegen.sh", "", []events.FileChange{{Path: "api.go", Hunks: [][]string{
+		{"+package gen", "+func Generated() string { return \"generated value\" }"},
+	}}})
+	shell(t0.Add(4*time.Second), "make", events.SnapshotOverBudget, nil)
+	f.log(t0.Add(5*time.Second), map[string]any{"hook_event_name": "Stop", "last_assistant_message": "done"})
+	f.commit(t0.Add(time.Minute), "me@example.com", "gen", map[string]string{
+		"gen.go": code, "api.go": "package gen\nfunc Generated() string { return \"generated value\" }\n",
+	})
+	batch := f.recs
+	f.recs = nil
+	f.log(t0.Add(2*time.Minute), map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "thanks"})
+	later := f.recs
+
+	once := t.TempDir()
+	writeLog(t, filepath.Join(once, "events.jsonl"), batch)
+	f.process(t, once, t0.Add(time.Hour))
+	writeLog(t, filepath.Join(once, "events.jsonl"), later)
+	a := f.process(t, once, t0.Add(time.Hour)).Sessions[0]
+
+	twice := t.TempDir()
+	writeLog(t, filepath.Join(twice, "events.jsonl"), batch)
+	f.process(t, twice, t0.Add(time.Hour))
+	writeLog(t, filepath.Join(twice, "events.jsonl"), slices.Concat(batch, later))
+	b := f.process(t, twice, t0.Add(time.Hour)).Sessions[0]
+
+	if len(a.Turns) != 2 || len(a.Tools) != 3 || a.ShellUnrecorded != 1 {
+		t.Fatalf("turns=%d tools=%d unrecorded=%d, want 2, 3, 1", len(a.Turns), len(a.Tools), a.ShellUnrecorded)
+	}
+	b.Attribution.ComputedAt, b.LastBatch = a.Attribution.ComputedAt, a.LastBatch
+	ja, _ := json.Marshal(a)
+	jb, _ := json.Marshal(b)
+	if string(ja) != string(jb) {
+		t.Errorf("refolded session differs from a single fold:\n%s\n%s", jb, ja)
+	}
+}
+
+// Hooks configured twice can log a copy of a session's last folded record after
+// the run, behind new records of the session. Those new records are folded.
+func TestProcessFoldsRecordsBeforeALateDuplicate(t *testing.T) {
+	f := newFixture(t)
+	f.log(t0, map[string]any{"hook_event_name": "SessionStart", "model": "claude-test"})
+	f.log(t0.Add(time.Second), map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "first"})
+	f.log(t0.Add(2*time.Second), map[string]any{"hook_event_name": "Stop", "last_assistant_message": "done"})
+	batch := f.recs
+	f.recs = nil
+	f.log(t0.Add(time.Minute), map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "second"})
+	later := append(f.recs, batch[len(batch)-1])
+
+	dir := t.TempDir()
+	writeLog(t, filepath.Join(dir, "events.jsonl"), batch)
+	f.process(t, dir, t0.Add(time.Hour))
+	writeLog(t, filepath.Join(dir, "events.jsonl"), later)
+	if s := f.process(t, dir, t0.Add(time.Hour)).Sessions[0]; len(s.Turns) != 2 {
+		t.Errorf("turns = %d, want 2", len(s.Turns))
+	}
+}
