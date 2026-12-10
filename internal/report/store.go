@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -293,7 +294,30 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	if len(recs) == 0 {
 		return 0, nil // nothing this version can fold; leave the log as it is
 	}
+	// A session's LastRecord marks a replay only if the log starts with the
+	// batch it came from. A copy of it elsewhere is an event logged twice.
+	replayed := map[string]bool{}
+	for id := range touched {
+		s, ok := byID[id]
+		if !ok || s.LastRecord == "" {
+			continue
+		}
+		r, checked := replayed[s.LastBatch]
+		if !checked {
+			r = startsWithBatch(data, s.LastBatch)
+			replayed[s.LastBatch] = r
+		}
+		if !r {
+			s.LastRecord = ""
+		}
+	}
 	failed := Fold(byID, recs, fallbackRoot)
+	batch := batchID(data)
+	for id := range touched {
+		if s, ok := byID[id]; ok && !failed[id] {
+			s.LastBatch = batch
+		}
+	}
 	var kept []byte
 	folded := 0
 	for _, l := range all {
@@ -324,6 +348,16 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 		}
 	}
 	return folded, nil
+}
+
+func batchID(data []byte) string {
+	return fmt.Sprintf("%d:%x", len(data), sha256.Sum256(data))
+}
+
+func startsWithBatch(data []byte, batch string) bool {
+	size, _, _ := strings.Cut(batch, ":")
+	n, err := strconv.Atoi(size)
+	return err == nil && n >= 0 && n <= len(data) && batchID(data[:n]) == batch
 }
 
 func processLock(stateDir string, wait bool) (func(), error) {

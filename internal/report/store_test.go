@@ -882,10 +882,31 @@ func TestProcessRefoldingALogAddsNothing(t *testing.T) {
 	if len(a.Turns) != 2 || len(a.Tools) != 3 || a.ShellUnrecorded != 1 {
 		t.Fatalf("turns=%d tools=%d unrecorded=%d, want 2, 3, 1", len(a.Turns), len(a.Tools), a.ShellUnrecorded)
 	}
-	b.Attribution.ComputedAt = a.Attribution.ComputedAt
+	b.Attribution.ComputedAt, b.LastBatch = a.Attribution.ComputedAt, a.LastBatch
 	ja, _ := json.Marshal(a)
 	jb, _ := json.Marshal(b)
 	if string(ja) != string(jb) {
 		t.Errorf("refolded session differs from a single fold:\n%s\n%s", jb, ja)
+	}
+}
+
+// Hooks configured twice can log a copy of a session's last folded record after
+// the run, behind new records of the session. Those new records are folded.
+func TestProcessFoldsRecordsBeforeALateDuplicate(t *testing.T) {
+	f := newFixture(t)
+	f.log(t0, map[string]any{"hook_event_name": "SessionStart", "model": "claude-test"})
+	f.log(t0.Add(time.Second), map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "first"})
+	f.log(t0.Add(2*time.Second), map[string]any{"hook_event_name": "Stop", "last_assistant_message": "done"})
+	batch := f.recs
+	f.recs = nil
+	f.log(t0.Add(time.Minute), map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "second"})
+	later := append(f.recs, batch[len(batch)-1])
+
+	dir := t.TempDir()
+	writeLog(t, filepath.Join(dir, "events.jsonl"), batch)
+	f.process(t, dir, t0.Add(time.Hour))
+	writeLog(t, filepath.Join(dir, "events.jsonl"), later)
+	if s := f.process(t, dir, t0.Add(time.Hour)).Sessions[0]; len(s.Turns) != 2 {
+		t.Errorf("turns = %d, want 2", len(s.Turns))
 	}
 }
