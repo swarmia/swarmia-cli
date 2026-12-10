@@ -25,3 +25,9 @@ The pipeline is **capture → attribute → deliver**:
 - `internal/` — the logic: event log and snapshots, git matching and attribution, redaction, payload building and delivery.
 
 See `README.md` for design principles (privacy, redaction) and `docs/` for deeper topics.
+
+## Performance
+
+The agent waits for every hook, so keep `log-hook` cheap. For most events it appends to the local log and reads a few small files such as `.git/HEAD`. Don't add `git` processes, network calls or transcript reads to that path. For shell commands that may write, `log-hook` also runs `git status` before and after the command, and `snapshot.Budget` limits the time each side may take. The README's "Never in the way" section lists the measured costs; update it when the hook path changes.
+
+Put heavier work in `process`. It runs detached, but it still uses the developer's machine while they work. A slow run also delays the delivery of a session's last events, because the session-end run waits for the lock. Avoid work that scales with all past transcripts or a repository's whole history: cache results across runs, as attribution does, and stay within the sessions that retention keeps. When work stops early, record that it did, as the snapshot does with `over-budget`, so `report` can show it.
