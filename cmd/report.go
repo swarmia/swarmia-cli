@@ -129,8 +129,11 @@ var showDelivery bool
 
 func writeSessionText(out io.Writer, s *report.Session) {
 	defer func() {
-		if showDelivery {
+		switch {
+		case showDelivery:
 			fmt.Fprintf(out, "  %s\n", deliveryState(s))
+		case s.Partial:
+			fmt.Fprintln(out, "  partial: an earlier session file was unreadable and set aside")
 		}
 	}()
 	local := func(t time.Time) string { return t.Local().Format("2006-01-02 15:04") }
@@ -217,6 +220,8 @@ func humanCount(n int64) string {
 
 func deliveryState(s *report.Session) string {
 	switch d := s.Delivery; {
+	case s.Partial:
+		return "not sent: an earlier session file was unreadable and set aside"
 	case d == nil:
 		return "not sent yet"
 	case d.Rejected != "":
@@ -241,11 +246,15 @@ func classBreakdown(f report.File) string {
 
 // buildPayloads builds the payloads delivery would send for the sessions —
 // the same builder, with redaction, prompt opt-out and the pushed-only rule —
-// leaving out those in no repository Swarmia could know, as delivery does.
+// leaving out partial sessions and those in no repository Swarmia could know,
+// as delivery does.
 func buildPayloads(sessions []*report.Session, cfg config.Config) []payload.Payload {
 	ctx := payloadContext(cfg)
 	payloads := []payload.Payload{}
 	for _, s := range sessions {
+		if s.Partial {
+			continue
+		}
 		var p payload.Payload
 		var ok bool
 		if s.Try(report.FailedPayload, func() { p, ok = payload.Build(s, ctx) }) && ok {

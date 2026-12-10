@@ -116,6 +116,22 @@ func TestSessionOutsideRepositoriesIsNotSent(t *testing.T) {
 	}
 }
 
+// A partial session would replace the whole session on the server, so it
+// isn't sent, not even by send.
+func TestPartialSessionIsNotSent(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		srv := newServer(t)
+		s := sess("a", true)
+		s.Partial = true
+		o := srv.opts(t, now)
+		o.Force = force
+		out, err := Deliver([]*report.Session{s}, o)
+		if err != nil || out.Sent != 0 || len(srv.sessionsSent()) != 0 {
+			t.Errorf("force=%v: out=%+v err=%v sent=%v", force, out, err, srv.sessionsSent())
+		}
+	}
+}
+
 func TestSendsChangedSessionsOnce(t *testing.T) {
 	srv := newServer(t)
 	a, b := sess("a", true), sess("b", false)

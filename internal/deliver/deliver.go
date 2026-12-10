@@ -280,6 +280,9 @@ type pending struct {
 func dueSessions(sessions []*report.Session, opts Options) ([]pending, error) {
 	var due []pending
 	for _, s := range sessions {
+		if s.Partial {
+			continue
+		}
 		var p payload.Payload
 		var data []byte
 		var ok bool

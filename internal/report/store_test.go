@@ -952,3 +952,143 @@ func TestProcessRefoldsKeptRecordsOnce(t *testing.T) {
 		}
 	}
 }
+
+// A session file that doesn't parse is renamed aside, next to any file set
+// aside before, and the session that its later events start isn't sent, even
+// once the set-aside files are gone.
+func TestProcessSetsAsideUnparseableSessionFiles(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	sessions := filepath.Join(state, "sessions")
+	f.agentWrite(t0, "a.go", "package a\n", nil)
+	writeLog(t, logPath, f.recs)
+	f.process(t, state, t0.Add(time.Hour))
+
+	torn := `{"format":4,"id":"sess-1","agent":"claude-code","turns":[`
+	if err := os.WriteFile(filepath.Join(sessions, "sess-1.json"), []byte(torn), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "sess-1.corrupt"), []byte("earlier"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.process(t, state, t0.Add(time.Hour)); len(res.Sessions) != 0 {
+		t.Fatalf("sessions = %+v, want none", res.Sessions)
+	}
+
+	// The session's next events come in a later run.
+	f.recs = nil
+	f.agentWrite(t0.Add(2*time.Hour), "b.go", "package b\n", nil)
+	writeLog(t, logPath, f.recs)
+	for run := range 2 {
+		res := f.process(t, state, t0.Add(3*time.Hour))
+		if len(res.Sessions) != 1 || !res.Sessions[0].Partial || len(res.Sessions[0].Edits) != 1 {
+			t.Fatalf("run %d: sessions = %+v, want sess-1 partial, with the later edit alone", run, res.Sessions)
+		}
+		if got, _ := os.ReadFile(filepath.Join(sessions, "sess-1.2.corrupt")); string(got) != torn {
+			t.Errorf("run %d: set aside %q, want the torn file", run, got)
+		}
+		if got, _ := os.ReadFile(filepath.Join(sessions, "sess-1.corrupt")); string(got) != "earlier" {
+			t.Errorf("run %d: earlier set-aside file = %q", run, got)
+		}
+	}
+
+	// Set-aside files go after Retention; the session stays partial.
+	for _, name := range []string{"sess-1.corrupt", "sess-1.2.corrupt"} {
+		if err := os.Chtimes(filepath.Join(sessions, name), t0, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := f.process(t, state, t0.Add(Retention+time.Hour))
+	if len(res.Sessions) != 1 || !res.Sessions[0].Partial {
+		t.Errorf("sessions = %+v, want sess-1 still partial", res.Sessions)
+	}
+	if left, _ := os.ReadDir(sessions); len(left) != 1 || left[0].Name() != "sess-1.json" {
+		t.Errorf("files = %v, want sess-1.json alone", left)
+	}
+}
+
+// An older swarmia-cli doesn't know set-aside files, and can write a new session
+// next to one without marking it partial.
+func TestProcessMarksSessionsNextToSetAsideFiles(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	sessions := filepath.Join(state, "sessions")
+	f.agentWrite(t0, "a.go", "package a\n", nil)
+	writeLog(t, logPath, f.recs)
+	f.process(t, state, t0.Add(time.Hour))
+	if err := os.WriteFile(filepath.Join(sessions, "sess-1.corrupt"), []byte("earlier"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res := f.process(t, state, t0.Add(2*time.Hour))
+	if res.Folded != 0 || len(res.Sessions) != 1 || !res.Sessions[0].Partial {
+		t.Fatalf("folded %d, sessions = %+v, want sess-1 partial", res.Folded, res.Sessions)
+	}
+	if got, _ := os.ReadFile(filepath.Join(sessions, "sess-1.json")); !strings.Contains(string(got), `"partial":true`) {
+		t.Errorf("session file = %s, want the mark saved", got)
+	}
+}
+
+// The set-aside file goes only once the session it marks partial is saved, even
+// when it is older than Retention.
+func TestProcessKeepsSetAsideFilesUntilTheMarkIsSaved(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	sessions := filepath.Join(state, "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setAside := filepath.Join(sessions, "sess-1.corrupt")
+	if err := os.WriteFile(setAside, []byte("earlier"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(setAside, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	later := t0.Add(Retention + time.Hour)
+	f.agentWrite(later, "a.go", "package a\n", nil)
+	writeLog(t, logPath, f.recs)
+
+	func() {
+		defer func() { recover() }()
+		Process(ProcessOptions{
+			Options:        Options{FallbackRoot: f.root, AuthorEmail: emailIs("me@example.com")},
+			LogPath:        logPath,
+			StateDir:       state,
+			Wait:           true,
+			Now:            later.Add(time.Hour),
+			AfterAttribute: func([]*Session) error { panic("the run dies before its final save") },
+		})
+	}()
+	if got, _ := os.ReadFile(filepath.Join(sessions, "sess-1.json")); !strings.Contains(string(got), `"partial":true`) {
+		t.Errorf("session file = %s, want it saved partial", got)
+	}
+	if _, err := os.Stat(setAside); err != nil {
+		t.Errorf("set-aside file: %v, want it kept", err)
+	}
+
+	f.process(t, state, later.Add(2*time.Hour))
+	if _, err := os.Stat(setAside); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("set-aside file: %v, want it removed after a run that saves", err)
+	}
+}
+
+// A session file in a newer format may not decode as this one; it isn't set
+// aside.
+func TestListLeavesUndecodableNewerFormats(t *testing.T) {
+	st := Store{Dir: t.TempDir()}
+	newer := fmt.Sprintf(`{"format":%d,"id":"sess-1","turns":{"changed":"shape"}}`, SessionFormat+1)
+	if err := os.WriteFile(filepath.Join(st.Dir, "sess-1.json"), []byte(newer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, newerIDs, err := st.List()
+	if err != nil || !newerIDs["sess-1"] {
+		t.Fatalf("newer = %v, err = %v", newerIDs, err)
+	}
+	if left, _ := os.ReadDir(st.Dir); len(left) != 1 || left[0].Name() != "sess-1.json" {
+		t.Errorf("files = %v, want sess-1.json alone", left)
+	}
+}
