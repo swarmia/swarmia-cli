@@ -37,6 +37,10 @@ type Store struct {
 	checksums map[string][sha256.Size]byte
 	// setAside lists the unparseable session files List found or moved aside.
 	setAside []setAsideFile
+	// leftInPlace holds the names, without .json, of the session files List
+	// couldn't read or set aside. Their sessions' records stay in the log (see
+	// foldLog).
+	leftInPlace map[string]bool
 }
 
 // setAsideFile is a session file List couldn't parse, renamed to
@@ -55,12 +59,13 @@ func (st *Store) path(id string) string {
 }
 
 // List loads every stored session, newest first. Files it can't read are
-// skipped, and files it can't parse are set aside (see setAside). Sessions
-// stored by a newer swarmia-cli, in a format this one doesn't know, aren't
-// loaded but listed in newer by id, to be left alone.
+// skipped (see leftInPlace), and files it can't parse are set aside (see
+// setAside). Sessions stored by a newer swarmia-cli, in a format this one
+// doesn't know, aren't loaded but listed in newer by id, to be left alone.
 func (st *Store) List() (sessions []*Session, newer map[string]bool, err error) {
 	st.checksums = make(map[string][sha256.Size]byte)
 	st.setAside = nil
+	st.leftInPlace = map[string]bool{}
 	entries, err := os.ReadDir(st.Dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -84,6 +89,7 @@ func (st *Store) List() (sessions []*Session, newer map[string]bool, err error) 
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
+			st.leftInPlace[strings.TrimSuffix(e.Name(), ".json")] = true
 			continue
 		}
 		var s Session
@@ -116,27 +122,27 @@ func (st *Store) List() (sessions []*Session, newer map[string]bool, err error) 
 }
 
 // moveAside renames an unparseable session file to the first free
-// <name>.corrupt or <name>.<n>.corrupt. Process holds its lock, so no other run
-// takes the same name.
+// <name>.corrupt or <name>.<n>.corrupt, or else leaves it in place. Process
+// holds its lock, so no other run takes the same name.
 func (st *Store) moveAside(path string) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return
-	}
 	name := strings.TrimSuffix(filepath.Base(path), ".json")
-	for n := 1; n <= 100; n++ {
-		to := filepath.Join(st.Dir, name+corruptSuffix)
-		if n > 1 {
-			to = filepath.Join(st.Dir, fmt.Sprintf("%s.%d%s", name, n, corruptSuffix))
+	if info, err := os.Lstat(path); err == nil {
+		for n := 1; n <= 100; n++ {
+			to := filepath.Join(st.Dir, name+corruptSuffix)
+			if n > 1 {
+				to = filepath.Join(st.Dir, fmt.Sprintf("%s.%d%s", name, n, corruptSuffix))
+			}
+			if _, err := os.Lstat(to); !errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if os.Rename(path, to) == nil {
+				st.setAside = append(st.setAside, setAsideFile{to, name, info.ModTime()})
+				return
+			}
+			break
 		}
-		if _, err := os.Lstat(to); !errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if os.Rename(path, to) == nil {
-			st.setAside = append(st.setAside, setAsideFile{to, name, info.ModTime()})
-		}
-		return
 	}
+	st.leftInPlace[name] = true
 }
 
 // markPartial marks the sessions whose earlier file was set aside: they hold
@@ -293,7 +299,7 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 		s.upgrade(opts.FallbackRoot)
 		byID[s.ID] = s
 	}
-	if res.Folded, err = foldLog(opts.LogPath, &st, byID, newer, opts.FallbackRoot); err != nil {
+	if res.Folded, err = foldLog(opts.LogPath, &st, byID, newer, opts.FallbackRoot, opts.Now); err != nil {
 		return res, err
 	}
 	st.markPartial(byID) // also those foldLog didn't touch, such as one an older swarmia-cli wrote
@@ -324,9 +330,10 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 //
 // Records a newer swarmia-cli wrote, in a format this one doesn't know, and
 // records of sessions stored in a newer format (newer, by id) stay in the log,
-// byte for byte, for a newer swarmia-cli to fold. So do all records of a
-// session in which a record panicked (see Fold).
-func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]bool, fallbackRoot string) (int, error) {
+// byte for byte, for a newer swarmia-cli to fold. So do records of sessions
+// whose file List left in place, for a later run, until Retention has passed,
+// and all records of a session in which a record panicked (see Fold).
+func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]bool, fallbackRoot string, now time.Time) (int, error) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -351,12 +358,13 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	type logLine struct {
 		line  []byte
 		id    string // its session's
-		newer bool   // for a newer swarmia-cli to fold
+		leave bool   // for a newer swarmia-cli or a later run to fold
 	}
 	var all []logLine
 	var recs []events.Record
 	touched := map[string]bool{}
 	own := map[string][][]byte{} // each session's lines, in order
+	expired := 0
 	for line := range bytes.Lines(data) {
 		rec, ok := events.Parse(line)
 		if !ok {
@@ -366,10 +374,17 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			SessionID string `json:"session_id"`
 		}
 		json.Unmarshal(rec.Event, &p)
-		newerRec := rec.Newer() || newer[p.SessionID]
-		all = append(all, logLine{line, p.SessionID, newerRec})
+		leave := rec.Newer() || newer[p.SessionID]
+		if !leave && st.leftInPlace[safeFileName(p.SessionID)] {
+			if at, err := time.Parse(time.RFC3339, rec.LoggedAt); err == nil && now.Sub(at) > Retention {
+				expired++
+				continue // its session would have been pruned by now
+			}
+			leave = true
+		}
+		all = append(all, logLine{line, p.SessionID, leave})
 		own[p.SessionID] = append(own[p.SessionID], line)
-		if newerRec {
+		if leave {
 			continue
 		}
 		recs = append(recs, rec)
@@ -377,7 +392,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			touched[p.SessionID] = true
 		}
 	}
-	if len(recs) == 0 {
+	if len(recs) == 0 && expired == 0 {
 		return 0, nil // nothing this version can fold; leave the log as it is
 	}
 	// A session's LastRecord marks a replay only if its lines in the log start
@@ -398,7 +413,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	var kept []byte
 	folded := 0
 	for _, l := range all {
-		if !l.newer && !failed[l.id] {
+		if !l.leave && !failed[l.id] {
 			folded++
 			continue
 		}

@@ -1076,6 +1076,106 @@ func TestProcessKeepsSetAsideFilesUntilTheMarkIsSaved(t *testing.T) {
 	}
 }
 
+// A session file that can't be set aside stays where it is, as one that can't
+// be read does, and its session's records wait in the log until Retention has
+// passed.
+func TestProcessLeavesFileThatCantBeSetAside(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	sessions := filepath.Join(state, "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	torn := `{"format":4,"id":"sess-1",`
+	if err := os.WriteFile(filepath.Join(sessions, "sess-1.json"), []byte(torn), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= 100; n++ {
+		name := "sess-1.corrupt"
+		if n > 1 {
+			name = fmt.Sprintf("sess-1.%d.corrupt", n)
+		}
+		if err := os.WriteFile(filepath.Join(sessions, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.agentWrite(t0, "a.go", "package a\n", nil)
+	writeLog(t, logPath, f.recs)
+	newerRecord := fmt.Sprintf(`{"format":%d,"logged_at":"2026-10-01T12:00:00Z","event":{"session_id":"sess-1"}}`, events.Format+1) + "\n"
+	lf, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf.WriteString(newerRecord)
+	lf.Close()
+	logged, _ := os.ReadFile(logPath)
+
+	res := f.process(t, state, t0.Add(time.Hour))
+	if res.Folded != 0 || len(res.Sessions) != 0 {
+		t.Errorf("folded %d into %d session(s), want nothing", res.Folded, len(res.Sessions))
+	}
+	if got, _ := os.ReadFile(logPath); string(got) != string(logged) {
+		t.Errorf("log = %q, want the record kept", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(sessions, "sess-1.json")); string(got) != torn {
+		t.Errorf("session file = %q, want it as it was", got)
+	}
+
+	f.process(t, state, t0.Add(Retention+time.Hour))
+	if got, _ := os.ReadFile(logPath); string(got) != newerRecord {
+		t.Errorf("log = %q, want the expired record dropped and the newer version's kept", got)
+	}
+}
+
+// A session file that can't be read may be readable later: it stays where it
+// is, and its session's records stay in the log until then.
+func TestProcessLeavesUnreadableSessionsForLater(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs file permissions that keep the owner out")
+	}
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	path := filepath.Join(state, "sessions", "sess-1.json")
+	f.agentWrite(t0, "a.go", "package a\n", nil)
+	writeLog(t, logPath, f.recs)
+	f.process(t, state, t0.Add(time.Hour))
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.recs = nil
+	f.agentWrite(t0.Add(2*time.Hour), "b.go", "package b\n", nil)
+	writeLog(t, logPath, f.recs)
+	logged, _ := os.ReadFile(logPath)
+	other := f.recs[0]
+	other.Event = []byte(strings.Replace(string(other.Event), "sess-1", "sess-2", 1))
+	writeLog(t, logPath, []events.Record{other})
+	res := f.process(t, state, t0.Add(3*time.Hour))
+	if res.Folded != 1 || len(res.Sessions) != 1 || res.Sessions[0].ID != "sess-2" {
+		t.Errorf("folded %d into %+v, want sess-2 alone", res.Folded, res.Sessions)
+	}
+	if got, _ := os.ReadFile(logPath); string(got) != string(logged) {
+		t.Errorf("log = %q, want sess-1's record alone", got)
+	}
+
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(stored) {
+		t.Errorf("unreadable file rewritten: %.80s…", got)
+	}
+	res = f.process(t, state, t0.Add(4*time.Hour))
+	if res.Folded != 1 || len(res.Sessions) != 2 || len(res.Sessions[1].Edits) != 2 {
+		t.Errorf("folded %d into %+v, want the later edit added to sess-1", res.Folded, res.Sessions)
+	}
+}
+
 // A session file in a newer format may not decode as this one; it isn't set
 // aside.
 func TestListLeavesUndecodableNewerFormats(t *testing.T) {
