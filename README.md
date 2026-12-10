@@ -365,8 +365,9 @@ common dir, so all worktrees of a clone share it:
 
 It holds `events.jsonl`, `sessions/` (one JSON record per session),
 `snapshots/` (for shell commands) and `repo.json` (which repository it is).
-Files are owner-only (`0600`). Override the base with `$SWARMIA_STATE_DIR`;
-`swarmia-cli state-dir` prints it.
+Files are owner-only (`0600`). A session file that can't be parsed is renamed
+to `<session>.corrupt`, which keeps the file's contents for 30 days. Override
+the base with `$SWARMIA_STATE_DIR`; `swarmia-cli state-dir` prints it.
 
 Worktrees can have different swarmia-cli versions sharing this state, so
 event records and session files carry a `format` version. A version leaves
