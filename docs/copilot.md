@@ -55,8 +55,11 @@ Copilot also runs a repository's `.claude/settings.json` and
 repository with swarmia-cli's Claude Code hooks alone already captures
 Copilot sessions. `log-hook --agent claude-code` recognizes a Copilot payload
 (it has a `timestamp`, which Claude Code's don't) and logs it as Copilot's,
-unless Copilot's own swarmia-cli hooks (any scope) log it, so that with both
-installed every event is logged once.
+unless Copilot's own swarmia-cli hooks (any scope) log that event, so that with
+both installed every event is logged once. A hook for a different event, or a
+generated hook whose binary is missing, doesn't suppress the fallback. Custom
+shell commands are assumed to run because their behavior cannot be determined
+without executing them.
 
 ## Payloads
 
