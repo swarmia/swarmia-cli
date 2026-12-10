@@ -18,7 +18,7 @@ example, because the repository isn't connected to the token's organization).
 
 ## What the data is
 
-A coding agent (Claude Code today; Codex, Cursor, Copilot CLI and Gemini CLI
+A coding agent (Claude Code today; Codex, Grok Build, Copilot CLI and Gemini CLI
 later) works in one or more of a developer's git repositories: it may be started
 inside a repository, edit a sibling one, or be started in a directory holding
 many. The CLI records the session locally, works out on the developer's machine

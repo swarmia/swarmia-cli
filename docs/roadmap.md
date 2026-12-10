@@ -50,7 +50,7 @@ code we don't need.
 | D6 | Partial edits | **Line-level diff** | For each located hunk, classify every committed line: `exact` (identical to AI output), `normalized` (D7), or `modified`/`human`. Server gets per-line classes, applies its own thresholds. |
 | D7 | Formatting-only differences | **Count as AI**, tagged `normalized` | Normalization ignores whitespace, blank/comment lines, trailing `,`/`;` and quote style. |
 | D8 | Git-ref storage | **Delete** `process-logs` / `refs/ai-sessions/*` | Remains in git history. |
-| D9 | Agents | Claude Code, then **Codex, Cursor, Copilot CLI, Gemini CLI** | Capture layer needs a per-agent payload normalizer (session id, tool names, edit shapes differ). Order within the four: TBD. Reference: git-ai's `agent-support/` and per-agent "presets" normalize hook JSON for 14 agents, including where each puts shell commands (`tool_input.command`, `toolInput.command`, `tool_input.cmd`, `cmd`, …); its docs cover installing in cloud agents (Claude on the web, Codex Cloud, Cursor Agent, Devin), where sandboxes block background sockets. |
+| D9 | Agents | Claude Code, then **Codex, Grok Build, Copilot CLI, Gemini CLI** | Capture layer needs a per-agent payload normalizer (session id, tool names, edit shapes differ). Order within the four: TBD. Reference: git-ai's `agent-support/` and per-agent "presets" normalize hook JSON for 14 agents, including where each puts shell commands (`tool_input.command`, `toolInput.command`, `tool_input.cmd`, `cmd`, …); its docs cover installing in cloud agents (Claude on the web, Codex Cloud, Cursor Agent, Devin), where sandboxes block background sockets. |
 | D10 | Secret redaction | **Own layered redactor** (revised from "full scanner") | Embedding gitleaks cost +5 MB and ~200 modules and caught 1 of 4 sample secrets. Instead: provider token formats, private keys, URL/connection-string/`curl -u` passwords, secret-looking assignments, high-entropy strings; applied to prompts and commands. |
 | D15 | Shell commands in payload | **Keep structure, strip code** | Heredoc bodies, inline interpreter scripts and quoted strings > 120 chars replaced by placeholders, then redacted; capped at 1000 chars. Repo root, home dir and user name masked in all free text. |
 | D16 | Endpoint | **`https://hook.swarmia.com/cli`** default, overridable | Received by Swarmia's `hook` service. |
@@ -190,7 +190,7 @@ Tool *outputs* (Read/Bash/Grep results) are never sent.
    show per-session stored/dropped state in `report` and token problems in
    `config`.
 8. **Global install** (D2) + MDM docs.
-9. **More agents:** Codex (on its branch, see "Codex support"), then Cursor,
+9. **More agents:** Codex (on its branch, see "Codex support"), then Grok Build,
    Copilot CLI, Gemini CLI.
 
 15. 🟡 **End-to-end suite** ([docs/e2e.md](e2e.md)): a real Claude Code release
