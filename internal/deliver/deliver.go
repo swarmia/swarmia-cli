@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -279,11 +280,20 @@ type pending struct {
 func dueSessions(sessions []*report.Session, opts Options) ([]pending, error) {
 	var due []pending
 	for _, s := range sessions {
-		p, ok := payload.Build(s, opts.Context)
+		var p payload.Payload
+		var data []byte
+		var ok bool
+		var err error
+		if !s.Try(report.FailedPayload, func() {
+			if p, ok = buildPayload(s, opts.Context); ok {
+				data, err = json.Marshal(p)
+			}
+		}) {
+			continue
+		}
 		if !ok {
 			continue // in no repository Swarmia could know
 		}
-		data, err := json.Marshal(p)
 		if err != nil {
 			return nil, err
 		}
@@ -301,9 +311,19 @@ func dueSessions(sessions []*report.Session, opts Options) ([]pending, error) {
 	return due, nil
 }
 
+// buildPayload is payload.Build; tests replace it to make it panic.
+var buildPayload = payload.Build
+
 // Pending counts the sessions Deliver would send now.
 func Pending(sessions []*report.Session, opts Options) int {
+	failed := make([][]string, len(sessions))
+	for i, s := range sessions {
+		failed[i] = slices.Clone(s.Failed)
+	}
 	due, _ := dueSessions(sessions, opts)
+	for i, s := range sessions {
+		s.Failed = failed[i] // a dry run changes nothing
+	}
 	return len(due)
 }
 

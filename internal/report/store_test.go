@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -412,6 +413,36 @@ func TestProcessPrunesOldSessions(t *testing.T) {
 	}
 }
 
+// A session whose new events failed to fold is kept past retention: its
+// stored state is from before those events, which wait in the log.
+func TestProcessKeepsSessionWhoseFoldFailedPastRetention(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	f.agentWrite(t0, "x.go", "func old() { return stale() }\n", nil)
+	writeLog(t, logPath, f.recs)
+	f.process(t, state, t0)
+
+	resumed := t0.Add(Retention + time.Hour)
+	f.recs = nil
+	f.log(resumed, map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "again"})
+	writeLog(t, logPath, f.recs)
+	stageHook = func(code string, s *Session, after bool) {
+		if code == FailedFold {
+			panic("bad data")
+		}
+	}
+	t.Cleanup(func() { stageHook = nil })
+	if res := f.process(t, state, resumed); res.Pruned != 0 || len(res.Sessions) != 1 || len(res.Sessions[0].Edits) != 1 {
+		t.Fatalf("after the panic: pruned=%d sessions=%d, want the stored session kept", res.Pruned, len(res.Sessions))
+	}
+
+	stageHook = nil
+	if s := f.process(t, state, resumed).Sessions[0]; len(s.Edits) != 1 || len(s.Turns) != 1 || s.Failed != nil {
+		t.Errorf("retry: edits=%d turns=%d failed=%v, want 1, 1, none", len(s.Edits), len(s.Turns), s.Failed)
+	}
+}
+
 func TestProcessDropsPreviouslyCapturedCodexSuggestions(t *testing.T) {
 	state := t.TempDir()
 	logPath := filepath.Join(state, "events.jsonl")
@@ -452,10 +483,15 @@ func TestProcessWithoutWaitReportsBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unlock()
-	_, err = Process(ProcessOptions{LogPath: filepath.Join(state, "events.jsonl"), StateDir: state, Now: t0})
-	if !errors.Is(err, ErrBusy) {
-		t.Errorf("err = %v, want ErrBusy", err)
+	locked := 0
+	opts := ProcessOptions{LogPath: filepath.Join(state, "events.jsonl"), StateDir: state, Now: t0, Locked: func() { locked++ }}
+	_, err = Process(opts)
+	if !errors.Is(err, ErrBusy) || locked != 0 {
+		t.Errorf("err = %v, locked %d times; want ErrBusy, never", err, locked)
+	}
+	unlock()
+	if _, err := Process(opts); err != nil || locked != 1 {
+		t.Errorf("err = %v, locked %d times; want nil, once", err, locked)
 	}
 }
 
@@ -551,5 +587,254 @@ func TestListReadsPromptsAsTurns(t *testing.T) {
 	s := sessions[0]
 	if len(s.Turns) != 1 || s.Turns[0].Text != "fix it" || s.Turns[0].EndedAt != nil || s.Prompts != nil {
 		t.Errorf("turns = %+v, prompts = %+v", s.Turns, s.Prompts)
+	}
+}
+
+// A stage that panics on one session's data marks that session and skips the
+// stage for it; the other session is still attributed. Both are handed to
+// delivery and saved. The next run retries the failed session.
+func TestProcessIsolatesSessionsThatPanic(t *testing.T) {
+	for _, code := range []string{FailedFold, FailedUsage, FailedAttribution} {
+		t.Run(code, func(t *testing.T) {
+			f := newFixture(t)
+			state := t.TempDir()
+			f.commit(t0.Add(-time.Hour), "me@example.com", "base", map[string]string{"README": "hi\n"})
+			code1 := lines(4, "func one%d() string { return \"first session\" }")
+			code2 := lines(4, "func two%d() string { return \"second session\" }")
+			f.log(t0, map[string]any{"hook_event_name": "SessionStart", "transcript_path": filepath.Join(t.TempDir(), "t.jsonl")})
+			f.agentWrite(t0, "one.go", code1, nil)
+			for _, r := range f.recs {
+				r.Event = []byte(strings.Replace(string(r.Event), `"sess-1"`, `"sess-2"`, 1))
+				f.recs = append(f.recs, r)
+			}
+			f.agentWrite(t0, "two.go", code2, nil) // sess-1's, so sess-2 only has one.go
+			writeLog(t, filepath.Join(state, "events.jsonl"), f.recs)
+			f.commit(t0.Add(time.Hour), "me@example.com", "add", map[string]string{"one.go": code1, "two.go": code2})
+
+			stageHook = func(c string, s *Session, after bool) {
+				if c == code && s.ID == "sess-2" && !after {
+					panic("bad data")
+				}
+			}
+			t.Cleanup(func() { stageHook = nil })
+			var delivered []string
+			res, err := Process(ProcessOptions{
+				Options:  Options{FallbackRoot: f.root},
+				LogPath:  filepath.Join(state, "events.jsonl"),
+				StateDir: state,
+				Now:      t0.Add(2 * time.Hour),
+				AfterAttribute: func(sessions []*Session) error {
+					for _, s := range sessions {
+						delivered = append(delivered, s.ID)
+					}
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Sort(delivered); strings.Join(delivered, ",") != "sess-1,sess-2" {
+				t.Errorf("handed to delivery: %v", delivered)
+			}
+			stored := map[string]*Session{}
+			sessions, _, _ := (&Store{Dir: filepath.Join(state, "sessions")}).List()
+			for _, s := range sessions {
+				stored[s.ID] = s
+			}
+			if s := stored["sess-1"]; s == nil || len(s.Failed) != 0 || len(s.Commits()) != 1 {
+				t.Fatalf("sess-1 = %+v, want attributed without failures", s)
+			}
+			if s := stored["sess-2"]; s == nil || strings.Join(s.Failed, ",") != code {
+				t.Fatalf("sess-2 failed = %v, want %s", s.Failed, code)
+			}
+			if code != FailedUsage && len(stored["sess-2"].Commits()) != 0 {
+				t.Errorf("sess-2 attributed despite the panic")
+			}
+			log, _ := os.ReadFile(filepath.Join(state, "events.jsonl"))
+			if got := strings.Count(string(log), `"sess-2`); code == FailedFold && got != 2 || code != FailedFold && got != 0 {
+				t.Errorf("%d of sess-2's records left in the log", got)
+			}
+			if len(res.Sessions) != 2 {
+				t.Errorf("result has %d sessions", len(res.Sessions))
+			}
+
+			stageHook = nil
+			res = f.process(t, state, t0.Add(3*time.Hour))
+			for _, s := range res.Sessions {
+				if len(s.Failed) != 0 || len(s.Commits()) != 1 {
+					t.Errorf("retry: %s failed=%v commits=%d, want attributed", s.ID, s.Failed, len(s.Commits()))
+				}
+			}
+			if fi, err := os.Stat(filepath.Join(state, "events.jsonl")); err != nil || fi.Size() != 0 {
+				t.Errorf("log not emptied on retry: %v, %v", fi, err)
+			}
+		})
+	}
+}
+
+// A session whose attribution panics keeps the attribution of the last run
+// that succeeded.
+func TestProcessKeepsLastAttributionWhenItPanics(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	f.commit(t0.Add(-time.Hour), "me@example.com", "base", map[string]string{"README": "hi\n"})
+	code1 := lines(4, "func one%d() string { return \"from the agent\" }")
+	code2 := lines(4, "func two%d() string { return \"from the agent\" }")
+	f.agentWrite(t0, "one.go", code1, nil)
+	f.agentWrite(t0, "two.go", code2, nil)
+	writeLog(t, filepath.Join(state, "events.jsonl"), f.recs)
+	f.commit(t0.Add(time.Hour), "me@example.com", "one", map[string]string{"one.go": code1})
+	if c := f.process(t, state, t0.Add(2*time.Hour)).Sessions[0].Commits(); len(c) != 1 {
+		t.Fatalf("first run: %d commits, want 1", len(c))
+	}
+
+	f.commit(t0.Add(3*time.Hour), "me@example.com", "two", map[string]string{"two.go": code2})
+	stageHook = func(code string, s *Session, after bool) {
+		if code == FailedAttribution && !after {
+			panic("bad data")
+		}
+	}
+	t.Cleanup(func() { stageHook = nil })
+	s := f.process(t, state, t0.Add(4*time.Hour)).Sessions[0]
+	if len(s.Commits()) != 1 || strings.Join(s.Failed, ",") != FailedAttribution {
+		t.Errorf("after the panic: %d commits, failed %v; want the first run's 1, %s", len(s.Commits()), s.Failed, FailedAttribution)
+	}
+
+	stageHook = nil
+	if s := f.process(t, state, t0.Add(5*time.Hour)).Sessions[0]; len(s.Commits()) != 2 || s.Failed != nil {
+		t.Errorf("retry: %d commits, failed %v; want 2, none", len(s.Commits()), s.Failed)
+	}
+}
+
+// Listing a repository's commits panicking leaves the attribution of the
+// sessions that edited in it as it was, marked as failed. Sessions in other
+// repositories are attributed as usual.
+func TestAttributeIsolatesRepositoryThatPanics(t *testing.T) {
+	bad, good := newFixture(t), newFixture(t)
+	bad.commit(t0, "me@example.com", "base", map[string]string{"README": "hi\n"})
+	code := lines(4, "func gen%d() string { return \"from the agent\" }")
+	good.agentWrite(t0, "gen.go", code, nil)
+	good.commit(t0.Add(time.Hour), "me@example.com", "gen", map[string]string{"gen.go": code})
+	sessions := map[string]*Session{}
+	Fold(sessions, good.recs, "")
+	ok := sessions["sess-1"]
+
+	last := &Attribution{Key: "last"}
+	failed := &Session{ID: "s", Edits: []Edit{{At: t0, Root: bad.root, Path: "a.go"}}, Attribution: last}
+	panicIn := func(root string) string {
+		if root == bad.root {
+			panic("bad")
+		}
+		return ""
+	}
+	if err := Attribute([]*Session{failed, ok}, Options{AuthorEmail: panicIn}, t0.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if failed.Attribution != last || strings.Join(failed.Failed, ",") != FailedAttribution {
+		t.Errorf("failed session: attribution=%+v failed=%v", failed.Attribution, failed.Failed)
+	}
+	if len(ok.Commits()) != 1 || ok.Failed != nil {
+		t.Errorf("other session: %d commits, failed %v; want 1, none", len(ok.Commits()), ok.Failed)
+	}
+}
+
+// A panic while reading usage leaves the counts as they were before; the
+// retry counts each response once.
+func TestProcessRollsBackUsageWhenItPanics(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	transcript := filepath.Join(t.TempDir(), "sess-1.jsonl")
+	line := func(id string) string {
+		return `{"type":"assistant","requestId":"r-` + id + `","message":{"id":"m-` + id + `","model":"claude-test","usage":{"input_tokens":1,"output_tokens":10}}}` + "\n"
+	}
+	if err := os.WriteFile(transcript, []byte(line("1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.log(t0, map[string]any{"hook_event_name": "SessionStart", "transcript_path": transcript})
+	writeLog(t, filepath.Join(state, "events.jsonl"), f.recs)
+	requests := func(s *Session) int64 {
+		var n int64
+		for _, tot := range s.Usage.Totals() {
+			n += tot.Requests
+		}
+		return n
+	}
+	if n := requests(f.process(t, state, t0).Sessions[0]); n != 1 {
+		t.Fatalf("first run: %d requests, want 1", n)
+	}
+
+	fh, _ := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o600)
+	fh.WriteString(line("2"))
+	fh.Close()
+	stageHook = func(code string, s *Session, after bool) {
+		if code == FailedUsage && after { // once the transcript has been read
+			panic("bad data")
+		}
+	}
+	t.Cleanup(func() { stageHook = nil })
+	if s := f.process(t, state, t0).Sessions[0]; requests(s) != 1 || strings.Join(s.Failed, ",") != FailedUsage {
+		t.Errorf("after the panic: %d requests, failed %v; want 1, %s", requests(s), s.Failed, FailedUsage)
+	}
+
+	stageHook = nil
+	if s := f.process(t, state, t0).Sessions[0]; requests(s) != 2 || s.Failed != nil {
+		t.Errorf("retry: %d requests, failed %v; want 2, none", requests(s), s.Failed)
+	}
+}
+
+func TestTryClearsOnlyItsOwnCode(t *testing.T) {
+	s := &Session{}
+	s.Try(FailedUsage, func() { panic("bad") })
+	s.Try(FailedAttribution, func() { panic("bad") })
+	if !s.Try(FailedUsage, func() {}) || strings.Join(s.Failed, ",") != FailedAttribution {
+		t.Errorf("failed = %v, want %s alone", s.Failed, FailedAttribution)
+	}
+	s.Try(FailedAttribution, func() {})
+	if s.Failed != nil {
+		t.Errorf("failed = %v, want nil", s.Failed)
+	}
+}
+
+// A record that panics after changing its session leaves the session as it
+// was stored, and all of the session's records from the batch stay in the log.
+// Folding them again later counts each once and keeps the turns in order.
+func TestProcessRefoldsSessionWhoseRecordPanicked(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	f.log(t0, map[string]any{"hook_event_name": "SessionStart"})
+	f.log(t0, map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "first"})
+	f.log(t0.Add(time.Minute), map[string]any{"hook_event_name": "Stop"})
+	writeLog(t, logPath, f.recs)
+	f.process(t, state, t0.Add(time.Hour))
+
+	f.recs = nil
+	f.log(t0.Add(2*time.Minute), map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "second"})
+	f.agentWrite(t0.Add(3*time.Minute), "gen.go", "package gen\n", nil)
+	f.log(t0.Add(4*time.Minute), map[string]any{"hook_event_name": "Stop"})
+	writeLog(t, logPath, f.recs)
+	stageHook = func(code string, s *Session, after bool) {
+		if code == FailedFold && after && len(s.Tools) == 1 {
+			panic("bad data")
+		}
+	}
+	t.Cleanup(func() { stageHook = nil })
+	s := f.process(t, state, t0.Add(time.Hour)).Sessions[0]
+	if len(s.Turns) != 1 || len(s.Tools) != 0 || strings.Join(s.Failed, ",") != FailedFold {
+		t.Errorf("after the panic: %d turns, %d tools, failed %v; want the stored 1, 0, %s", len(s.Turns), len(s.Tools), s.Failed, FailedFold)
+	}
+	if log, _ := os.ReadFile(logPath); strings.Count(string(log), "\n") != 3 {
+		t.Errorf("log keeps %d records, want the batch's 3", strings.Count(string(log), "\n"))
+	}
+
+	stageHook = nil
+	s = f.process(t, state, t0.Add(time.Hour)).Sessions[0]
+	if len(s.Turns) != 2 || len(s.Tools) != 1 || len(s.Edits) != 1 || s.Failed != nil {
+		t.Fatalf("retry: %d turns, %d tools, %d edits, failed %v; want 2, 1, 1, none", len(s.Turns), len(s.Tools), len(s.Edits), s.Failed)
+	}
+	for _, turn := range s.Turns {
+		if turn.EndedAt == nil {
+			t.Errorf("turn %q has no end", turn.Text)
+		}
 	}
 }

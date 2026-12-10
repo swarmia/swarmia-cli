@@ -395,3 +395,49 @@ func TestDisplayable(t *testing.T) {
 		}
 	}
 }
+
+// A session whose payload can't be built is marked and skipped; the others are
+// sent. Once building works again, it's sent and the mark is cleared.
+func TestPayloadPanicSkipsOnlyThatSession(t *testing.T) {
+	srv := newServer(t)
+	a, b := sess("a", true), sess("b", true)
+	buildPayload = func(s *report.Session, ctx payload.Context) (payload.Payload, bool) {
+		if s.ID == "b" {
+			panic("bad data")
+		}
+		return payload.Build(s, ctx)
+	}
+	t.Cleanup(func() { buildPayload = payload.Build })
+
+	out, err := Deliver([]*report.Session{a, b}, srv.opts(t, now))
+	if err != nil || out.Accepted != 1 || strings.Join(srv.sessionsSent(), ",") != "a" {
+		t.Fatalf("out=%+v err=%v sent=%v", out, err, srv.sessionsSent())
+	}
+	if len(a.Failed) != 0 || strings.Join(b.Failed, ",") != report.FailedPayload || b.Delivery != nil {
+		t.Errorf("a.Failed=%v b.Failed=%v b.Delivery=%+v", a.Failed, b.Failed, b.Delivery)
+	}
+
+	buildPayload = payload.Build
+	if _, err := Deliver([]*report.Session{a, b}, srv.opts(t, now)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(srv.sessionsSent(), ",") != "a,b" || len(b.Failed) != 0 {
+		t.Errorf("retry: sent=%v b.Failed=%v", srv.sessionsSent(), b.Failed)
+	}
+}
+
+// Counting what would be sent records no failures.
+func TestPendingLeavesFailuresAlone(t *testing.T) {
+	srv := newServer(t)
+	a := sess("a", true)
+	a.Failed = []string{report.FailedUsage, report.FailedPayload}
+	buildPayload = func(*report.Session, payload.Context) (payload.Payload, bool) { panic("bad data") }
+	t.Cleanup(func() { buildPayload = payload.Build })
+	b := sess("b", true)
+	if n := Pending([]*report.Session{a, b}, srv.opts(t, now)); n != 0 {
+		t.Errorf("pending = %d, want 0", n)
+	}
+	if strings.Join(a.Failed, ",") != report.FailedUsage+","+report.FailedPayload || b.Failed != nil {
+		t.Errorf("a.Failed=%v b.Failed=%v, want unchanged", a.Failed, b.Failed)
+	}
+}

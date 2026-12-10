@@ -387,12 +387,20 @@ and their records in the log, wait for a newer version to process them.
 - **Prune:** sessions inactive for 30 days are deleted.
 - **Deliver**, if a token is configured.
 
-It runs detached from `log-hook` at session end, when the log passes 8 MB, and at
-the end of a turn at most every 15 minutes (so a session that never ends, as in a
-container that is killed, still delivers),
-and before `report`. A lock keeps it to one run at a time: the run at session end
+It runs detached from `log-hook` at session end, when the log passes 8 MB (at
+most every 5 minutes), and at the end of a turn at most every 15 minutes (so a
+session that never ends, as in a container that is killed, still delivers), and
+before `report`. A lock keeps it to one run at a time: the run at session end
 waits for one in progress, since that one may have read the log before the
 session's last events, and the others skip.
+
+If a step panics on a session, the step is skipped for that session, which is
+marked with a fixed code for the step (`panic_fold`, `panic_usage`,
+`panic_attribute` or `panic_payload`). The other sessions go through. If a
+record panics while folding, its session stays as it was and all of the
+session's new records stay in the log. A session whose payload can't be built
+isn't delivered. Every run tries the failed steps again. A panic while listing a
+repository's commits marks every session that edited in it.
 
 ### Attribution
 

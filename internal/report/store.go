@@ -134,10 +134,15 @@ func (s *Session) isEmptyCodexSession() bool {
 // sessions whose last event is older than Retention. A recently resumed
 // session may go on, so retention uses EndedAt. Events received after
 // deletion would make a new session that the server takes for the whole of it.
+// A session marked FailedFold is kept: its newer events wait in the log.
 func (st *Store) Prune(sessions []*Session, now time.Time) ([]*Session, int) {
 	var kept []*Session
 	pruned := 0
 	for _, s := range sessions {
+		if slices.Contains(s.Failed, FailedFold) {
+			kept = append(kept, s)
+			continue
+		}
 		emptyCodex := s.isEmptyCodexSession()
 		if emptyCodex || now.Sub(s.EndedAt) > Retention {
 			path := st.path(s.ID)
@@ -170,6 +175,8 @@ type ProcessOptions struct {
 	// AfterAttribute, if set, runs on the up-to-date sessions while the lock
 	// is still held, before they are saved — delivery hooks in here.
 	AfterAttribute func([]*Session) error
+	// Locked, if set, runs as soon as the run holds the lock.
+	Locked func()
 }
 
 // ErrBusy means another Process run holds the lock.
@@ -192,6 +199,9 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 		return res, err
 	}
 	defer unlock()
+	if opts.Locked != nil {
+		opts.Locked()
+	}
 
 	st := Store{Dir: filepath.Join(opts.StateDir, "sessions")}
 	sessions, newer, err := st.List()
@@ -229,7 +239,8 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 //
 // Records a newer swarmia-cli wrote, in a format this one doesn't know, and
 // records of sessions stored in a newer format (newer, by id) stay in the log,
-// byte for byte, for a newer swarmia-cli to fold.
+// byte for byte, for a newer swarmia-cli to fold. So do all records of a
+// session in which a record panicked (see Fold).
 func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]bool, fallbackRoot string) (int, error) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -252,8 +263,13 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	if len(bytes.TrimSpace(data)) == 0 {
 		return 0, nil
 	}
+	type logLine struct {
+		line  []byte
+		id    string // its session's
+		newer bool   // for a newer swarmia-cli to fold
+	}
+	var all []logLine
 	var recs []events.Record
-	var kept []byte
 	touched := map[string]bool{}
 	for line := range bytes.Lines(data) {
 		rec, ok := events.Parse(line)
@@ -264,11 +280,9 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			SessionID string `json:"session_id"`
 		}
 		json.Unmarshal(rec.Event, &p)
-		if rec.Newer() || newer[p.SessionID] {
-			kept = append(kept, line...)
-			if !bytes.HasSuffix(line, []byte("\n")) {
-				kept = append(kept, '\n')
-			}
+		newerRec := rec.Newer() || newer[p.SessionID]
+		all = append(all, logLine{line, p.SessionID, newerRec})
+		if newerRec {
 			continue
 		}
 		recs = append(recs, rec)
@@ -279,7 +293,19 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	if len(recs) == 0 {
 		return 0, nil // nothing this version can fold; leave the log as it is
 	}
-	Fold(byID, recs, fallbackRoot)
+	failed := Fold(byID, recs, fallbackRoot)
+	var kept []byte
+	folded := 0
+	for _, l := range all {
+		if !l.newer && !failed[l.id] {
+			folded++
+			continue
+		}
+		kept = append(kept, l.line...)
+		if !bytes.HasSuffix(l.line, []byte("\n")) {
+			kept = append(kept, '\n')
+		}
+	}
 	var changed []*Session
 	for id := range touched {
 		if s, ok := byID[id]; ok && !s.isEmptyCodexSession() {
@@ -297,7 +323,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			return 0, err
 		}
 	}
-	return len(recs), nil
+	return folded, nil
 }
 
 func processLock(stateDir string, wait bool) (func(), error) {

@@ -76,6 +76,9 @@ type Session struct {
 	Usage          *usage.Tracker `json:"usage,omitempty"`
 	// Delivery records the last payload sent to Swarmia for this session.
 	Delivery *Delivery `json:"delivery,omitempty"`
+	// Failed holds the codes of the stages that panicked on this session the
+	// last time they ran (see Try).
+	Failed []string `json:"failed,omitempty"`
 }
 
 // Delivery is the outcome of the last delivery attempt that reached the
@@ -404,118 +407,168 @@ func sortedSessions(m map[string]*Session) []*Session {
 // An edit tool's file is placed in the worktree it is in, whichever repository
 // that is; a shell command's changes, in the worktree they were snapshotted
 // in (their own, else the record's, else fallbackRoot).
-func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot string) {
+//
+// If a record panics, its session is left as it was before the call, marked
+// with FailedFold, and its id returned in failed: all of its records need
+// folding again, in order. A session the call created is left with its id,
+// agent and times. failed[""] stands for records without a session id.
+func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot string) (failed map[string]bool) {
+	failed = map[string]bool{}
+	before := map[string][]byte{} // by id; nil for sessions this call creates
 	seen := map[string]bool{}
 	loc := newLocator()
 	for _, rec := range recs {
-		ag := agent.OfRecord(rec.Agent)
-		if ag == nil {
-			continue // from a newer swarmia-cli
-		}
-		ev, ok := ag.Parse(rec.Event)
-		if !ok || ev.SessionID == "" {
-			continue
-		}
-		if ev.Name == "UserPromptSubmit" && agent.IsSuggestionPrompt(ag.Name, ev.TranscriptPath, ev.Prompt) {
-			continue // raw log from an older hook
-		}
-		at, err := time.Parse(time.RFC3339, rec.LoggedAt)
-		if err != nil {
-			continue
-		}
-		if key := recordKey(rec); seen[key] {
-			continue
-		} else {
-			seen[key] = true
-		}
-		s, ok := sessions[ev.SessionID]
-		if !ok {
-			s = &Session{ID: ev.SessionID, Agent: ag.Name, StartedAt: at, AILinesByRoot: map[string]map[string]int{}}
-			sessions[ev.SessionID] = s
-		}
-		if s.AILinesByRoot == nil {
-			s.AILinesByRoot = map[string]map[string]int{}
-		}
-		if at.Before(s.StartedAt) {
-			s.StartedAt = at
-		}
-		if at.After(s.EndedAt) {
-			s.EndedAt = at
-		}
-		if ev.TranscriptPath != "" {
-			s.TranscriptPath = ev.TranscriptPath
-		}
-		root := fallbackRoot
-		if rec.Git != nil && rec.Git.Root != "" {
-			root = rec.Git.Root
-		}
-		if s.Root == "" {
-			s.Root = root
-		}
-		switch rec.Snapshot {
-		case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
-			s.ShellUnrecorded++
-		}
-		// The model the session started with: the first one an event reports
-		// (Claude Code's SessionStart, any of Codex's events). A resumed
-		// session's SessionStart reports the model it's resumed with.
-		if s.Model == "" && ev.Model != "" {
-			s.Model = ev.Model
-		}
-		switch ev.Name {
-		case "SessionStart":
-			s.Ended = false // resumed
-		case "UserPromptSubmit":
-			n := len(s.Turns)
-			switch {
-			case !ev.Injected:
-				s.Turns = append(s.Turns, Turn{At: at, Text: ev.Prompt})
-			case n == 0 || s.Turns[n-1].EndedAt != nil:
-				// Something the agent was waiting on (a background task)
-				// starts a turn of its own...
-				s.Turns = append(s.Turns, Turn{At: at, Automatic: true})
+		func() {
+			defer func() {
+				if recover() != nil {
+					var p struct {
+						SessionID string `json:"session_id"`
+					}
+					_ = json.Unmarshal(rec.Event, &p)
+					failed[p.SessionID] = true
+				}
+			}()
+			ag := agent.OfRecord(rec.Agent)
+			if ag == nil {
+				return // from a newer swarmia-cli
 			}
-			// ...but arriving mid-turn, it's part of that turn.
-		case "Stop":
-			// It ends the latest turn. A stop hook can make the agent go on,
-			// and then the turn ends at the next Stop instead.
-			if n := len(s.Turns); n > 0 {
-				t := &s.Turns[n-1]
-				t.EndedAt = &at
-				if ev.Response != "" {
-					t.Response = ev.Response
+			ev, ok := ag.Parse(rec.Event)
+			if !ok || ev.SessionID == "" {
+				return
+			}
+			if ev.Name == "UserPromptSubmit" && agent.IsSuggestionPrompt(ag.Name, ev.TranscriptPath, ev.Prompt) {
+				return // raw log from an older hook
+			}
+			at, err := time.Parse(time.RFC3339, rec.LoggedAt)
+			if err != nil {
+				return
+			}
+			if key := recordKey(rec); seen[key] {
+				return
+			} else {
+				seen[key] = true
+			}
+			s, ok := sessions[ev.SessionID]
+			if _, saved := before[ev.SessionID]; !saved {
+				before[ev.SessionID] = nil
+				if ok {
+					before[ev.SessionID], _ = json.Marshal(s)
 				}
 			}
-		case "SessionEnd":
-			s.Ended = true
-		case "PostToolUse", "PostToolUseFailure":
-			edits := ag.Edits(rec.Event, loc.locate)
-			tool := Tool{At: at, Name: ev.Tool.Name, File: ev.Tool.File, Command: ev.Tool.Command,
-				Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode}
-			if tool.File == "" && len(edits) > 0 { // e.g. a patch, which names its files inside
-				tool.File = filepath.Join(edits[0].Root, filepath.FromSlash(edits[0].Path))
+			if !ok {
+				s = &Session{ID: ev.SessionID, Agent: ag.Name, StartedAt: at, EndedAt: at, AILinesByRoot: map[string]map[string]int{}}
+				sessions[ev.SessionID] = s
 			}
-			switch {
-			case filepath.IsAbs(tool.File):
-				tool.Root, _, _ = loc.locate(filepath.Clean(tool.File))
-			case ev.Cwd != "":
-				tool.Root = loc.dirRoot(ev.Cwd)
-			default:
-				tool.Root = root
+			if stageHook != nil {
+				stageHook(FailedFold, s, false)
 			}
-			s.Tools = append(s.Tools, tool)
-			for _, e := range edits {
-				s.addEdit(Edit{At: at, Root: e.Root, Path: e.Path, Hunks: encode(e.Hunks)}, e.After, e.AfterKnown)
+			if s.AILinesByRoot == nil {
+				s.AILinesByRoot = map[string]map[string]int{}
 			}
-			for _, fc := range rec.Changes { // what a shell command authored
-				r := root
-				if fc.Root != "" {
-					r = fc.Root
+			if at.Before(s.StartedAt) {
+				s.StartedAt = at
+			}
+			if at.After(s.EndedAt) {
+				s.EndedAt = at
+			}
+			if ev.TranscriptPath != "" {
+				s.TranscriptPath = ev.TranscriptPath
+			}
+			root := fallbackRoot
+			if rec.Git != nil && rec.Git.Root != "" {
+				root = rec.Git.Root
+			}
+			if s.Root == "" {
+				s.Root = root
+			}
+			switch rec.Snapshot {
+			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
+				s.ShellUnrecorded++
+			}
+			// The model the session started with: the first one an event reports
+			// (Claude Code's SessionStart, any of Codex's events). A resumed
+			// session's SessionStart reports the model it's resumed with.
+			if s.Model == "" && ev.Model != "" {
+				s.Model = ev.Model
+			}
+			switch ev.Name {
+			case "SessionStart":
+				s.Ended = false // resumed
+			case "UserPromptSubmit":
+				n := len(s.Turns)
+				switch {
+				case !ev.Injected:
+					s.Turns = append(s.Turns, Turn{At: at, Text: ev.Prompt})
+				case n == 0 || s.Turns[n-1].EndedAt != nil:
+					// Something the agent was waiting on (a background task)
+					// starts a turn of its own...
+					s.Turns = append(s.Turns, Turn{At: at, Automatic: true})
 				}
-				s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: true}, "", false)
+				// ...but arriving mid-turn, it's part of that turn.
+			case "Stop":
+				// It ends the latest turn. A stop hook can make the agent go on,
+				// and then the turn ends at the next Stop instead.
+				if n := len(s.Turns); n > 0 {
+					t := &s.Turns[n-1]
+					t.EndedAt = &at
+					if ev.Response != "" {
+						t.Response = ev.Response
+					}
+				}
+			case "SessionEnd":
+				s.Ended = true
+			case "PostToolUse", "PostToolUseFailure":
+				edits := ag.Edits(rec.Event, loc.locate)
+				tool := Tool{At: at, Name: ev.Tool.Name, File: ev.Tool.File, Command: ev.Tool.Command,
+					Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode}
+				if tool.File == "" && len(edits) > 0 { // e.g. a patch, which names its files inside
+					tool.File = filepath.Join(edits[0].Root, filepath.FromSlash(edits[0].Path))
+				}
+				switch {
+				case filepath.IsAbs(tool.File):
+					tool.Root, _, _ = loc.locate(filepath.Clean(tool.File))
+				case ev.Cwd != "":
+					tool.Root = loc.dirRoot(ev.Cwd)
+				default:
+					tool.Root = root
+				}
+				s.Tools = append(s.Tools, tool)
+				for _, e := range edits {
+					s.addEdit(Edit{At: at, Root: e.Root, Path: e.Path, Hunks: encode(e.Hunks)}, e.After, e.AfterKnown)
+				}
+				for _, fc := range rec.Changes { // what a shell command authored
+					r := root
+					if fc.Root != "" {
+						r = fc.Root
+					}
+					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: true}, "", false)
+				}
 			}
+			if stageHook != nil {
+				stageHook(FailedFold, s, true)
+			}
+		}()
+	}
+	for id := range before {
+		if !failed[id] {
+			sessions[id].setFailed(FailedFold, false)
 		}
 	}
+	for id := range failed {
+		s, ok := sessions[id]
+		if !ok {
+			continue
+		}
+		if data, saved := before[id]; saved && data == nil {
+			s = &Session{ID: id, Agent: s.Agent, StartedAt: s.StartedAt, EndedAt: s.EndedAt}
+		} else if saved {
+			s = &Session{}
+			_ = json.Unmarshal(data, s)
+		}
+		s.setFailed(FailedFold, true)
+		sessions[id] = s
+	}
+	return failed
 }
 
 func recordKey(rec events.Record) string {
@@ -674,101 +727,111 @@ func Attribute(sessions []*Session, opts Options, now time.Time) error {
 		rc.load(opts)
 	}
 	for _, s := range sessions {
-		if len(s.Edits) == 0 {
-			continue
-		}
-		edited := map[string]bool{}
-		worktree := map[string]string{} // repository -> the first worktree of it this session edited in
-		for _, e := range s.Edits {
-			if e.Root != "" {
-				edited[keyOf[e.Root]] = true
-				if _, ok := worktree[keyOf[e.Root]]; !ok {
-					worktree[keyOf[e.Root]] = e.Root
-				}
-			}
-		}
-		candidates := map[string][]commit{}
-		for k := range edited {
-			if repos[k].ok {
-				candidates[k] = candidatesFor(s.Edits, repos[k].commits, func(e Edit) bool { return keyOf[e.Root] == k })
-			}
-		}
-		key := attributionKey(s, edited, repos, candidates)
-		if s.Attribution == nil || s.Attribution.Key != key {
-			var commits []Commit
-			for _, c := range s.Commits() { // what repositories that can't be read had
-				if rc := repos[keyOf[c.Root]]; rc == nil || !rc.ok {
-					commits = append(commits, c)
-				}
-			}
-			prev := map[string]Commit{} // by repository and SHA
-			for _, c := range s.Commits() {
-				prev[keyOf[c.Root]+" "+c.SHA] = c
-			}
-			var before map[string]map[string]string
-			if s.Attribution != nil {
-				before = s.Attribution.Matched
-			}
-			matched := map[string]map[string]string{}
-			for k, cs := range candidates {
-				r, include := repos[k].r, func(e Edit) bool { return keyOf[e.Root] == k }
-				paths := editedPaths(s.Edits, include)
-				matched[k] = map[string]string{}
-				reused := map[string]Commit{}
-				var todo []commit
-				keys := map[string]string{} // SHA -> matchKey, for todo
-				for _, c := range cs {
-					mk := matchKey(s.Edits, c, include)
-					old, ok := prev[k+" "+c.SHA]
-					switch before[k][c.SHA] {
-					case mk: // held none of the lines
-						matched[k][c.SHA] = mk
-						continue
-					case mk + heldMark:
-						if ok {
-							matched[k][c.SHA] = mk + heldMark
-							reused[c.SHA] = old
-							continue
-						}
-					}
-					todo = append(todo, c) // new, changed, or its result went missing
-					keys[c.SHA] = mk
-				}
-				for _, c := range attribute(r, s.Edits, todo, include) {
-					reused[c.SHA] = c
-				}
-				for _, c := range todo {
-					switch _, held := reused[c.SHA]; {
-					case r.readFailed(c.SHA, paths):
-						key = "" // incomplete: matched again next run
-					case held:
-						matched[k][c.SHA] = keys[c.SHA] + heldMark
-					default:
-						matched[k][c.SHA] = keys[c.SHA]
-					}
-				}
-				for _, c := range cs { // in candidate order, as if all were matched now
-					if res, ok := reused[c.SHA]; ok {
-						res.Root = worktree[k] // not repos[k].root, which may be another session's
-						commits = append(commits, res)
-					}
-				}
-			}
-			sort.SliceStable(commits, func(a, b int) bool {
-				if !commits[a].At.Equal(commits[b].At) {
-					return commits[a].At.Before(commits[b].At)
-				}
-				return commits[a].Root < commits[b].Root
-			})
-			s.Attribution = &Attribution{Key: key, ComputedAt: now, Commits: commits, Matched: matched}
-		}
-		for i, c := range s.Attribution.Commits {
-			if rc := repos[keyOf[c.Root]]; rc != nil && rc.ok {
-				s.Attribution.Commits[i].Pushed = rc.r.isPushed(c.SHA)
-			}
+		if len(s.Edits) > 0 {
+			s.Try(FailedAttribution, func() { attributeSession(s, repos, keyOf, now) })
 		}
 	}
 	return nil
+}
+
+// attributeSession matches one session's edits to the candidate commits of the
+// repositories it edited in, reusing what is unchanged since the last run.
+func attributeSession(s *Session, repos map[string]*repoCommits, keyOf map[string]string, now time.Time) {
+	edited := map[string]bool{}
+	worktree := map[string]string{} // repository -> the first worktree of it this session edited in
+	for _, e := range s.Edits {
+		if e.Root != "" {
+			edited[keyOf[e.Root]] = true
+			if _, ok := worktree[keyOf[e.Root]]; !ok {
+				worktree[keyOf[e.Root]] = e.Root
+			}
+		}
+	}
+	for k := range edited {
+		if repos[k].panicked {
+			panic("listing commits panicked") // for Try to record, keeping the last attribution
+		}
+	}
+	candidates := map[string][]commit{}
+	for k := range edited {
+		if repos[k].ok {
+			candidates[k] = candidatesFor(s.Edits, repos[k].commits, func(e Edit) bool { return keyOf[e.Root] == k })
+		}
+	}
+	key := attributionKey(s, edited, repos, candidates)
+	if s.Attribution == nil || s.Attribution.Key != key {
+		var commits []Commit
+		for _, c := range s.Commits() { // what repositories that can't be read had
+			if rc := repos[keyOf[c.Root]]; rc == nil || !rc.ok {
+				commits = append(commits, c)
+			}
+		}
+		prev := map[string]Commit{} // by repository and SHA
+		for _, c := range s.Commits() {
+			prev[keyOf[c.Root]+" "+c.SHA] = c
+		}
+		var before map[string]map[string]string
+		if s.Attribution != nil {
+			before = s.Attribution.Matched
+		}
+		matched := map[string]map[string]string{}
+		for k, cs := range candidates {
+			r, include := repos[k].r, func(e Edit) bool { return keyOf[e.Root] == k }
+			paths := editedPaths(s.Edits, include)
+			matched[k] = map[string]string{}
+			reused := map[string]Commit{}
+			var todo []commit
+			keys := map[string]string{} // SHA -> matchKey, for todo
+			for _, c := range cs {
+				mk := matchKey(s.Edits, c, include)
+				old, ok := prev[k+" "+c.SHA]
+				switch before[k][c.SHA] {
+				case mk: // held none of the lines
+					matched[k][c.SHA] = mk
+					continue
+				case mk + heldMark:
+					if ok {
+						matched[k][c.SHA] = mk + heldMark
+						reused[c.SHA] = old
+						continue
+					}
+				}
+				todo = append(todo, c) // new, changed, or its result went missing
+				keys[c.SHA] = mk
+			}
+			for _, c := range attribute(r, s.Edits, todo, include) {
+				reused[c.SHA] = c
+			}
+			for _, c := range todo {
+				switch _, held := reused[c.SHA]; {
+				case r.readFailed(c.SHA, paths):
+					key = "" // incomplete: matched again next run
+				case held:
+					matched[k][c.SHA] = keys[c.SHA] + heldMark
+				default:
+					matched[k][c.SHA] = keys[c.SHA]
+				}
+			}
+			for _, c := range cs { // in candidate order, as if all were matched now
+				if res, ok := reused[c.SHA]; ok {
+					res.Root = worktree[k] // not repos[k].root, which may be another session's
+					commits = append(commits, res)
+				}
+			}
+		}
+		sort.SliceStable(commits, func(a, b int) bool {
+			if !commits[a].At.Equal(commits[b].At) {
+				return commits[a].At.Before(commits[b].At)
+			}
+			return commits[a].Root < commits[b].Root
+		})
+		s.Attribution = &Attribution{Key: key, ComputedAt: now, Commits: commits, Matched: matched}
+	}
+	for i, c := range s.Attribution.Commits {
+		if rc := repos[keyOf[c.Root]]; rc != nil && rc.ok {
+			s.Attribution.Commits[i].Pushed = rc.r.isPushed(c.SHA)
+		}
+	}
 }
 
 // repoCommits is one repository's candidate commits for Attribute.
@@ -778,9 +841,15 @@ type repoCommits struct {
 	r        *repo
 	commits  []commit
 	ok       bool // false if its commits couldn't be listed
+	panicked bool // listing them panicked
 }
 
 func (rc *repoCommits) load(opts Options) {
+	defer func() {
+		if recover() != nil {
+			rc.commits, rc.ok, rc.panicked = nil, false, true
+		}
+	}()
 	rc.r = newRepo(rc.root)
 	since := rc.earliest.Add(-clockSlack)
 	commits, err := rc.r.commitsSince(since)
@@ -816,8 +885,15 @@ func UpdateUsage(sessions []*Session) {
 		if s.Usage == nil {
 			s.Usage = &usage.Tracker{}
 		}
-		if ag := agent.Lookup(s.Agent); ag != nil {
-			_ = s.Usage.Update(ag.Transcript, s.TranscriptPath)
+		ag := agent.Lookup(s.Agent)
+		if ag == nil {
+			continue
+		}
+		before, _ := json.Marshal(s.Usage)
+		if !s.Try(FailedUsage, func() { _ = s.Usage.Update(ag.Transcript, s.TranscriptPath) }) {
+			// A half-done update could count some lines twice once retried.
+			s.Usage = &usage.Tracker{}
+			_ = json.Unmarshal(before, s.Usage)
 		}
 	}
 }

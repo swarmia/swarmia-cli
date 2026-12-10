@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,7 @@ var processCmd = &cobra.Command{
 		if err != nil {
 			return quietIf(processBackground, err)
 		}
+		opts.Locked = func() { markRunStarted(opts.StateDir, opts.Now) }
 		var delivered deliver.Outcome
 		if cfg, err := config.Load(configDir(repo.Root)); err == nil && cfg.Token != "" {
 			opts.AfterAttribute = func(sessions []*report.Session) error {
@@ -110,6 +112,31 @@ func processOptions(logFlag string, byAuthor, wait bool) (report.ProcessOptions,
 // backgroundLogSize is the log size at which log-hook folds it without waiting
 // for the session to end.
 const backgroundLogSize = 8 << 20
+
+// runStartedStamp is touched in the state directory whenever a process run
+// takes the lock; log-hook paces the runs it starts by it.
+const runStartedStamp = "run-started"
+
+func markRunStarted(stateDir string, now time.Time) {
+	path := filepath.Join(stateDir, runStartedStamp)
+	// No O_TRUNC: only the time matters, and the file may not be ours.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	f.Close()
+	os.Chtimes(path, now, now)
+}
+
+// sinceRunStarted is how long ago a process run last took the lock; a long
+// time if none has.
+func sinceRunStarted(stateDir string, now time.Time) time.Duration {
+	fi, err := os.Stat(filepath.Join(stateDir, runStartedStamp))
+	if err != nil {
+		return math.MaxInt64
+	}
+	return now.Sub(fi.ModTime())
+}
 
 // startBackgroundProcess launches `swarmia-cli process --background`, detached
 // so it outlives the hook and never delays the agent. With wait, it waits for a
