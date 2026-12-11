@@ -128,7 +128,10 @@ func runLogHook(stdin io.Reader) error {
 			rec.Git = &events.Git{Root: repo.Root, Head: st.Head, Branch: st.Branch}
 		}
 	}
-	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), "snapshots")}
+	store := snapshot.Store{
+		Dir:     filepath.Join(filepath.Dir(path), "snapshots"),
+		Project: projectDir(),
+	}
 	if ev.Cwd == "" {
 		ev.Cwd = dir // Claude Code's project directory, or where Codex runs hooks
 	}
@@ -302,6 +305,8 @@ func snapshotMarker(err error) string {
 		return events.SnapshotOverBudget
 	case errors.Is(err, snapshot.ErrUnknownSource):
 		return events.SnapshotGitOperation
+	case errors.Is(err, snapshot.ErrUntrustedWorktree):
+		return events.SnapshotUntrustedWorktree
 	}
 	return events.SnapshotFailed
 }

@@ -509,7 +509,8 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				s.Root = root
 			}
 			switch rec.Snapshot {
-			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
+			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation,
+				events.SnapshotUntrustedWorktree:
 				s.ShellUnrecorded++
 			}
 			// The model the session started with: the first one an event reports
