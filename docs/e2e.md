@@ -84,13 +84,15 @@ finding one fails the run.
 | "Rename it with a single `sed`" (session S2) | agent | shell snapshots |
 | teammate pushes; fetch, rebase, squash the last two, amend, push | script | reflog/author filter, reachability, rewrites |
 | resume S1: "add `isInsecureURL` with a test"; commit, push | agent | resumed sessions |
+| Claude Code only: fork S1 into S3 (`--fork-session`): "name the function you added last" | agent | a session that starts with a copy of its parent's transcript |
 
 Claude Code runs as `claude -p --output-format stream-json --verbose
 --include-hook-events --permission-mode bypassPermissions --setting-sources
 project`, with an explicit `--session-id` (and `--resume`) so sessions map
 one-to-one to swarmia-cli's. Codex runs as `codex exec --json
 --dangerously-bypass-approvals-and-sandbox`, which picks the session id itself
-(the stream's `thread.started`), and `codex exec resume <id>`.
+(the stream's `thread.started`), and `codex exec resume <id>`. Codex has no
+fork step: a Codex fork's rollout only points to its parent.
 
 ## Multi-repository scenario
 
@@ -121,7 +123,9 @@ snapshots:
    and is marked ended; no hook reported an error.
 2. **Usage**: swarmia-cli's output tokens are non-zero and equal an
    independent count over the session's transcripts (Claude Code: each
-   response once; Codex: the rollout's last running total).
+   response once; Codex: the rollout's last running total). For the fork S3,
+   the count leaves out responses whose message and request ids are also in
+   S1's transcript, and S1's own count must not change.
 3. **Attribution**, per session: a session's lines are the union of its
    transcript's edit-tool inputs and the working tree's changes during its runs
    (which covers shell edits). Each line the scenario's pushed commits

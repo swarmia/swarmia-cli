@@ -122,6 +122,21 @@ func runScenario(t *testing.T, ag agent) {
 		e.run(e.repo, nil, "git", "push", "-q", "origin", "main")
 	}
 
+	// 6. Claude Code only: S1 is forked into S3, which starts with a copy of S1's
+	//    transcript. S3 must count only its own usage.
+	fk, forks := ag.(forker)
+	var run4 agentRun
+	if forks {
+		run4 = fk.fork(e, "4-fork", s1, "Without changing any files or running any commands, reply with just "+
+			"the name of the function you added last in src/utils.ts.")
+		if !run4.ReachedModel {
+			t.Fatalf("4-fork: the agent got no model response: %s", run4.Message)
+		}
+		if len(run4.HookErrors) > 0 {
+			t.Errorf("S3: hooks reported errors: %v", run4.HookErrors)
+		}
+	}
+
 	// Bring swarmia-cli's store up to date and take the payloads it would send.
 	e.run(e.repo, nil, e.swarmia, "process")
 	e.keepBytes("report.txt", []byte(e.run(e.repo, nil, e.swarmia, "report", "--limit", "0")))
@@ -132,8 +147,8 @@ func runScenario(t *testing.T, ag agent) {
 	p1, p2 := findPayload(t, payloads, s1), findPayload(t, payloads, s2)
 
 	m := metrics{Agent: ag.name(), AgentVersion: e.version, Model: envOr("E2E_MODEL", envOr("E2E_CODEX_MODEL", "")),
-		CostUSD:        run1.CostUSD + run2.CostUSD + run3.CostUSD,
-		AgentToolCalls: len(run1.ToolUses) + len(run2.ToolUses) + len(run3.ToolUses),
+		CostUSD:        run1.CostUSD + run2.CostUSD + run3.CostUSD + run4.CostUSD,
+		AgentToolCalls: len(run1.ToolUses) + len(run2.ToolUses) + len(run3.ToolUses) + len(run4.ToolUses),
 		Sessions:       map[string]sessionMetrics{}}
 	defer func() { writeMetrics(e, m) }()
 
@@ -223,6 +238,25 @@ func runScenario(t *testing.T, ag agent) {
 			if got == 0 || got != want {
 				t.Errorf("%s: output tokens: payload %d, independent count over the transcript %d", name, got, want)
 			}
+		}
+		if !forks {
+			return
+		}
+		if run4.Transcript == "" || run1.Transcript == "" {
+			t.Fatalf("S3: transcript not found (fork %q, parent %q)", run4.Transcript, run1.Transcript)
+		}
+		p3 := findPayload(t, payloads, run4.SessionID)
+		want, copied := fk.forkOutputTokens(t, run4.Transcript, []string{run1.Transcript})
+		if copied == 0 {
+			t.Logf("S3: the fork's transcript has none of S1's responses; Claude Code no longer copies them")
+		}
+		var got int64
+		for _, u := range p3.Usage {
+			got += u.OutputTokens
+		}
+		m.OutputTokens += got
+		if got == 0 || got != want {
+			t.Errorf("S3: output tokens: payload %d, independent count over the fork's own responses %d (%d copied from S1)", got, want, copied)
 		}
 	})
 
@@ -368,6 +402,15 @@ func runScenario(t *testing.T, ag agent) {
 			}
 		}
 	})
+}
+
+// forker is an agent that can fork a session into a new one that starts with
+// a copy of its history: Claude Code (a Codex fork only points to its parent).
+type forker interface {
+	fork(e *env, step, parentID, prompt string) agentRun
+	// forkOutputTokens counts the output tokens of the fork's responses that
+	// aren't in the parent's transcripts, and how many responses are.
+	forkOutputTokens(t *testing.T, fork string, parents []string) (own int64, copied int)
 }
 
 // --- the agent's work, per session ----------------------------------------------
