@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,9 +26,9 @@ var configCmd = &cobra.Command{
 		"                directory you keep your repositories in (not above an\n" +
 		"                enclosing repository), for what the repository doesn't set\n\n" +
 		"A session is sent whole with the settings where the agent was started, even\n" +
-		"if it worked in other repositories too. A repository's or directory's\n" +
-		"endpoint is only used with a token from the same file, and a directory's\n" +
-		"file only if you (or root) own it.\n\n" +
+		"if it worked in other repositories too. Only your user file and the\n" +
+		"environment can set the endpoint, which must use https unless it's this\n" +
+		"machine; a directory's file applies only if you (or root) own it.\n\n" +
 		"File format: {\"token\": \"…\", \"endpoint\": \"…\", \"prompts\": false}\n\n" +
 		"It also warns about swarmia-cli hooks Codex won't run because they aren't\n" +
 		"trusted yet, and shows it if Swarmia asked this version to be upgraded.\n\n" +
@@ -41,9 +42,9 @@ var configCmd = &cobra.Command{
 		if repo, err := gitrepo.Find(projectDir()); err == nil {
 			root = repo.Root
 		}
-		cfg, err := config.Load(configDir(root))
-		if err != nil {
-			return err
+		cfg, loadErr := config.Load(configDir(root))
+		if loadErr != nil && !errors.Is(loadErr, config.ErrEndpoint) {
+			return loadErr
 		}
 		out := cmd.OutOrStdout()
 		token := "(not set — nothing will be sent)"
@@ -77,7 +78,7 @@ var configCmd = &cobra.Command{
 					"run /hooks in Codex and approve them, or `swarmia-cli install --trust`.\n", len(untrusted), displayPath(root, path))
 			}
 		}
-		return nil
+		return loadErr // after the settings, so they show what to fix
 	},
 }
 

@@ -203,13 +203,14 @@ func newIngest(t *testing.T) *ingest {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	t.Cleanup(in.srv.Close)
+	t.Setenv("SWARMIA_ENDPOINT", in.srv.URL) // only the user can set it
 	return in
 }
 
 // configure commits a .swarmia.json with token to repo.
-func configure(t *testing.T, repo, endpoint, token string) {
+func configure(t *testing.T, repo, token string) {
 	t.Helper()
-	data, _ := json.Marshal(map[string]string{"token": token, "endpoint": endpoint})
+	data, _ := json.Marshal(map[string]string{"token": token})
 	if err := os.WriteFile(filepath.Join(repo, ".swarmia.json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -224,8 +225,8 @@ func TestSendUsesTheProjectsConfiguration(t *testing.T) {
 	in := newIngest(t)
 	parent := tempDir(t)
 	app, client, oss := newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "client")), newRepoAt(t, filepath.Join(parent, "oss"))
-	configure(t, app, in.srv.URL, "swm_cli_"+strings.Repeat("a", 64))
-	configure(t, client, in.srv.URL, "swm_cli_"+strings.Repeat("c", 64))
+	configure(t, app, "swm_cli_"+strings.Repeat("a", 64))
+	configure(t, client, "swm_cli_"+strings.Repeat("c", 64))
 	projectIn(t, parent)
 
 	agentWritesAndCommits(t, app, filepath.Join(app, "app.go"), "var app = \"from the agent\"\n")
@@ -253,12 +254,12 @@ func TestSendWithTokenInParentDirectory(t *testing.T) {
 	in := newIngest(t)
 	parent := tempDir(t)
 	dirToken, clientToken := "swm_cli_"+strings.Repeat("d", 64), "swm_cli_"+strings.Repeat("c", 64)
-	data, _ := json.Marshal(map[string]string{"token": dirToken, "endpoint": in.srv.URL})
+	data, _ := json.Marshal(map[string]string{"token": dirToken})
 	if err := os.WriteFile(filepath.Join(parent, ".swarmia.json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, b, client := newRepoAt(t, filepath.Join(parent, "a")), newRepoAt(t, filepath.Join(parent, "b")), newRepoAt(t, filepath.Join(parent, "client"))
-	configure(t, client, in.srv.URL, clientToken)
+	configure(t, client, clientToken)
 	projectIn(t, parent)
 
 	agentWritesAndCommits(t, a, filepath.Join(a, "a.go"), "var a = \"from the agent\"\n")

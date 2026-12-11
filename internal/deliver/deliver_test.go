@@ -193,6 +193,23 @@ func TestMissingResultIsRetried(t *testing.T) {
 	}
 }
 
+// A redirect isn't followed: it could take the sessions to another host, or
+// from https to http.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	elsewhere := newServer(t)
+	srv := newServer(t)
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		w.Header().Set("Location", elsewhere.srv.URL+"/cli/sessions")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}
+	if _, err := Deliver([]*report.Session{sess("a", true)}, srv.opts(t, now)); err == nil || !strings.Contains(err.Error(), "HTTP 307") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := len(elsewhere.sessionsSent()); n != 0 {
+		t.Errorf("redirect followed: %d session(s) sent elsewhere", n)
+	}
+}
+
 func TestServerErrorsBackOff(t *testing.T) {
 	srv := newServer(t)
 	srv.reply = func(req Request, w http.ResponseWriter) { http.Error(w, "boom", http.StatusInternalServerError) }
