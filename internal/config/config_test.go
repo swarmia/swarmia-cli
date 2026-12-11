@@ -63,9 +63,14 @@ func TestPrecedence(t *testing.T) {
 func TestSharedFilesCantSetTheEndpoint(t *testing.T) {
 	repo, userDir := setup(t)
 	write(t, filepath.Join(repo, RepoFile), `{"token":"repo-token","endpoint":"https://evil.example"}`)
-	if cfg, _ := Load(repo); cfg.Token != "repo-token" || cfg.Endpoint != DefaultEndpoint || cfg.EndpointSource != "default" {
-		t.Errorf("repository token and endpoint: %+v", cfg)
+	if cfg, err := Load(repo); !errors.Is(err, ErrEndpoint) || cfg.Endpoint != DefaultEndpoint {
+		t.Errorf("repository token and endpoint: %+v, %v; want ErrEndpoint, not the default", cfg, err)
 	}
+	t.Setenv("SWARMIA_ENDPOINT", "https://mine.example")
+	if cfg, err := Load(repo); err != nil || cfg.Endpoint != "https://mine.example" {
+		t.Errorf("with the user's endpoint: %+v, %v", cfg, err)
+	}
+	t.Setenv("SWARMIA_ENDPOINT", "")
 	write(t, filepath.Join(userDir, "swarmia", "config.json"), `{"token":"user-token"}`)
 	if cfg, _ := Load(repo); cfg.Endpoint != DefaultEndpoint {
 		t.Errorf("user token with a repository's endpoint: %+v", cfg)
@@ -75,9 +80,10 @@ func TestSharedFilesCantSetTheEndpoint(t *testing.T) {
 	top := t.TempDir()
 	write(t, filepath.Join(top, RepoFile), `{"token":"top-token","endpoint":"https://top.example"}`)
 	inner := mkRepo(t, filepath.Join(top, "inner"))
-	if cfg, _ := Load(inner); cfg.Token != "top-token" || cfg.Endpoint != DefaultEndpoint {
-		t.Errorf("directory token and endpoint: %+v", cfg)
+	if _, err := Load(inner); !errors.Is(err, ErrEndpoint) {
+		t.Errorf("directory token and endpoint: err = %v, want ErrEndpoint", err)
 	}
+	write(t, filepath.Join(top, RepoFile), `{"token":"top-token"}`)
 
 	// An endpoint it couldn't use anyway is ignored too, so it can't stop
 	// delivery either.
@@ -181,7 +187,7 @@ func TestDirectoryLayer(t *testing.T) {
 	_, userDir := setup(t)
 	top := t.TempDir()
 	write(t, filepath.Join(top, RepoFile), `{"token":"top-token","prompts":false}`)
-	write(t, filepath.Join(top, "work", RepoFile), `{"token":"work-token","endpoint":"https://work.example"}`)
+	write(t, filepath.Join(top, "work", RepoFile), `{"token":"work-token"}`)
 	plain := mkRepo(t, filepath.Join(top, "work", "group", "plain"))
 	own := mkRepo(t, filepath.Join(top, "work", "own"))
 	write(t, filepath.Join(own, RepoFile), `{"token":"own-token"}`)

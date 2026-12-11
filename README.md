@@ -275,7 +275,9 @@ A session is sent whole with the settings where the agent was started, even if
 it worked in other repositories too. Only your user file and the environment
 can set an `endpoint`, and it must use https unless it's this machine (for
 testing): a repository you cloned can't send your sessions or your token
-elsewhere. Check what applies:
+anywhere but Swarmia. Its token does decide which Swarmia organization receives
+sessions started there, unless your user file or the environment sets one.
+Check what applies:
 
 ```sh
 swarmia-cli config

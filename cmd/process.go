@@ -47,7 +47,11 @@ var processCmd = &cobra.Command{
 		}
 		opts.Locked = func() { markRunStarted(opts.StateDir, opts.Now) }
 		var delivered deliver.Outcome
-		if cfg, err := config.Load(configDir(repo.Root)); err == nil && cfg.Token != "" {
+		cfg, err := config.Load(configDir(repo.Root))
+		if errors.Is(err, config.ErrEndpoint) && !processBackground {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %v; nothing will be sent.\n", err)
+		}
+		if err == nil && cfg.Token != "" {
 			opts.AfterAttribute = func(sessions []*report.Session) error {
 				delivered, err = deliver.Deliver(sessions, deliveryOptions(cfg, opts, false))
 				return err
