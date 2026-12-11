@@ -910,3 +910,45 @@ func TestProcessFoldsRecordsBeforeALateDuplicate(t *testing.T) {
 		t.Errorf("turns = %d, want 2", len(s.Turns))
 	}
 }
+
+// A run that refolds a batch after a crash can keep a session's records and
+// rewrite the log without the batch at its head. The following run still skips
+// what that session already has.
+func TestProcessRefoldsKeptRecordsOnce(t *testing.T) {
+	f := newFixture(t)
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	logAs := func(id string, at time.Time, event map[string]any) {
+		f.log(at, event)
+		event["session_id"] = id
+		f.recs[len(f.recs)-1].Event, _ = json.Marshal(event)
+	}
+	logAs("sess-1", t0, map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "first"})
+	logAs("sess-2", t0, map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "first"})
+	logAs("sess-2", t0.Add(time.Minute), map[string]any{"hook_event_name": "Stop"})
+	batch := f.recs
+	writeLog(t, logPath, batch)
+	f.process(t, state, t0.Add(time.Hour))
+
+	f.recs = nil
+	logAs("sess-2", t0.Add(2*time.Minute), map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "second"})
+	writeLog(t, logPath, slices.Concat(batch, f.recs))
+	stageHook = func(code string, s *Session, after bool) {
+		if code == FailedFold && after && s.ID == "sess-2" {
+			panic("bad data")
+		}
+	}
+	t.Cleanup(func() { stageHook = nil })
+	f.process(t, state, t0.Add(time.Hour))
+	if log, _ := os.ReadFile(logPath); strings.Count(string(log), "\n") != 3 {
+		t.Fatalf("log keeps %d records, want sess-2's 3", strings.Count(string(log), "\n"))
+	}
+
+	stageHook = nil
+	for _, s := range f.process(t, state, t0.Add(time.Hour)).Sessions {
+		want := map[string]int{"sess-1": 1, "sess-2": 2}[s.ID]
+		if len(s.Turns) != want || len(s.Failed) != 0 {
+			t.Errorf("%s: %d turns, failed %v; want %d, none", s.ID, len(s.Turns), s.Failed, want)
+		}
+	}
+}

@@ -272,6 +272,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	var all []logLine
 	var recs []events.Record
 	touched := map[string]bool{}
+	own := map[string][][]byte{} // each session's lines, in order
 	for line := range bytes.Lines(data) {
 		rec, ok := events.Parse(line)
 		if !ok {
@@ -283,6 +284,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 		json.Unmarshal(rec.Event, &p)
 		newerRec := rec.Newer() || newer[p.SessionID]
 		all = append(all, logLine{line, p.SessionID, newerRec})
+		own[p.SessionID] = append(own[p.SessionID], line)
 		if newerRec {
 			continue
 		}
@@ -294,28 +296,18 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	if len(recs) == 0 {
 		return 0, nil // nothing this version can fold; leave the log as it is
 	}
-	// A session's LastRecord marks a replay only if the log starts with the
-	// batch it came from. A copy of it elsewhere is an event logged twice.
-	replayed := map[string]bool{}
+	// A session's LastRecord marks a replay only if its lines in the log start
+	// with its lines from the batch it came from. A rewrite of the log keeps
+	// them in order. A copy of it elsewhere is an event logged twice.
 	for id := range touched {
-		s, ok := byID[id]
-		if !ok || s.LastRecord == "" {
-			continue
-		}
-		r, checked := replayed[s.LastBatch]
-		if !checked {
-			r = startsWithBatch(data, s.LastBatch)
-			replayed[s.LastBatch] = r
-		}
-		if !r {
+		if s, ok := byID[id]; ok && s.LastRecord != "" && !startsWithBatch(own[id], s.LastBatch) {
 			s.LastRecord = ""
 		}
 	}
 	failed := Fold(byID, recs, fallbackRoot)
-	batch := batchID(data)
 	for id := range touched {
 		if s, ok := byID[id]; ok && !failed[id] {
-			s.LastBatch = batch
+			s.LastBatch = batchID(own[id])
 		}
 	}
 	var kept []byte
@@ -350,14 +342,37 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	return folded, nil
 }
 
-func batchID(data []byte) string {
-	return fmt.Sprintf("%d:%x", len(data), sha256.Sum256(data))
+func batchID(lines [][]byte) string {
+	h := sha256.New()
+	n := 0
+	for _, l := range lines {
+		h.Write(l)
+		n += len(l)
+		if !bytes.HasSuffix(l, []byte("\n")) {
+			h.Write([]byte("\n"))
+			n++
+		}
+	}
+	return fmt.Sprintf("%d:%x", n, h.Sum(nil))
 }
 
-func startsWithBatch(data []byte, batch string) bool {
+func startsWithBatch(lines [][]byte, batch string) bool {
 	size, _, _ := strings.Cut(batch, ":")
 	n, err := strconv.Atoi(size)
-	return err == nil && n >= 0 && n <= len(data) && batchID(data[:n]) == batch
+	if err != nil {
+		return false
+	}
+	total := 0
+	for k, l := range lines {
+		if total == n {
+			return batchID(lines[:k]) == batch
+		}
+		total += len(l)
+		if !bytes.HasSuffix(l, []byte("\n")) {
+			total++
+		}
+	}
+	return total == n && batchID(lines) == batch
 }
 
 func processLock(stateDir string, wait bool) (func(), error) {

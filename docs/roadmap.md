@@ -385,8 +385,8 @@ suggested order:
 - **Dedup:** identical records within a batch are folded once (fixes double
   logging from overlapping hooks). Not across batches, except after a crash
   between saving sessions and truncating the log: each session stores the last
-  record it folded and the batch it came from, and when the log starts with that
-  batch again, the session skips its records up to that record.
+  record it folded and its lines from that batch, and when its lines in the log
+  start with those again, the session skips its records up to that record.
 - **Worker:** `log-hook` launches `process --background` detached (setsid) on
   SessionEnd or when the log reaches 8 MB; a lock file keeps it single-run.
   Sessions that never end are still folded via the size trigger.

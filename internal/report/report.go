@@ -82,7 +82,8 @@ type Session struct {
 	// LastRecord is the key of the last log record folded into the session
 	// (see Fold).
 	LastRecord string `json:"last_record,omitempty"`
-	// LastBatch identifies the log contents LastRecord came from (see foldLog).
+	// LastBatch identifies the session's log lines LastRecord came from (see
+	// foldLog).
 	LastBatch string `json:"last_batch,omitempty"`
 }
 
