@@ -138,9 +138,14 @@ snapshots:
    missing), the run is skipped as inconclusive rather than failed. An agent
    that got no model response at all (a failed token exchange, an API outage)
    fails the run.
+6. **Error log**: every `errors.log` in the sandbox's state directory is empty
+   when the test ends, also when it ends as inconclusive. Errors in the
+   background `process` that starts at session end, such as a panic, a
+   set-aside session file or dropped log lines, show up only there.
 
 Artifacts (agent output streams, transcripts, swarmia-cli sessions, payloads, a
-`metrics.json`) go to `E2E_ARTIFACTS` when set; CI uploads them.
+`metrics.json`, and `errors.log` when something was logged) go to
+`E2E_ARTIFACTS` when set; CI uploads them.
 
 ## CI
 
