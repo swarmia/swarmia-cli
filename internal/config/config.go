@@ -136,6 +136,15 @@ func Load(dir string) (Config, error) {
 			cfg.Prompts, cfg.PromptsSource = false, l.name
 		}
 	}
+	for _, l := range layers {
+		// A file pairing its token with an endpoint meant it for that endpoint:
+		// send nowhere rather than to the default.
+		if l.shared && l.name == cfg.TokenSource && l.file.Endpoint != "" &&
+			l.file.Endpoint != DefaultEndpoint && cfg.EndpointSource == "default" {
+			return cfg, fmt.Errorf("%w %s (%s): only your user config or SWARMIA_ENDPOINT can set it",
+				ErrEndpoint, l.file.Endpoint, l.name)
+		}
+	}
 	if err := checkEndpoint(cfg.Endpoint); err != nil {
 		return cfg, fmt.Errorf("%w %s (%s): %v", ErrEndpoint, cfg.Endpoint, cfg.EndpointSource, err)
 	}
