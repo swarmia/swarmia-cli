@@ -97,3 +97,27 @@ func TestWorktreeInProjectIsTrusted(t *testing.T) {
 	got := f.run(func() { f.write("new.go", "package x\n") })
 	check(t, got, map[string][]string{"new.go": {"package x"}})
 }
+
+// Started in a subdirectory, the worktree it is in is still the project's.
+func TestWorktreeAboveProjectDirIsTrusted(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"pkg/a.go": "package a\n"})
+	f.git(f.repo.Root, "config", "filter.lfs.clean", "cat")
+	f.store.Project = filepath.Join(f.repo.Root, "pkg")
+	got := f.run(func() { f.write("new.go", "package x\n") })
+	check(t, got, map[string][]string{"new.go": {"package x"}})
+}
+
+// The project directory may be a symlink to where the worktree is.
+func TestProjectThroughSymlinkIsTrusted(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"README": "hi\n"})
+	f.git(f.repo.Root, "config", "filter.lfs.clean", "cat")
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(f.repo.Root, link); err != nil {
+		t.Fatal(err)
+	}
+	f.store.Project = link
+	got := f.run(func() { f.write("new.go", "package x\n") })
+	check(t, got, map[string][]string{"new.go": {"package x"}})
+}

@@ -436,15 +436,13 @@ func sortedKeys(m map[string]bool) []string {
 }
 
 // trust returns nil if git may run in the worktree at root. One in the project
-// may: the user started the agent there. Any other may only if its own config
-// (includes followed) sets nothing beyond what git init and clone write, since
-// git status can run commands named there (core.fsmonitor, filter drivers, a
-// promisor remote's fetch); git config itself runs none.
+// may (see inProject): the user started the agent there. Any other may only if
+// its own config (includes followed) sets nothing beyond what git init and
+// clone write, since git status can run commands named there (core.fsmonitor,
+// filter drivers, a promisor remote's fetch); git config itself runs none.
 func (s Store) trust(ctx context.Context, root string) error {
-	if s.Project != "" {
-		if rel, err := filepath.Rel(s.Project, root); err == nil && filepath.IsLocal(rel) {
-			return nil
-		}
+	if s.inProject(root) {
+		return nil
 	}
 	out, err := exec.CommandContext(ctx, "git", "-C", root, "config", "--local", "--includes", "--list",
 		"-z").Output()
@@ -461,6 +459,27 @@ func (s Store) trust(ctx context.Context, root string) error {
 		}
 	}
 	return nil
+}
+
+// inProject says whether the worktree at root is the one the project directory
+// is in, or one below it. Symlinks are resolved on both sides, as the paths
+// come from events that may spell them differently.
+func (s Store) inProject(root string) bool {
+	if s.Project == "" {
+		return false
+	}
+	project, err := filepath.EvalSymlinks(s.Project)
+	if err != nil {
+		return false
+	}
+	if root, err = filepath.EvalSymlinks(root); err != nil {
+		return false
+	}
+	if rel, err := filepath.Rel(project, root); err == nil && filepath.IsLocal(rel) {
+		return true
+	}
+	repo, err := gitrepo.Find(project)
+	return err == nil && repo.Root == root
 }
 
 // plainConfig matches the config keys git init and clone write, and others
