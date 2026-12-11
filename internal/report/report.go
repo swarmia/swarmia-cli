@@ -85,6 +85,9 @@ type Session struct {
 	// LastBatch identifies the session's log lines LastRecord came from (see
 	// foldLog).
 	LastBatch string `json:"last_batch,omitempty"`
+	// Partial is set when the session's earlier file couldn't be parsed and
+	// was set aside, so the session lacks what that file held. It isn't sent.
+	Partial bool `json:"partial,omitempty"`
 }
 
 // Delivery is the outcome of the last delivery attempt that reached the

@@ -454,3 +454,37 @@ func TestMarkRunStartedKeepsFileContents(t *testing.T) {
 		t.Errorf("since = %v, want 1m", since)
 	}
 }
+
+// A hook killed mid-write leaves a torn last line; the next append starts on
+// a line of its own, so its event is folded. Later appends add no blank line.
+func TestAppendLineStartsAfterTornLine(t *testing.T) {
+	state := t.TempDir()
+	path := filepath.Join(state, "events.jsonl")
+	record := func(session string) []byte {
+		event, _ := json.Marshal(map[string]any{"session_id": session, "hook_event_name": "SessionStart"})
+		rec := events.Record{LoggedAt: time.Now().UTC().Format(time.RFC3339), Agent: agent.ClaudeCode.Name, Event: event}
+		rec.Format = events.FormatOf(rec)
+		line, _ := json.Marshal(rec)
+		return append(line, '\n')
+	}
+	torn := record("torn")
+	if err := os.WriteFile(path, torn[:len(torn)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendLine(path, record("good")); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendLine(path, record("next")); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); bytes.Contains(data, []byte("\n\n")) {
+		t.Errorf("log has a blank line:\n%s", data)
+	}
+	res, err := report.Process(report.ProcessOptions{LogPath: path, StateDir: state, Now: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Folded != 2 || len(res.Sessions) != 2 {
+		t.Errorf("folded %d into %v, want the good and the next event", res.Folded, res.Sessions)
+	}
+}

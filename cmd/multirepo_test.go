@@ -408,3 +408,33 @@ func TestShellCommandOutsideRepository(t *testing.T) {
 		t.Errorf("snapshotted = %q, changes = %q; want a and %q", rec.Snapshotted, changed(rec), want)
 	}
 }
+
+// report --json leaves out partial sessions, as delivery does.
+func TestReportLeavesOutPartialSessions(t *testing.T) {
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "a"))
+	projectIn(t, repo)
+	agentWritesAndCommits(t, repo, filepath.Join(repo, "a.go"), "var a1 = \"from the agent\"\n")
+	pushed(t, repo)
+	if payloads := reportPayloads(t); len(payloads) != 1 {
+		t.Fatalf("payloads = %+v, want one", payloads)
+	}
+
+	files, _ := filepath.Glob(filepath.Join(os.Getenv("SWARMIA_STATE_DIR"), "repos", "*", "sessions", "s.json"))
+	if len(files) != 1 {
+		t.Fatalf("session files = %v, want one", files)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Replace(data, []byte(`{`), []byte(`{"partial":true,`), 1)
+	if err := os.WriteFile(files[0], data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if payloads := reportPayloads(t); len(payloads) != 0 {
+		t.Errorf("payloads = %+v, want none", payloads)
+	}
+	if text := runReportFor(t, false); !strings.Contains(text, "partial: an earlier session file") {
+		t.Errorf("report without a token doesn't say the session is partial:\n%s", text)
+	}
+}
