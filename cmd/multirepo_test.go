@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/deliver"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/payload"
 )
@@ -61,7 +63,10 @@ func pushed(t *testing.T, repo string) {
 func runReportFor(t *testing.T, json bool) string {
 	t.Helper()
 	reportJSON = json
-	t.Cleanup(func() { reportJSON = false })
+	t.Cleanup(func() {
+		reportJSON = false
+		errlog.Setup("", "", "")
+	})
 	var out bytes.Buffer
 	if err := runReport(&out); err != nil {
 		t.Fatal(err)
@@ -436,5 +441,81 @@ func TestReportLeavesOutPartialSessions(t *testing.T) {
 	}
 	if text := runReportFor(t, false); !strings.Contains(text, "partial: an earlier session file") {
 		t.Errorf("report without a token doesn't say the session is partial:\n%s", text)
+	}
+}
+
+// A background run has nowhere to print a failed delivery, so it goes to the
+// error log, and report says so.
+func TestBackgroundRunLogsFailedDelivery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	configure(t, repo, srv.URL, "swm_cli_"+strings.Repeat("a", 64))
+	projectIn(t, repo)
+	agentWritesAndCommits(t, repo, filepath.Join(repo, "app.go"), "var app = \"from the agent\"\n")
+	pushed(t, repo)
+
+	processBackground = true
+	t.Cleanup(func() {
+		processBackground = false
+		errlog.Setup("", "", "")
+		debug.SetCrashOutput(nil, debug.CrashOptions{})
+	})
+	if err := processCmd.RunE(processCmd, nil); err != nil {
+		t.Fatalf("process --background = %v, want nil", err)
+	}
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged, _ := os.ReadFile(errlog.Path(state))
+	if !strings.Contains(string(logged), " process "+version+" deliver_failed: HTTP 503: unavailable\n") {
+		t.Errorf("error log =\n%s\nwant the failed delivery", logged)
+	}
+
+	processBackground = false
+	reportPayloads(t) // the JSON stays clean of the note
+	if out := runReportFor(t, false); !strings.HasPrefix(out, "1 error(s) logged in the last 7 days, the latest deliver_failed at ") ||
+		!strings.Contains(out, errlog.Path(state)) {
+		t.Errorf("report =\n%s\nwant a note about the error", out)
+	}
+}
+
+// A broken configuration stops delivery on every run; the error log gets one
+// entry for it, and none for a configuration that is just missing.
+func TestBackgroundRunLogsBrokenConfigOnce(t *testing.T) {
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	agentWritesAndCommits(t, repo, filepath.Join(repo, "app.go"), "var app = 1\n")
+	processBackground = true
+	t.Cleanup(func() {
+		processBackground = false
+		errlog.Setup("", "", "")
+		debug.SetCrashOutput(nil, debug.CrashOptions{})
+	})
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() string {
+		t.Helper()
+		if err := processCmd.RunE(processCmd, nil); err != nil {
+			t.Fatalf("process --background = %v, want nil", err)
+		}
+		logged, _ := os.ReadFile(errlog.Path(state))
+		return string(logged)
+	}
+	if logged := run(); logged != "" {
+		t.Errorf("error log = %q without a configuration, want nothing", logged)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, ".swarmia.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if n := strings.Count(run(), " config_unreadable: "); n != 1 {
+		t.Errorf("config_unreadable logged %d times over two runs, want once", n)
 	}
 }

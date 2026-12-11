@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/swarmia/swarmia-cli/internal/config"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 	"github.com/swarmia/swarmia-cli/internal/report"
 )
@@ -40,24 +42,47 @@ var processCmd = &cobra.Command{
 	Args:          cobra.NoArgs,
 	SilenceUsage:  true,
 	SilenceErrors: true,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: func(cmd *cobra.Command, args []string) (err error) {
 		opts, repo, err := processOptions(processFile, true, !processBackground || processWait)
 		if err != nil {
 			return quietIf(processBackground, err)
+		}
+		errDir := errlog.Dir(opts.LogPath)
+		errlog.Setup(errDir, "process", version)
+		if processBackground {
+			// A background run's stderr goes nowhere, so its failures go to the error log.
+			if errDir != "" {
+				if f, err := errlog.CrashOutput(errDir); err == nil {
+					debug.SetCrashOutput(f, debug.CrashOptions{})
+					f.Close()
+				}
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					errlog.Panic("panic_process", "", r, debug.Stack())
+					err = nil
+				}
+			}()
 		}
 		opts.Locked = func() { markRunStarted(opts.StateDir, opts.Now) }
 		var delivered deliver.Outcome
 		if cfg, err := config.Load(configDir(repo.Root)); err == nil && cfg.Token != "" {
 			opts.AfterAttribute = func(sessions []*report.Session) error {
 				delivered, err = deliver.Deliver(sessions, deliveryOptions(cfg, opts, false))
-				return err
+				logDeliveryError(err)
+				return quietIf(processBackground, err) // not logged again as process_failed
 			}
+		} else if err != nil && processBackground {
+			errlog.Error("config_unreadable", "", err)
 		}
 		res, err := report.Process(opts)
 		if errors.Is(err, report.ErrBusy) {
 			return nil // a run is already in progress
 		}
 		if err != nil {
+			if processBackground {
+				errlog.Error("process_failed", "", err)
+			}
 			return quietIf(processBackground, err)
 		}
 		if !processBackground {
@@ -145,6 +170,7 @@ func sinceRunStarted(stateDir string, now time.Time) time.Duration {
 var startBackgroundProcess = func(logPath string, wait bool) {
 	exe, err := os.Executable()
 	if err != nil {
+		logHookFailure(func() { errlog.Error("process_start_failed", "", err) })
 		return
 	}
 	args := []string{"process", "--background", "--file", logPath}
@@ -154,9 +180,11 @@ var startBackgroundProcess = func(logPath string, wait bool) {
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = projectDir()
 	detach(cmd)
-	if cmd.Start() == nil {
-		cmd.Process.Release()
+	if err := cmd.Start(); err != nil {
+		logHookFailure(func() { errlog.Error("process_start_failed", "", err) })
+		return
 	}
+	cmd.Process.Release()
 }
 
 // upgradeWarning is what Swarmia last said about upgrading this swarmia-cli
@@ -171,6 +199,16 @@ func upgradeWarning(stateDir string) string {
 		return fmt.Sprintf("Swarmia no longer accepts sessions from swarmia-cli %s, so none are sent until you upgrade it: %s", version, u.Message)
 	default:
 		return fmt.Sprintf("Swarmia asks you to upgrade swarmia-cli %s: %s", version, u.Message)
+	}
+}
+
+func logDeliveryError(err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, deliver.ErrUpgradeRequired):
+		errlog.Error("deliver_upgrade_required", "", err)
+	default:
+		errlog.Error("deliver_failed", "", err)
 	}
 }
 

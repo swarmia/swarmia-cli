@@ -7,6 +7,7 @@ import (
 
 	"github.com/swarmia/swarmia-cli/internal/config"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/report"
 )
 
@@ -35,6 +36,7 @@ var sendCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		errlog.Setup(errlog.Dir(opts.LogPath), "send", version)
 		if cfg.Token == "" && !sendDryRun {
 			return fmt.Errorf("no token configured; see `swarmia-cli config`")
 		}
@@ -49,6 +51,7 @@ var sendCmd = &cobra.Command{
 				return nil
 			}
 			outcome, err = deliver.Deliver(sessions, deliveryOptions(cfg, opts, true))
+			logDeliveryError(err)
 			return err
 		}
 		if _, err := report.Process(opts); err != nil {

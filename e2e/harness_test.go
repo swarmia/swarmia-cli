@@ -8,6 +8,7 @@ package e2e
 import (
 	"bytes"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -158,6 +159,29 @@ func (e *env) keep(src, name string) {
 
 func (e *env) keepBytes(name string, data []byte) {
 	e.writeArtifact(name, data, false)
+}
+
+// checkErrorLogs fails the test if swarmia-cli logged an error in any of the
+// sandbox's state directories, and keeps those logs as an artifact.
+func (e *env) checkErrorLogs(t *testing.T) {
+	t.Helper()
+	var kept []byte
+	filepath.WalkDir(filepath.Join(e.root, "state"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() != "errors.log" {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || len(data) == 0 {
+			return nil
+		}
+		kept = append(kept, fmt.Sprintf("== %s\n%s", path, data)...)
+		return nil
+	})
+	if len(kept) > 0 {
+		e.keepBytes("errors.log", kept)
+		scrubbed, _ := e.scrub(kept)
+		t.Errorf("swarmia-cli logged errors:\n%s", scrubbed)
+	}
 }
 
 // secretVars are the caller's variables holding credentials. Their values

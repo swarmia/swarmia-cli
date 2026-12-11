@@ -1,6 +1,11 @@
 package report
 
-import "slices"
+import (
+	"runtime/debug"
+	"slices"
+
+	"github.com/swarmia/swarmia-cli/internal/errlog"
+)
 
 // Codes for the stages that recover from panics. They are fixed strings: the
 // panic value may contain user data.
@@ -16,12 +21,14 @@ const (
 var stageHook func(code string, s *Session, after bool)
 
 // Try runs one stage of processing on the session. If the stage panics, Try
-// recovers, records code in s.Failed and returns false; otherwise it removes
-// code from s.Failed. A stage must not leave state shared with other sessions
-// half-written when it panics.
+// recovers, records code in s.Failed, logs the panic and returns false;
+// otherwise it removes code from s.Failed. A stage must not leave state shared
+// with other sessions half-written when it panics.
 func (s *Session) Try(code string, stage func()) (ok bool) {
 	defer func() {
-		recover() // ok stays false if stage panicked
+		if r := recover(); r != nil && r != errCommitsPanicked { // ok stays false
+			errlog.Panic(code, s.ID, r, debug.Stack())
+		}
 		s.setFailed(code, !ok)
 	}()
 	if stageHook != nil {

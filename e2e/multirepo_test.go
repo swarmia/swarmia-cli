@@ -46,6 +46,7 @@ func runMultiRepoScenario(t *testing.T, ag agent) {
 		t.Skipf("E2E_AGENT selects %s", envOr("E2E_AGENT", "claude-code"))
 	}
 	e := newEnv(t, ag)
+	t.Cleanup(func() { e.checkErrorLogs(t) })
 	e.workspace = filepath.Join(e.root, "work")
 	e.repo = filepath.Join(e.workspace, "ufo")
 	e.buildSwarmia()

@@ -38,6 +38,7 @@ func runScenario(t *testing.T, ag agent) {
 		t.Skipf("E2E_AGENT selects %s", envOr("E2E_AGENT", "claude-code"))
 	}
 	e := newEnv(t, ag)
+	t.Cleanup(func() { e.checkErrorLogs(t) })
 	e.buildSwarmia()
 	ag.install(e, envOr(ag.versionVar(), "latest"))
 	e.setupFixture()

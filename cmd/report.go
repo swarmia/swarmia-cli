@@ -16,6 +16,7 @@ import (
 
 	"github.com/swarmia/swarmia-cli/internal/attribution"
 	"github.com/swarmia/swarmia-cli/internal/config"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 	"github.com/swarmia/swarmia-cli/internal/payload"
 	"github.com/swarmia/swarmia-cli/internal/report"
@@ -71,6 +72,7 @@ func runReport(out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	errlog.Setup(errlog.Dir(opts.LogPath), "report", version)
 	var payloads []payload.Payload
 	if reportJSON {
 		// Built before the sessions are saved, so a payload that panics is recorded.
@@ -90,6 +92,9 @@ func runReport(out io.Writer) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(payloads)
 	}
+	if n := recentErrors(opts.StateDir, opts.Now); n != "" {
+		fmt.Fprintf(out, "%s\n\n", n)
+	}
 	if len(sessions) == 0 {
 		fmt.Fprintf(out, "No agent sessions logged yet (%s).\n", opts.StateDir)
 		return nil
@@ -105,6 +110,19 @@ func runReport(out io.Writer) error {
 		writeSessionText(out, s)
 	}
 	return nil
+}
+
+const recentErrorsWindow = 7 * 24 * time.Hour
+
+// recentErrors says how many errors the error log in stateDir holds from the
+// last recentErrorsWindow, and where it is; "" if none.
+func recentErrors(stateDir string, now time.Time) string {
+	sum := errlog.Recent(stateDir, now.Add(-recentErrorsWindow))
+	if sum.Count == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d error(s) logged in the last %d days, the latest %s at %s. See %s",
+		sum.Count, int(recentErrorsWindow.Hours()/24), sum.Code, sum.Latest.Local().Format("2006-01-02 15:04"), errlog.Path(stateDir))
 }
 
 func selectSessions(sessions []*report.Session) []*report.Session {

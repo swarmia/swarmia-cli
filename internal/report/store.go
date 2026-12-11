@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/agent"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/fslock"
 )
@@ -89,6 +90,7 @@ func (st *Store) List() (sessions []*Session, newer map[string]bool, err error) 
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
+			errlog.Error("session_file_unreadable", "", err)
 			st.leftInPlace[strings.TrimSuffix(e.Name(), ".json")] = true
 			continue
 		}
@@ -136,12 +138,14 @@ func (st *Store) moveAside(path string) {
 				continue
 			}
 			if os.Rename(path, to) == nil {
+				errlog.Error("session_file_set_aside", "", fmt.Errorf("%s couldn't be parsed; moved it to %s", path, to))
 				st.setAside = append(st.setAside, setAsideFile{to, name, info.ModTime()})
 				return
 			}
 			break
 		}
 	}
+	errlog.Error("session_file_corrupt", "", fmt.Errorf("%s couldn't be parsed or set aside", path))
 	st.leftInPlace[name] = true
 }
 
@@ -364,11 +368,14 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 	var recs []events.Record
 	touched := map[string]bool{}
 	own := map[string][][]byte{} // each session's lines, in order
-	expired := 0
+	expired, torn := 0, 0
 	for line := range bytes.Lines(data) {
 		rec, ok := events.Parse(line)
 		if !ok {
-			continue // a torn write
+			if len(bytes.TrimSpace(line)) > 0 {
+				torn++ // a torn write
+			}
+			continue
 		}
 		var p struct {
 			SessionID string `json:"session_id"`
@@ -438,6 +445,12 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 		if _, err := f.WriteAt(kept, 0); err != nil {
 			return 0, err
 		}
+	}
+	if expired > 0 {
+		errlog.Error("events_expired", "", fmt.Errorf("dropped %d record(s) of %s older than retention whose session files are unreadable", expired, path))
+	}
+	if torn > 0 {
+		errlog.Error("events_unparseable", "", fmt.Errorf("dropped %d line(s) of %s that couldn't be parsed", torn, path))
 	}
 	return folded, nil
 }
