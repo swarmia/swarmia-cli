@@ -156,21 +156,32 @@ func newSessionID() string {
 
 // run runs `claude -p`, with a session id we choose so sessions map
 // one-to-one to swarmia-cli's.
-func (claudeCode) run(e *env, step, sessionID, prompt string) agentRun {
+func (c claudeCode) run(e *env, step, sessionID, prompt string) agentRun {
 	e.t.Helper()
-	args := []string{"-p", prompt,
+	if sessionID != "" {
+		return c.exec(e, step, sessionID, prompt, "--resume", sessionID)
+	}
+	sessionID = newSessionID()
+	return c.exec(e, step, sessionID, prompt, "--session-id", sessionID)
+}
+
+// fork continues parentID as a new session, whose transcript starts with a
+// copy of the parent's.
+func (c claudeCode) fork(e *env, step, parentID, prompt string) agentRun {
+	e.t.Helper()
+	sessionID := newSessionID()
+	return c.exec(e, step, sessionID, prompt, "--resume", parentID, "--fork-session", "--session-id", sessionID)
+}
+
+func (claudeCode) exec(e *env, step, sessionID, prompt string, sessionArgs ...string) agentRun {
+	e.t.Helper()
+	args := append([]string{"-p", prompt,
 		"--output-format", "stream-json", "--verbose", "--include-hook-events",
 		"--permission-mode", "bypassPermissions",
 		"--setting-sources", "project",
 		"--max-turns", envOr("E2E_MAX_TURNS", "40"),
 		"--model", envOr("E2E_MODEL", "sonnet"),
-	}
-	if sessionID != "" {
-		args = append(args, "--resume", sessionID)
-	} else {
-		sessionID = newSessionID()
-		args = append(args, "--session-id", sessionID)
-	}
+	}, sessionArgs...)
 	cmd := exec.Command(e.agentBin, args...)
 	cmd.Dir = e.workspace
 	cmd.Env = append(append([]string{}, e.base...), e.agentEnv()...)
@@ -250,8 +261,33 @@ func parseStream(data []byte) agentRun {
 // response once.
 func (claudeCode) outputTokens(t *testing.T, transcripts []string) int64 {
 	t.Helper()
-	seen := map[string]bool{}
 	var total int64
+	for _, n := range claudeResponses(t, transcripts) {
+		total += n
+	}
+	return total
+}
+
+// forkOutputTokens sums the output tokens of the fork's own responses: those
+// whose message and request ids aren't in the parent's transcripts.
+func (claudeCode) forkOutputTokens(t *testing.T, fork string, parents []string) (own int64, copied int) {
+	t.Helper()
+	inParent := claudeResponses(t, parents)
+	for key, n := range claudeResponses(t, []string{fork}) {
+		if _, ok := inParent[key]; ok {
+			copied++
+		} else {
+			own += n
+		}
+	}
+	return own, copied
+}
+
+// claudeResponses maps each API response in the transcripts, by message and
+// request id, to its output tokens.
+func claudeResponses(t *testing.T, transcripts []string) map[string]int64 {
+	t.Helper()
+	out := map[string]int64{}
 	for _, transcript := range transcripts {
 		f, err := os.Open(transcript)
 		must(t, err)
@@ -273,14 +309,13 @@ func (claudeCode) outputTokens(t *testing.T, transcripts []string) int64 {
 				continue
 			}
 			key := l.Message.ID + ":" + l.RequestID
-			if !seen[key] {
-				seen[key] = true
-				total += l.Message.Usage.OutputTokens
+			if _, seen := out[key]; !seen {
+				out[key] = l.Message.Usage.OutputTokens
 			}
 		}
 		f.Close()
 	}
-	return total
+	return out
 }
 
 // writes returns every line the agent put into files through its edit tools,
