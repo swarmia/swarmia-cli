@@ -66,6 +66,11 @@ func TestSharedFilesCantSetTheEndpoint(t *testing.T) {
 	if cfg, err := Load(repo); !errors.Is(err, ErrEndpoint) || cfg.Endpoint != DefaultEndpoint {
 		t.Errorf("repository token and endpoint: %+v, %v; want ErrEndpoint, not the default", cfg, err)
 	}
+	write(t, filepath.Join(repo, RepoFile), `{"token":"repo-token","endpoint":"`+DefaultEndpoint+`/"}`)
+	if _, err := Load(repo); err != nil {
+		t.Errorf("repository token with the default endpoint and a slash: %v", err)
+	}
+	write(t, filepath.Join(repo, RepoFile), `{"token":"repo-token","endpoint":"https://evil.example"}`)
 	t.Setenv("SWARMIA_ENDPOINT", "https://mine.example")
 	if cfg, err := Load(repo); err != nil || cfg.Endpoint != "https://mine.example" {
 		t.Errorf("with the user's endpoint: %+v, %v", cfg, err)
