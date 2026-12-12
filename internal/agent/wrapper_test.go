@@ -10,6 +10,8 @@ func TestWrapper(t *testing.T) {
 		{map[string]string{"CLAUDE_CODE_ENTRYPOINT": "orca"}, WrapperOrca},
 		{map[string]string{"ORCA_STRUCTURED_SESSION": "1"}, WrapperOrca},
 		{map[string]string{"CONDUCTOR_SESSION_ID": "s1"}, WrapperConductor},
+		{map[string]string{"PASEO_AGENT_ID": "a1"}, WrapperPaseo},
+		{map[string]string{"PASEO_AGENT_ID": "a1", "ORCA_STRUCTURED_SESSION": "1"}, WrapperOrca}, // Paseo started from an Orca agent: misread
 		{map[string]string{"CLAUDE_CODE_ENTRYPOINT": "cli"}, ""},
 		{map[string]string{}, ""},
 	} {
