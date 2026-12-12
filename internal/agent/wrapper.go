@@ -7,6 +7,7 @@ const (
 	WrapperOrca      = "orca"      // orca.dev
 	WrapperConductor = "conductor" // conductor.build
 	WrapperPaseo     = "paseo"     // paseo.sh
+	WrapperHerdr     = "herdr"     // herdr.dev
 )
 
 // detector is an app an agent can run in, and how its environment shows it.
@@ -29,6 +30,8 @@ var detectors = []detector{
 	{name: WrapperConductor, envs: []string{"CONDUCTOR_SESSION_ID"}},
 	// Set for every agent it launches. It clears CLAUDE_CODE_ENTRYPOINT.
 	{name: WrapperPaseo, envs: []string{"PASEO_AGENT_ID"}},
+	// Set for every process in a herdr pane.
+	{name: WrapperHerdr, envs: []string{"HERDR_PANE_ID"}},
 }
 
 // entrypointEnv says how Claude Code was launched, e.g. "cli" or "orca".
