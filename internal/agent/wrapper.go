@@ -2,6 +2,11 @@ package agent
 
 import "os"
 
+// Values of events.Record.AgentWrapper.
+const (
+	WrapperOrca = "orca" // orca.dev
+)
+
 // detector is an app an agent can run in, and how its environment shows it.
 // The agent vendor's own apps (Claude Desktop, IDE extensions) are not wrappers.
 type detector struct {
@@ -15,7 +20,10 @@ type detector struct {
 // detectors lists the detected wrappers. The first match wins.
 // All variables are inherited, so a wrapper started from inside another sees both.
 // Only a wrapper started from a shell can be the inner one, so those come first.
-var detectors = []detector{}
+var detectors = []detector{
+	// Codex has no entrypoint: ORCA_STRUCTURED_SESSION covers it.
+	{name: WrapperOrca, entrypoint: "orca", envs: []string{"ORCA_STRUCTURED_SESSION"}},
+}
 
 // entrypointEnv says how Claude Code was launched, e.g. "cli" or "orca".
 // It is inherited like any other variable.
