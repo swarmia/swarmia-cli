@@ -7,6 +7,8 @@ func TestWrapper(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
+		{map[string]string{"CLAUDE_CODE_ENTRYPOINT": "orca"}, WrapperOrca},
+		{map[string]string{"ORCA_STRUCTURED_SESSION": "1"}, WrapperOrca},
 		{map[string]string{"CLAUDE_CODE_ENTRYPOINT": "cli"}, ""},
 		{map[string]string{}, ""},
 	} {
