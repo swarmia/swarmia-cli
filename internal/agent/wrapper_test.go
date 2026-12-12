@@ -9,6 +9,7 @@ func TestWrapper(t *testing.T) {
 	}{
 		{map[string]string{"CLAUDE_CODE_ENTRYPOINT": "orca"}, WrapperOrca},
 		{map[string]string{"ORCA_STRUCTURED_SESSION": "1"}, WrapperOrca},
+		{map[string]string{"CONDUCTOR_SESSION_ID": "s1"}, WrapperConductor},
 		{map[string]string{"CLAUDE_CODE_ENTRYPOINT": "cli"}, ""},
 		{map[string]string{}, ""},
 	} {

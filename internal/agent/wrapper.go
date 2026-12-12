@@ -4,7 +4,8 @@ import "os"
 
 // Values of events.Record.AgentWrapper.
 const (
-	WrapperOrca = "orca" // orca.dev
+	WrapperOrca      = "orca"      // orca.dev
+	WrapperConductor = "conductor" // conductor.build
 )
 
 // detector is an app an agent can run in, and how its environment shows it.
@@ -23,6 +24,8 @@ type detector struct {
 var detectors = []detector{
 	// Codex has no entrypoint: ORCA_STRUCTURED_SESSION covers it.
 	{name: WrapperOrca, entrypoint: "orca", envs: []string{"ORCA_STRUCTURED_SESSION"}},
+	// Set for every agent it launches.
+	{name: WrapperConductor, envs: []string{"CONDUCTOR_SESSION_ID"}},
 }
 
 // entrypointEnv says how Claude Code was launched, e.g. "cli" or "orca".
