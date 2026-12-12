@@ -159,6 +159,9 @@ func writeSessionText(out io.Writer, s *report.Session) {
 	if model == "" {
 		model = s.Agent
 	}
+	if s.AgentWrapper != "" {
+		model += " in " + s.AgentWrapper
+	}
 	// The span shown is the session's activity; its start or end coming much
 	// later (a resume, a terminal closed days after) is noted apart.
 	until := func(t time.Time) string {

@@ -130,6 +130,7 @@ cap the decompressed size, see Limits).
 {
   "session_id": "7999d991-42b2-47e9-932e-224855021364",
   "agent": "claude-code",
+  "agent_wrapper": "herdr",
   "model": "claude-opus-4-8[1m]",
   "matcher_version": "0.1.0",
   "cli_version": "0.4.0",
@@ -199,6 +200,7 @@ cap the decompressed size, see Limits).
 |---|---|---|
 | `session_id` | string | The agent's session id (a UUID for Claude Code and Codex). Unique per agent session; together with the organization (from the token) it identifies the session. Treat it as opaque. |
 | `agent` | string | Which coding agent: `claude-code` or `codex`. Future values: `cursor`, `copilot-cli`, `gemini-cli`. Accept unknown values. |
+| `agent_wrapper` | string, optional | The app the agent runs in, e.g. `herdr`, `conductor`, `orca` or `paseo`. Accept unknown values. The agent vendor's own apps, such as Claude Desktop, are not wrappers. The first one seen in the session. A wrapper started inside another can show as the outer one. Absent when none is detected, and from older clients. |
 | `model` | string, optional | The model the session started with, as the agent reports it (e.g. `claude-opus-4-8[1m]`): it keeps that value when the session is resumed with another. It is the agent's setting, which can be an alias, so group by `usage[].model` (the API's model ids) for the models a session used. A headless session (`claude -p`) reports none at its start: it gets the API model id that made the most requests instead, or, once resumed interactively, the model it was resumed with. Omitted if neither is known. |
 | `matcher_version` | string (semver) | Version of the client's attribution rules. If a version is later found to attribute wrongly, the server can discount or flag results from it. |
 | `cli_version` | string | Client version that built this payload. |
