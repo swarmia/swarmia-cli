@@ -4,7 +4,8 @@ import "os"
 
 // Values of events.Record.AgentWrapper.
 const (
-	WrapperOrca = "orca" // orca.dev
+	WrapperOrca      = "orca"      // orca.dev
+	WrapperConductor = "conductor" // conductor.build
 )
 
 // detector is an app an agent can run in, and how its environment shows it.
@@ -21,6 +22,8 @@ type detector struct {
 // All variables are inherited, so a wrapper started from inside another sees both.
 // Only a wrapper started from a shell can be the inner one, so those come first.
 var detectors = []detector{
+	// Set for every agent it launches.
+	{name: WrapperConductor, envs: []string{"CONDUCTOR_SESSION_ID"}},
 	// Codex has no entrypoint: ORCA_STRUCTURED_SESSION covers it.
 	{name: WrapperOrca, entrypoint: "orca", envs: []string{"ORCA_STRUCTURED_SESSION"}},
 }
