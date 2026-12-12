@@ -7,6 +7,7 @@ const (
 	WrapperOrca      = "orca"      // orca.dev
 	WrapperConductor = "conductor" // conductor.build
 	WrapperPaseo     = "paseo"     // paseo.sh
+	WrapperHerdr     = "herdr"     // herdr.dev
 )
 
 // detector is an app an agent can run in, and how its environment shows it.
@@ -26,6 +27,8 @@ var detectors = []detector{
 	// Set for every agent its daemon launches. The daemon can start from a shell.
 	// It clears CLAUDE_CODE_ENTRYPOINT.
 	{name: WrapperPaseo, envs: []string{"PASEO_AGENT_ID"}},
+	// Set for every process in a herdr pane.
+	{name: WrapperHerdr, envs: []string{"HERDR_PANE_ID"}},
 	// Desktop apps start from the OS, not from a shell, so they come last.
 	// CONDUCTOR_SESSION_ID: set for every agent it launches.
 	{name: WrapperConductor, envs: []string{"CONDUCTOR_SESSION_ID"}},

@@ -11,7 +11,10 @@ func TestWrapper(t *testing.T) {
 		{map[string]string{"ORCA_STRUCTURED_SESSION": "1"}, WrapperOrca}, // Codex in Orca
 		{map[string]string{"CONDUCTOR_SESSION_ID": "s1"}, WrapperConductor},
 		{map[string]string{"PASEO_AGENT_ID": "a1"}, WrapperPaseo},
-		{map[string]string{"PASEO_AGENT_ID": "a1", "ORCA_STRUCTURED_SESSION": "1"}, WrapperPaseo}, // Paseo's daemon started from an Orca agent's shell
+		{map[string]string{"HERDR_PANE_ID": "p1"}, WrapperHerdr},
+		{map[string]string{"HERDR_PANE_ID": "p1", "CLAUDE_CODE_ENTRYPOINT": "orca", "ORCA_STRUCTURED_SESSION": "1"}, WrapperHerdr}, // herdr started from an Orca agent's shell
+		{map[string]string{"PASEO_AGENT_ID": "a1", "ORCA_STRUCTURED_SESSION": "1"}, WrapperPaseo},                                  // Paseo's daemon started from an Orca agent's shell
+		{map[string]string{"PASEO_AGENT_ID": "a1", "HERDR_PANE_ID": "p1"}, WrapperPaseo},                                           // Paseo's daemon started in a herdr pane. herdr started from a Paseo agent's shell is misread.
 		{map[string]string{"CLAUDE_CODE_ENTRYPOINT": "cli"}, ""},
 		{map[string]string{}, ""},
 	} {
