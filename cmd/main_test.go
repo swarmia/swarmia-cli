@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/swarmia/swarmia-cli/internal/agent"
 )
 
 // TestMain stops log-hook from launching background `process` runs during
@@ -26,7 +28,11 @@ func TestMain(m *testing.M) {
 	} {
 		os.Setenv(k, v)
 	}
+	// Ignore the agent that runs the tests.
 	os.Unsetenv("CLAUDE_PROJECT_DIR")
+	for _, k := range agent.WrapperEnv() {
+		os.Unsetenv(k)
+	}
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

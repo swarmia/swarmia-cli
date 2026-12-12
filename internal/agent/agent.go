@@ -1,6 +1,7 @@
 // Package agent describes the coding agents swarmia-cli supports: how each is
 // named in the event log, where a project configures its hooks, and how its
 // hook payloads map onto the one shape the rest of swarmia-cli reads.
+// It also detects the app an agent runs in (see Wrapper).
 package agent
 
 import (
