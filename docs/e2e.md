@@ -81,7 +81,7 @@ finding one fails the run.
 | "Add `isSecureURL` to `src/utils.ts`, with tests, in single quotes" (session S1) | agent | edit capture (Write/Edit, `apply_patch`), transcript usage |
 | prettier over `src` and `test` (double quotes) | script | `normalized` |
 | tweak one agent line by hand; commit `src`, then `test` (unpushed) | script | `modified`, partial commits |
-| "Rename it with a single `sed`" (session S2) | agent | shell snapshots |
+| "Rename it by running this `perl` command" (session S2) | agent | shell snapshots |
 | teammate pushes; fetch, rebase, squash the last two, amend, push | script | reflog/author filter, reachability, rewrites |
 | resume S1: "add `isInsecureURL` with a test"; commit, push | agent | resumed sessions |
 | Claude Code only: fork S1 into S3 (`--fork-session`): "name the function you added last" | agent | a session that starts with a copy of its parent's transcript |
