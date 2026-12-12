@@ -36,8 +36,8 @@ coding agent ──hooks──▶ swarmia-cli log-hook ──▶ local event log
 3. **Deliver.** If a Swarmia token is configured, changed sessions are sent:
    your git email, line ranges in *pushed* commits, prompts and the agent's
    final replies (redacted, replies stripped of code), tool names, commands
-   (stripped of code) and the names of skills the agent loaded, and token
-   usage.
+   (stripped of code) and the names of skills the agent loaded, token
+   usage, and the app the agent runs in (e.g. Orca, herdr).
 
 `swarmia-cli report` shows all of this locally, at any time.
 
@@ -76,7 +76,7 @@ as a budget:
 
 | Hook | Typical cost |
 |---|---|
-| Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file and a read of `.git/HEAD`, with no `git` process |
+| Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file, a read of `.git/HEAD` and of a few environment variables, with no `git` process |
 | Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side |
 | Session end, and a turn end at most every 15 minutes | starts the background run and returns immediately |
 

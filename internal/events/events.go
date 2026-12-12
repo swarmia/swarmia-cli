@@ -55,6 +55,9 @@ type Record struct {
 	// was snapshotted in (see snapshot.Scope): its changes anywhere else went
 	// unrecorded.
 	Snapshotted []string `json:"snapshotted,omitempty"`
+	// AgentWrapper is the app the agent runs in (see agent.Wrapper).
+	// Older binaries ignore it, losing only that.
+	AgentWrapper string `json:"agent_wrapper,omitempty"`
 }
 
 // Values of Record.Snapshot.
