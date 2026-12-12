@@ -27,8 +27,9 @@ var detectors = []detector{
 	// Set for every agent its daemon launches. The daemon can start from a shell.
 	// It clears CLAUDE_CODE_ENTRYPOINT.
 	{name: WrapperPaseo, envs: []string{"PASEO_AGENT_ID"}},
-	// Set for every process in a herdr pane.
-	{name: WrapperHerdr, envs: []string{"HERDR_PANE_ID"}},
+	// HERDR_PANE_ID: set for every process in a herdr pane.
+	// HC_TERMINAL_ID: set for every terminal of herdr-core, which the desktop app runs on.
+	{name: WrapperHerdr, envs: []string{"HERDR_PANE_ID", "HC_TERMINAL_ID"}},
 	// Desktop apps start from the OS, not from a shell, so they come last.
 	// CONDUCTOR_SESSION_ID: set for every agent it launches.
 	{name: WrapperConductor, envs: []string{"CONDUCTOR_SESSION_ID"}},
