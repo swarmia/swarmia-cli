@@ -1,0 +1,17 @@
+package agent
+
+import "testing"
+
+func TestWrapper(t *testing.T) {
+	for _, tc := range []struct {
+		env  map[string]string
+		want string
+	}{
+		{map[string]string{"CLAUDE_CODE_ENTRYPOINT": "cli"}, ""},
+		{map[string]string{}, ""},
+	} {
+		if got := wrapperIn(func(k string) string { return tc.env[k] }); got != tc.want {
+			t.Errorf("wrapper of %v = %q, want %q", tc.env, got, tc.want)
+		}
+	}
+}

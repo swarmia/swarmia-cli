@@ -1,0 +1,51 @@
+package agent
+
+import "os"
+
+// detector is an app an agent can run in, and how its environment shows it.
+// The agent vendor's own apps (Claude Desktop, IDE extensions) are not wrappers.
+type detector struct {
+	name string
+	// entrypoint is the CLAUDE_CODE_ENTRYPOINT it sets, if any.
+	entrypoint string
+	// envs are variables it sets. Any one is enough.
+	envs []string
+}
+
+// detectors lists the detected wrappers. The first match wins.
+// All variables are inherited, so a wrapper started from inside another sees both.
+// Only a wrapper started from a shell can be the inner one, so those come first.
+var detectors = []detector{}
+
+// entrypointEnv says how Claude Code was launched, e.g. "cli" or "orca".
+// It is inherited like any other variable.
+const entrypointEnv = "CLAUDE_CODE_ENTRYPOINT"
+
+// Wrapper is the app the agent runs in.
+// It is "" when none is detected.
+func Wrapper() string { return wrapperIn(os.Getenv) }
+
+// wrapperIn is Wrapper, reading the environment with getenv.
+func wrapperIn(getenv func(string) string) string {
+	entrypoint := getenv(entrypointEnv)
+	for _, d := range detectors {
+		if d.entrypoint != "" && d.entrypoint == entrypoint {
+			return d.name
+		}
+		for _, e := range d.envs {
+			if getenv(e) != "" {
+				return d.name
+			}
+		}
+	}
+	return ""
+}
+
+// WrapperEnv lists the variables Wrapper reads.
+func WrapperEnv() []string {
+	env := []string{entrypointEnv}
+	for _, d := range detectors {
+		env = append(env, d.envs...)
+	}
+	return env
+}
