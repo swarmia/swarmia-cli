@@ -28,7 +28,7 @@ NPM_PLATFORMS := \
 	linux-arm64:linux:arm64 \
 	linux-x64:linux:amd64
 
-.PHONY: all build install test vet fmt tidy clean npm-pack npm-smoke-test e2e
+.PHONY: all build install test vet fmt tidy clean npm-pack npm-smoke-test e2e compat
 
 all: build ## Build the binary (default)
 
@@ -44,9 +44,13 @@ test: ## Run the test suite
 vet: ## Run go vet
 	go vet ./...
 	go vet -tags e2e ./e2e/
+	go vet -tags compat ./compat/
 
 e2e: ## Run the end-to-end suite with a real coding agent (see docs/e2e.md)
 	go test -tags e2e -count=1 -v -timeout 45m ./e2e/
+
+compat: ## Check that the last release and the working tree can share local state (needs git tags)
+	go test -tags compat -count=1 -v -timeout 10m ./compat/
 
 fmt: ## Format all Go source in place
 	gofmt -l -w .
