@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -69,7 +70,9 @@ func runReport(out io.Writer) error {
 		return err
 	}
 	cfg, err := config.Load(configDir(repo.Root))
-	if err != nil {
+	if errors.Is(err, config.ErrEndpoint) {
+		fmt.Fprintf(os.Stderr, "Warning: %v; nothing will be sent.\n", err)
+	} else if err != nil {
 		return err
 	}
 	errlog.Setup(errlog.Dir(opts.LogPath), "report", version)
@@ -306,8 +309,9 @@ func payloadContext(cfg config.Config) payload.Context {
 			Slug:        payload.RepoSlug(gitOutput(root, "remote", "get-url", "origin"), sshHostName),
 			AuthorEmail: authorEmail(root),
 		}
-		if cfg, err := config.Load(root); err == nil {
-			ri.Prompts = cfg.Prompts // a broken config withholds them
+		// A broken config withholds them; one that only can't send is complete.
+		if cfg, err := config.Load(root); err == nil || errors.Is(err, config.ErrEndpoint) {
+			ri.Prompts = cfg.Prompts
 		}
 		known[root] = ri
 		return ri

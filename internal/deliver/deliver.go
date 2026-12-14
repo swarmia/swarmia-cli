@@ -190,7 +190,10 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 
 	client := opts.Client
 	if client == nil {
-		client = &http.Client{Timeout: requestTimeout}
+		// Not followed: a redirect could take the body to another host or to http.
+		client = &http.Client{Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
 	}
 	limit := maxBatchSessions // halved on 413
 	stateChanged := false
