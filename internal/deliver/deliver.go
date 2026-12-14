@@ -194,6 +194,10 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 	if err != nil {
 		return out, err
 	}
+	if opts.All {
+		// The least recently sent go first, so rerunning a failed `send --all` sends what it missed.
+		slices.SortStableFunc(due, func(a, b pending) int { return a.sentAt().Compare(b.sentAt()) })
+	}
 
 	client := opts.Client
 	if client == nil {
@@ -282,6 +286,13 @@ type pending struct {
 	payload payload.Payload
 	hash    string
 	size    int
+}
+
+func (p pending) sentAt() time.Time {
+	if p.session.Delivery == nil {
+		return time.Time{}
+	}
+	return p.session.Delivery.SentAt
 }
 
 // dueSessions picks the sessions to send: new ones, and changed ones that have

@@ -239,6 +239,42 @@ func TestServerErrorsBackOff(t *testing.T) {
 	}
 }
 
+// A send --all that fails partway sends what it missed first when rerun.
+func TestAllRerunSendsLeastRecentlySentFirst(t *testing.T) {
+	srv := newServer(t)
+	var sessions []*report.Session
+	for i := range 30 {
+		sessions = append(sessions, sess(fmt.Sprint("s", i), true))
+	}
+	o := srv.opts(t, now)
+	Deliver(sessions, o) // batches of 25 and 5
+
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		if len(srv.requests) > 3 {
+			http.Error(w, "boom", http.StatusServiceUnavailable)
+			return
+		}
+		acceptAll(req, w)
+	}
+	o.Force, o.All, o.Now = true, true, now.Add(time.Minute)
+	if out, err := Deliver(sessions, o); err == nil || out.Sent != 25 {
+		t.Fatalf("first send --all: out=%+v err=%v", out, err)
+	}
+
+	srv.reply = nil
+	o.Now = now.Add(2 * time.Minute)
+	if _, err := Deliver(sessions, o); err != nil {
+		t.Fatal(err)
+	}
+	var first []string
+	for _, p := range srv.requests[4].Sessions[:5] {
+		first = append(first, p.SessionID)
+	}
+	if got := strings.Join(first, ","); got != "s25,s26,s27,s28,s29" {
+		t.Errorf("rerun started with %s, want the sessions the failed run missed", got)
+	}
+}
+
 func TestAuthFailureBacksOffLongAndRetryAfterIsHonoured(t *testing.T) {
 	for _, tc := range []struct {
 		status     int
