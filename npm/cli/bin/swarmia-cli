@@ -82,6 +82,12 @@ if [ "$count" -gt 0 ]; then
   exec "$first" "$@"
 fi
 
+# Committed hooks run for teammates on systems we don't ship for (Windows,
+# --omit=optional), and a failing hook can block the agent's tool call.
+if [ "$1" = log-hook ]; then
+  exit 0
+fi
+
 echo "swarmia-cli: no platform package (@swarmia/cli-<os>-<arch>) for this system is installed." >&2
 echo "It ships as an optional dependency and should install automatically on macOS and" >&2
 echo "Linux (arm64, x64); reinstall with optional dependencies enabled (not --omit=optional)." >&2
