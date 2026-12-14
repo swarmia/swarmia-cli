@@ -324,3 +324,62 @@ func Recent(stateDir string, since time.Time) Summary {
 	}
 	return sum
 }
+
+// Entry is what the header line of an error log entry holds.
+type Entry struct {
+	At      time.Time
+	Command string
+	Version string
+	Code    string
+	Session string // "" if the entry names none
+	// Message is the first line of the message. It can name local paths and
+	// network hosts.
+	Message string
+}
+
+// Entries returns up to n of the newest entries logged at or after since,
+// oldest first, and whether the log holds runtime crash output (see
+// CrashOutput), which has no time. A missing or unreadable log has neither.
+func Entries(stateDir string, since time.Time, n int) (entries []Entry, crashed bool) {
+	data, err := os.ReadFile(Path(stateDir))
+	if err != nil {
+		return nil, false
+	}
+	for line := range bytes.Lines(data) {
+		text := strings.TrimRight(string(line), "\r\n")
+		if text == "" || text[0] == '\t' {
+			continue // a message's or stack's continuation
+		}
+		e, ok := parseHeader(text)
+		if !ok {
+			crashed = true
+			continue
+		}
+		if e.At.Before(since) {
+			continue
+		}
+		if entries = append(entries, e); len(entries) > n {
+			entries = entries[1:]
+		}
+	}
+	return entries, crashed
+}
+
+func parseHeader(line string) (Entry, bool) {
+	header, msg, _ := strings.Cut(line, ": ")
+	fields := strings.Fields(header)
+	if len(fields) < 4 {
+		return Entry{}, false
+	}
+	at, err := time.Parse(time.RFC3339, fields[0])
+	if err != nil {
+		return Entry{}, false
+	}
+	e := Entry{At: at, Command: fields[1], Version: fields[2], Code: fields[3], Message: msg}
+	for _, f := range fields[4:] {
+		if s, ok := strings.CutPrefix(f, "session="); ok {
+			e.Session = s
+		}
+	}
+	return e, true
+}
