@@ -292,6 +292,32 @@ func TestTooLargeSplitsBatches(t *testing.T) {
 	}
 }
 
+// A session too large by itself doesn't shrink the batches after it.
+func TestTooLargeSessionDoesNotShrinkLaterBatches(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		for _, p := range req.Sessions {
+			if p.SessionID == "huge" || len(req.Sessions) > 3 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+		acceptAll(req, w)
+	}
+	sessions := []*report.Session{sess("huge", true)}
+	for i := range 6 {
+		sessions = append(sessions, sess(fmt.Sprint("s", i), true))
+	}
+	out, err := Deliver(sessions, srv.opts(t, now))
+	if err != nil || out.Accepted != 6 || out.Rejected != 1 {
+		t.Fatalf("out=%+v err=%v", out, err)
+	}
+	// 7 and 3 sessions (413), huge alone (413), 6 sessions (413), then 3 and 3.
+	if len(srv.requests) != 6 {
+		t.Errorf("%d requests, want 6", len(srv.requests))
+	}
+}
+
 func TestForceIgnoresBackoffAndThrottle(t *testing.T) {
 	srv := newServer(t)
 	a := sess("a", false)

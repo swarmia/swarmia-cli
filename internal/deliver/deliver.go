@@ -229,6 +229,7 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 				continue // retry the same sessions in smaller batches
 			}
 			results, err = []Result{{SessionID: batch[0].session.ID, Status: "rejected", Error: "payload too large"}}, nil
+			limit = maxBatchSessions // the 413 may have been this session alone
 		} else if err == nil {
 			var u *Upgrade
 			if notice != nil {
