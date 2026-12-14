@@ -325,7 +325,8 @@ one request to the endpoint, which can take up to 5 seconds.
 
 ### Why aren't my sessions being delivered?
 
-`swarmia-cli doctor` checks that the endpoint answers. Ensure your firewall allows outbound connections
+`swarmia-cli report` says why each session isn't sent, and `doctor` checks
+that the endpoint answers. Ensure your firewall allows outbound connections
 to the backend endpoint (default: `https://hook.swarmia.com/cli`, TCP
 `hook.swarmia.com:443`).
 
