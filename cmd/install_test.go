@@ -1003,6 +1003,9 @@ func TestInstallWarnsAboutPathHooks(t *testing.T) {
 	if out := install(newRepo(), installOpts{binaryRef: "swarmia-cli"}); !strings.Contains(out, warning) {
 		t.Errorf("--binary swarmia-cli, project scope: no warning:\n%s", out)
 	}
+	if out := install(newRepo(), installOpts{binaryRef: "/opt/bin/swarmia-cli"}); strings.Contains(out, "Warning") {
+		t.Errorf("--binary /opt/bin/swarmia-cli, no $PATH hooks: warned:\n%s", out)
+	}
 	if out := install(newRepo(), installOpts{binaryRef: "swarmia-cli", scope: agent.ScopeLocal}); strings.Contains(out, warning) {
 		t.Errorf("local scope: warned:\n%s", out)
 	}
@@ -1039,8 +1042,29 @@ func TestInstallGuardsPathHooksForOtherBinary(t *testing.T) {
 	if got := commandsFor(t, doc, "SessionStart"); !reflect.DeepEqual(got, []string{"/opt/bin/swarmia-cli log-hook"}) {
 		t.Errorf("SessionStart = %v, want the --binary command", got)
 	}
-	if !strings.Contains(out.String(), "updated 2 hook(s)") {
-		t.Errorf("output doesn't report the updates:\n%s", out.String())
+	if !strings.Contains(out.String(), "added 5 hook(s), guarded 2 hook(s) that run swarmia-cli from $PATH") {
+		t.Errorf("output doesn't report the guarded hooks:\n%s", out.String())
+	}
+
+	// The file now mixes $PATH and --binary hooks: every install says so,
+	// a dry run and one that changes nothing included.
+	for _, opts := range []installOpts{
+		{binaryRef: "/opt/bin/swarmia-cli"},
+		{binaryRef: "/opt/bin/swarmia-cli", dryRun: true},
+	} {
+		out.Reset()
+		if err := runInstall(&out, repo, opts); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"already configured",
+			"Warning: .claude/settings.json runs swarmia-cli from $PATH for some events and another way for others",
+			"Warning: project hooks run swarmia-cli from $PATH",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("dry run %v: output doesn't say %q:\n%s", opts.dryRun, want, out.String())
+			}
+		}
 	}
 }
 

@@ -256,6 +256,11 @@ func logHookCommands(path string) []string {
 	if json.Unmarshal(data, &doc) != nil {
 		return nil
 	}
+	return logHookCommandsIn(doc)
+}
+
+// logHookCommandsIn is logHookCommands for a parsed settings or hooks file.
+func logHookCommandsIn(doc map[string]any) []string {
 	var out []string
 	hooks, _ := doc["hooks"].(map[string]any)
 	for _, groups := range hooks {
