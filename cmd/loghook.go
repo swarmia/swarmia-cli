@@ -145,7 +145,12 @@ func runLogHook(stdin io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("resolving log file: %w", err)
 	}
-	rec := events.Record{LoggedAt: time.Now().UTC().Format(time.RFC3339), Agent: ag.Name, Event: event}
+	rec := events.Record{
+		LoggedAt:     time.Now().UTC().Format(time.RFC3339),
+		Agent:        ag.Name,
+		AgentWrapper: agent.Wrapper(),
+		Event:        event,
+	}
 	// Best-effort: an unreadable repo state must not stop the event being logged.
 	if repoErr == nil {
 		if st, err := repo.ReadState(); err == nil {

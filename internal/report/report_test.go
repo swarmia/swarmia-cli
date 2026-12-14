@@ -488,6 +488,21 @@ func TestFoldKeepsTheModelTheSessionStartedWith(t *testing.T) {
 	}
 }
 
+// A session keeps the first wrapper seen, like its model.
+// Records without one (from older binaries) change nothing.
+func TestFoldKeepsTheFirstWrapper(t *testing.T) {
+	prompt := func(at time.Time, wrapper string) events.Record {
+		return events.Record{LoggedAt: at.Format(time.RFC3339), AgentWrapper: wrapper,
+			Event: json.RawMessage(`{"hook_event_name":"UserPromptSubmit","session_id":"s","prompt":"p"}`)}
+	}
+	sessions := map[string]*Session{}
+	Fold(sessions, []events.Record{prompt(t0, ""), prompt(t0.Add(time.Second), "herdr")}, "")
+	Fold(sessions, []events.Record{prompt(t0.Add(time.Hour), "orca"), prompt(t0.Add(2*time.Hour), "")}, "")
+	if got := sessions["s"].AgentWrapper; got != "herdr" {
+		t.Errorf("agent_wrapper = %q, want herdr", got)
+	}
+}
+
 // Folding a batch again, followed by new records, adds nothing to the sessions
 // saved from it, even with records logged twice, and all of it to the others.
 func TestFoldSkipsRecordsSessionsAlreadyHave(t *testing.T) {
