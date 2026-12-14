@@ -172,6 +172,10 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 		}
 	}
 	fmt.Fprintf(out, "swarmia-cli: %s (%s)\n", ref, ref.source)
+	if scope == agent.ScopeProject && ref.onPath() {
+		fmt.Fprintf(out, "Warning: project hooks run %s from $PATH, so they do nothing for teammates who don't have it there.\n"+
+			"  To run one version for everyone, commit a launcher (--launcher) or add @swarmia/cli as an npm devDependency.\n", ref.cmd)
+	}
 
 	detected := 0
 	for _, ag := range supportedAgents {
@@ -254,16 +258,28 @@ func (ag agentConfig) hookCommand(ref binaryRef, scope agent.Scope) string {
 	if ref.rel != "" {
 		return ag.inRepo(ref.rel, args)
 	}
+	if ref.onPath() {
+		return onPathCommand(ref.cmd, args)
+	}
 	return ref.cmd + " " + args
+}
+
+// onPathCommand runs name, found on $PATH, with args, and does nothing,
+// quietly, for someone who doesn't have it there.
+func onPathCommand(name, args string) string {
+	return "command -v " + name + " >/dev/null 2>&1 || exit 0; exec " + name + " " + args
 }
 
 // legacyHookCommand is the command an earlier version wrote where hookCommand
 // now writes another, or "" if there's none.
 func (ag agentConfig) legacyHookCommand(ref binaryRef, scope agent.Scope) string {
-	if ref.rel == "" || ag.legacyInRepo == nil {
-		return ""
+	switch {
+	case ref.rel != "" && ag.legacyInRepo != nil:
+		return ag.legacyInRepo(ref.rel, ag.hookArgs(scope))
+	case ref.onPath():
+		return ref.cmd + " " + ag.hookArgs(scope)
 	}
-	return ag.legacyInRepo(ref.rel, ag.hookArgs(scope))
+	return ""
 }
 
 func (ag agentConfig) hookArgs(scope agent.Scope) string {
@@ -282,6 +298,16 @@ func (r binaryRef) String() string {
 		return "<repo>/" + r.rel
 	}
 	return r.cmd
+}
+
+// onPath reports whether hooks find swarmia-cli by name on $PATH.
+func (r binaryRef) onPath() bool {
+	if r.rel != "" || r.cmd == "" {
+		return false
+	}
+	return strings.IndexFunc(r.cmd, func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._+-", c))
+	}) < 0
 }
 
 // detectBinaryRef decides how project hooks should invoke swarmia-cli, in

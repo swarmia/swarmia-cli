@@ -42,6 +42,9 @@ func commandsFor(t *testing.T, doc map[string]any, event string) []string {
 	return cmds
 }
 
+// pathHook is the Claude Code hook command that runs swarmia-cli from $PATH.
+const pathHook = "command -v swarmia-cli >/dev/null 2>&1 || exit 0; exec swarmia-cli log-hook"
+
 func contains(ss []string, want string) bool {
 	for _, s := range ss {
 		if s == want {
@@ -65,7 +68,7 @@ func TestInstallFreshCreatesConfig(t *testing.T) {
 	doc := readSettings(t, repo)
 	// Every managed event carries the log-hook command.
 	for _, ev := range []string{"UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "SessionEnd", "Stop"} {
-		if !contains(commandsFor(t, doc, ev), "swarmia-cli log-hook") {
+		if !contains(commandsFor(t, doc, ev), pathHook) {
 			t.Errorf("%s missing log-hook; got %v", ev, commandsFor(t, doc, ev))
 		}
 	}
@@ -171,7 +174,7 @@ func TestInstallPreservesExisting(t *testing.T) {
 	if !contains(cmds, "/usr/local/bin/audit") {
 		t.Errorf("unrelated Bash hook lost: %v", cmds)
 	}
-	if !contains(cmds, "swarmia-cli log-hook") {
+	if !contains(cmds, pathHook) {
 		t.Errorf("swarmia log-hook not added: %v", cmds)
 	}
 }
@@ -317,7 +320,7 @@ func TestInstallMergesIntoSameMatcherGroup(t *testing.T) {
 	if !contains(cmds, "my-linter") {
 		t.Errorf("user command dropped: %v", cmds)
 	}
-	if !contains(cmds, "swarmia-cli log-hook") {
+	if !contains(cmds, pathHook) {
 		t.Errorf("our log-hook not added: %v", cmds)
 	}
 	if n := len(doc["hooks"].(map[string]any)["PreToolUse"].([]any)); n != 1 {
@@ -351,7 +354,7 @@ func TestInstallCoexistsWithDifferentMatcher(t *testing.T) {
 		case "Bash":
 			haveBash = groupHasCmd(gm, "audit-bash")
 		case "*":
-			haveStar = groupHasCmd(gm, "swarmia-cli log-hook")
+			haveStar = groupHasCmd(gm, pathHook)
 		}
 	}
 	if !haveBash {
@@ -377,7 +380,7 @@ func TestInstallMergesUserSessionEndHook(t *testing.T) {
 	}
 
 	se := commandsFor(t, readSettings(t, repo), "SessionEnd")
-	want := []string{"notify-done", "swarmia-cli log-hook"}
+	want := []string{"notify-done", pathHook}
 	if !reflect.DeepEqual(se, want) {
 		t.Errorf("SessionEnd = %v, want %v", se, want)
 	}
@@ -389,11 +392,11 @@ func TestInstallCompletesPartialSwarmiaInstall(t *testing.T) {
 	repo := t.TempDir()
 	writeSettings(t, repo, map[string]any{
 		"hooks": map[string]any{
-			"UserPromptSubmit": []any{grp("", "swarmia-cli log-hook")},
-			"PreToolUse":       []any{grp("*", "swarmia-cli log-hook")},
-			"PostToolUse":      []any{grp("*", "swarmia-cli log-hook")},
-			"SessionStart":     []any{grp("", "swarmia-cli log-hook")},
-			"SessionEnd":       []any{grp("", "swarmia-cli log-hook")},
+			"UserPromptSubmit": []any{grp("", pathHook)},
+			"PreToolUse":       []any{grp("*", pathHook)},
+			"PostToolUse":      []any{grp("*", pathHook)},
+			"SessionStart":     []any{grp("", pathHook)},
+			"SessionEnd":       []any{grp("", pathHook)},
 		},
 	})
 
@@ -407,7 +410,7 @@ func TestInstallCompletesPartialSwarmiaInstall(t *testing.T) {
 
 	doc := readSettings(t, repo)
 	for _, ev := range []string{"UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "SessionEnd", "Stop"} {
-		if cmds := commandsFor(t, doc, ev); len(cmds) != 1 || cmds[0] != "swarmia-cli log-hook" {
+		if cmds := commandsFor(t, doc, ev); len(cmds) != 1 || cmds[0] != pathHook {
 			t.Errorf("%s = %v, want a single, un-duplicated log-hook", ev, cmds)
 		}
 	}
@@ -446,8 +449,8 @@ func TestInstallRemovesObsoleteProcessLogsHook(t *testing.T) {
 		t.Errorf("SessionEnd = %v, want %v", se, want)
 	}
 	// Stop lost its process-logs-only group and got a fresh log-hook group.
-	if st := commandsFor(t, doc, "Stop"); !reflect.DeepEqual(st, []string{"swarmia-cli log-hook"}) {
-		t.Errorf("Stop = %v, want [swarmia-cli log-hook]", st)
+	if st := commandsFor(t, doc, "Stop"); !reflect.DeepEqual(st, []string{pathHook}) {
+		t.Errorf("Stop = %v, want [%s]", st, pathHook)
 	}
 
 	// Re-running is a no-op.
@@ -497,7 +500,7 @@ func TestInstallPreservesUnmanagedHooksAndTopLevelKeys(t *testing.T) {
 	if !contains(commandsFor(t, doc, "PreCompact"), "snapshot") {
 		t.Errorf("unmanaged PreCompact hook lost")
 	}
-	if !contains(commandsFor(t, doc, "SessionEnd"), "swarmia-cli log-hook") {
+	if !contains(commandsFor(t, doc, "SessionEnd"), pathHook) {
 		t.Errorf("our hooks were not added alongside the existing config")
 	}
 }
@@ -855,6 +858,159 @@ func TestInstallUpdatesLegacyProjectHooks(t *testing.T) {
 	}
 }
 
+// A hook that finds swarmia-cli on $PATH runs it with its arguments, stdin
+// and exit code, and does nothing, quietly, for someone who doesn't have it.
+func TestPathHookCommand(t *testing.T) {
+	if got := claudeCodeAgent.hookCommand(binaryRef{cmd: binaryName}, agent.ScopeProject); got != pathHook {
+		t.Fatalf("hook command = %q, want %q", got, pathHook)
+	}
+	shells := []string{"sh"}
+	if _, err := exec.LookPath("bash"); err == nil {
+		shells = append(shells, "bash")
+	}
+	bin := t.TempDir()
+	run := func(shell, path string) (string, error) {
+		cmd := exec.Command(shell, "-c", pathHook)
+		cmd.Env = []string{"PATH=" + path}
+		cmd.Stdin = strings.NewReader("payload")
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	for _, shell := range shells {
+		if out, err := run(shell, bin); err != nil || out != "" {
+			t.Errorf("%s, not on $PATH: output %q, err %v; want nothing, exit 0", shell, out, err)
+		}
+	}
+
+	script := "#!/bin/sh\necho \"args: $*\"; IFS= read -r line; printf %s \"$line\"; exit 3\n"
+	if err := os.WriteFile(filepath.Join(bin, binaryName), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, shell := range shells {
+		out, err := run(shell, bin)
+		if want := "args: log-hook\npayload"; out != want {
+			t.Errorf("%s: output = %q, want %q", shell, out, want)
+		}
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 3 {
+			t.Errorf("%s: err = %v, want exit status 3", shell, err)
+		}
+	}
+}
+
+func TestBinaryRefOnPath(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		"swarmia-cli":            true,
+		"swarmia-cli-1.2_x+y":    true,
+		"":                       false,
+		"/opt/bin/swarmia-cli":   false,
+		"./swarmia-cli":          false,
+		"'/my bin/swarmia-cli'":  false,
+		"pnpm exec swarmia-cli":  false,
+		"$HOME/bin/swarmia-cli":  false,
+		"~/bin/swarmia-cli":      false,
+		"swarmia-cli;echo hello": false,
+	} {
+		if got := (binaryRef{cmd: cmd}).onPath(); got != want {
+			t.Errorf("onPath(%q) = %v, want %v", cmd, got, want)
+		}
+	}
+	if (binaryRef{rel: binaryName}).onPath() {
+		t.Error("a repo-relative ref is on $PATH")
+	}
+}
+
+// Hooks that earlier versions wrote to run swarmia-cli from $PATH, which
+// failed on every event for anyone without it there, are rewritten to the
+// current command, for every agent.
+func TestInstallUpdatesLegacyPathHooks(t *testing.T) {
+	repo := t.TempDir()
+	t.Setenv("PATH", "")
+	writeSettings(t, repo, map[string]any{"hooks": map[string]any{
+		"Stop":       []any{grp("", "swarmia-cli log-hook")},
+		"PreToolUse": []any{grp("*", "swarmia-cli log-hook"), grp("Bash", "other-tool")},
+	}})
+	codexPath := filepath.Join(repo, ".codex", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(codexPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexDoc := map[string]any{"hooks": map[string]any{
+		"Stop": []any{grp("", "swarmia-cli log-hook --agent codex")},
+	}}
+	if err := writeJSONObject(codexPath, codexDoc, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runInstall(&out, repo, installOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	doc := readSettings(t, repo)
+	for _, ev := range []string{"Stop", "PreToolUse", "SessionStart"} {
+		if got := commandsFor(t, doc, ev); !contains(got, pathHook) || contains(got, "swarmia-cli log-hook") {
+			t.Errorf("%s = %v, want %q in place of the legacy command", ev, got, pathHook)
+		}
+	}
+	if got := commandsFor(t, doc, "PreToolUse"); !contains(got, "other-tool") {
+		t.Errorf("PreToolUse lost an unrelated hook: %v", got)
+	}
+	codexWant := onPathCommand(binaryName, "log-hook --agent codex")
+	if got := commandsFor(t, codexHooks(t, codexPath), "Stop"); !reflect.DeepEqual(got, []string{codexWant}) {
+		t.Errorf("Codex Stop = %v, want [%s]", got, codexWant)
+	}
+	if !strings.Contains(out.String(), "updated 2 hook(s)") || !strings.Contains(out.String(), "updated 1 hook(s)") {
+		t.Errorf("output doesn't report the updates for both agents:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := runInstall(&out, repo, installOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out.String(), "already configured") != 2 {
+		t.Errorf("second install should be a no-op, got: %s", out.String())
+	}
+}
+
+// Project hooks that rely on $PATH come with a warning, as they do nothing
+// for teammates without swarmia-cli there; personal hooks and hooks running
+// the repository's own swarmia-cli don't.
+func TestInstallWarnsAboutPathHooks(t *testing.T) {
+	const warning = "Warning: project hooks run swarmia-cli from $PATH"
+	install := func(repo string, opts installOpts) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := runInstall(&out, repo, opts); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	newRepo := func() string {
+		repo := t.TempDir()
+		if err := os.Mkdir(filepath.Join(repo, ".claude"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return repo
+	}
+
+	t.Setenv("PATH", "")
+	if out := install(newRepo(), installOpts{}); !strings.Contains(out, warning) {
+		t.Errorf("detected $PATH, project scope: no warning:\n%s", out)
+	}
+	if out := install(newRepo(), installOpts{binaryRef: "swarmia-cli"}); !strings.Contains(out, warning) {
+		t.Errorf("--binary swarmia-cli, project scope: no warning:\n%s", out)
+	}
+	if out := install(newRepo(), installOpts{binaryRef: "swarmia-cli", scope: agent.ScopeLocal}); strings.Contains(out, warning) {
+		t.Errorf("local scope: warned:\n%s", out)
+	}
+	repo := newRepo()
+	if err := os.WriteFile(filepath.Join(repo, binaryName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out := install(repo, installOpts{}); strings.Contains(out, warning) {
+		t.Errorf("repo-local binary: warned:\n%s", out)
+	}
+}
+
 // statusMessagesFor returns the statusMessage of every hook under an event
 // ("" for a hook without one).
 func statusMessagesFor(t *testing.T, doc map[string]any, event string) []string {
@@ -895,12 +1051,12 @@ func TestInstallNamesHooks(t *testing.T) {
 // them, leaving unrelated hooks and a message someone set themselves alone.
 func TestInstallNamesExistingHooks(t *testing.T) {
 	repo := t.TempDir()
-	named := grp("", "swarmia-cli log-hook")
+	named := grp("", pathHook)
 	named["hooks"].([]any)[0].(map[string]any)["statusMessage"] = "my name"
 	hooks := map[string]any{"Stop": []any{named}}
 	for _, s := range claudeHookSpecs {
 		if s.event != "Stop" {
-			hooks[s.event] = []any{grp(s.matcher, "swarmia-cli log-hook")}
+			hooks[s.event] = []any{grp(s.matcher, pathHook)}
 		}
 	}
 	hooks["PreToolUse"] = append(hooks["PreToolUse"].([]any), grp("Bash", "other-tool"))
