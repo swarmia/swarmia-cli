@@ -82,8 +82,7 @@ if [ "$count" -gt 0 ]; then
   exec "$first" "$@"
 fi
 
-# Committed hooks run for teammates on systems we don't ship for (Windows,
-# --omit=optional), and a failing hook can block the agent's tool call.
+# Hooks must exit 0 silently: some agents refuse the tool call when one fails.
 if [ "$1" = log-hook ]; then
   exit 0
 fi
