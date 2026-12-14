@@ -305,11 +305,56 @@ func TestLogHookSkipIfCodexProjectHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CLAUDE_PROJECT_DIR", sub) // stands in for the session's cwd
+	t.Setenv("PATH", stubOnPath(t))
 	if err := runLogHook(strings.NewReader(`{"hook_event_name":"Stop"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); err == nil {
 		t.Fatal("logged although the repository has its own Codex log-hook")
+	}
+}
+
+// stubOnPath is a directory holding an executable swarmia-cli, for $PATH.
+func stubOnPath(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, binaryName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A user-scope hook stands down for project hooks that run swarmia-cli from
+// $PATH only when it's there: otherwise those hooks do nothing.
+func TestLogHookSkipIfProjectPathHooks(t *testing.T) {
+	logSkipIfProjectHooks = true
+	t.Cleanup(func() { logSkipIfProjectHooks = false })
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+
+	for _, command := range []string{pathHook, "swarmia-cli log-hook"} {
+		project := t.TempDir()
+		writeSettings(t, project, map[string]any{"hooks": map[string]any{
+			"Stop": []any{grp("", command)},
+		}})
+		t.Setenv("CLAUDE_PROJECT_DIR", project)
+
+		t.Setenv("PATH", stubOnPath(t))
+		if err := runLogHook(strings.NewReader(`{"hook_event_name":"Stop"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("%q, swarmia-cli on $PATH: logged although the project hook runs", command)
+		}
+
+		t.Setenv("PATH", t.TempDir())
+		if err := runLogHook(strings.NewReader(`{"hook_event_name":"Stop"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%q, swarmia-cli not on $PATH: didn't log: %v", command, err)
+		}
+		os.Remove(path)
 	}
 }
 

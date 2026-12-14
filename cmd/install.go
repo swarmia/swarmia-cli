@@ -172,10 +172,6 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 		}
 	}
 	fmt.Fprintf(out, "swarmia-cli: %s (%s)\n", ref, ref.source)
-	if scope == agent.ScopeProject && ref.onPath() {
-		fmt.Fprintf(out, "Warning: project hooks run %s from $PATH, so they do nothing for teammates who don't have it there.\n"+
-			"  To run one version for everyone, commit a launcher (--launcher) or add @swarmia/cli as an npm devDependency.\n", ref.cmd)
-	}
 
 	detected := 0
 	for _, ag := range supportedAgents {
@@ -193,7 +189,7 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 			continue
 		}
 		detected++
-		res, err := installHooks(path, ag.hookCommand(ref, scope), ag.legacyHookCommand(ref, scope), ag.hooks, opts.dryRun)
+		res, err := installHooks(path, ag.hookCommand(ref, scope), ag.legacyHookCommands(ref, scope), ag.hooks, opts.dryRun)
 		if err != nil {
 			return fmt.Errorf("%s: %w", ag.Title, err)
 		}
@@ -228,6 +224,9 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 
 	if detected == 0 {
 		fmt.Fprintln(out, "No supported coding agents detected in this repo. Nothing to do.")
+	} else if scope == agent.ScopeProject && ref.onPath() {
+		fmt.Fprintf(out, "Warning: project hooks run %s from $PATH, so they do nothing for teammates who don't have it there.\n"+
+			"  To run one version for everyone, commit a launcher (--launcher) or add @swarmia/cli as an npm devDependency.\n", ref.cmd)
 	}
 	return nil
 }
@@ -270,16 +269,22 @@ func onPathCommand(name, args string) string {
 	return "command -v " + name + " >/dev/null 2>&1 || exit 0; exec " + name + " " + args
 }
 
-// legacyHookCommand is the command an earlier version wrote where hookCommand
-// now writes another, or "" if there's none.
-func (ag agentConfig) legacyHookCommand(ref binaryRef, scope agent.Scope) string {
-	switch {
-	case ref.rel != "" && ag.legacyInRepo != nil:
-		return ag.legacyInRepo(ref.rel, ag.hookArgs(scope))
-	case ref.onPath():
-		return ref.cmd + " " + ag.hookArgs(scope)
+// legacyHookCommands are the commands install rewrites to hookCommand: those
+// earlier versions wrote for ref, and, once the repository has its own
+// swarmia-cli, those running it from $PATH.
+func (ag agentConfig) legacyHookCommands(ref binaryRef, scope agent.Scope) []string {
+	args := ag.hookArgs(scope)
+	if ref.onPath() {
+		return []string{ref.cmd + " " + args}
 	}
-	return ""
+	if ref.rel == "" {
+		return nil
+	}
+	out := []string{binaryName + " " + args, onPathCommand(binaryName, args)}
+	if ag.legacyInRepo != nil {
+		out = append(out, ag.legacyInRepo(ref.rel, args))
+	}
+	return out
 }
 
 func (ag agentConfig) hookArgs(scope agent.Scope) string {
@@ -305,8 +310,9 @@ func (r binaryRef) onPath() bool {
 	if r.rel != "" || r.cmd == "" {
 		return false
 	}
-	return strings.IndexFunc(r.cmd, func(c rune) bool {
-		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._+-", c))
+	alnum := func(c rune) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+	return alnum(rune(r.cmd[0])) && strings.IndexFunc(r.cmd, func(c rune) bool {
+		return !alnum(c) && !strings.ContainsRune("._+-", c)
 	}) < 0
 }
 
@@ -503,17 +509,17 @@ var claudeHookSpecs = []hookSpec{
 }
 
 // installHooks adds log-hook, run by command, to an agent's settings file for
-// each spec, rewrites hooks running legacy (if not "") to command, and removes
+// each spec, rewrites hooks running any of legacy to command, and removes
 // obsolete swarmia-cli hooks. The file is only written when something changed,
 // and never in a dry run.
-func installHooks(path, command, legacy string, specs []hookSpec, dryRun bool) (hookChanges, error) {
+func installHooks(path, command string, legacy []string, specs []hookSpec, dryRun bool) (hookChanges, error) {
 	doc, layout, err := readJSONDocument(path)
 	if err != nil {
 		return hookChanges{}, err
 	}
 	res := hookChanges{removed: removeObsoleteHooks(doc)}
-	if legacy != "" {
-		res.updated = replaceHookCommand(doc, legacy, command)
+	for _, from := range legacy {
+		res.updated += replaceHookCommand(doc, from, command)
 	}
 	for _, s := range specs {
 		if ensureHook(doc, s, command) {

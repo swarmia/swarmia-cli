@@ -239,7 +239,8 @@ Then activate them:
   reads a project's `.codex/` only once you've trusted the project folder,
   which it asks about the first time. `swarmia-cli config` warns about hooks
   Codex won't run. Changing a hook's command (say, reinstalling with another
-  binary) needs trusting again.
+  binary, or an `install` that reports updated hooks) needs trusting again:
+  for project hooks, by everyone; until then, Codex skips them silently.
 
 ### 3. See what it captured
 

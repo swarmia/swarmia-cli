@@ -910,6 +910,9 @@ func TestBinaryRefOnPath(t *testing.T) {
 		"$HOME/bin/swarmia-cli":  false,
 		"~/bin/swarmia-cli":      false,
 		"swarmia-cli;echo hello": false,
+		"-swarmia-cli":           false,
+		"..":                     false,
+		".swarmia-cli":           false,
 	} {
 		if got := (binaryRef{cmd: cmd}).onPath(); got != want {
 			t.Errorf("onPath(%q) = %v, want %v", cmd, got, want)
@@ -920,9 +923,7 @@ func TestBinaryRefOnPath(t *testing.T) {
 	}
 }
 
-// Hooks that earlier versions wrote to run swarmia-cli from $PATH, which
-// failed on every event for anyone without it there, are rewritten to the
-// current command, for every agent.
+// Install rewrites hooks that run swarmia-cli from $PATH unguarded.
 func TestInstallUpdatesLegacyPathHooks(t *testing.T) {
 	repo := t.TempDir()
 	t.Setenv("PATH", "")
@@ -993,6 +994,9 @@ func TestInstallWarnsAboutPathHooks(t *testing.T) {
 	}
 
 	t.Setenv("PATH", "")
+	if out := install(t.TempDir(), installOpts{}); strings.Contains(out, warning) {
+		t.Errorf("no agents detected: warned:\n%s", out)
+	}
 	if out := install(newRepo(), installOpts{}); !strings.Contains(out, warning) {
 		t.Errorf("detected $PATH, project scope: no warning:\n%s", out)
 	}
@@ -1008,6 +1012,54 @@ func TestInstallWarnsAboutPathHooks(t *testing.T) {
 	}
 	if out := install(repo, installOpts{}); strings.Contains(out, warning) {
 		t.Errorf("repo-local binary: warned:\n%s", out)
+	}
+}
+
+// Once the repository has its own swarmia-cli, install moves hooks that run
+// it from $PATH, guarded or not, to that one.
+func TestInstallMovesPathHooksIntoRepo(t *testing.T) {
+	repo := codexRepo(t)
+	writeSettings(t, repo, map[string]any{"hooks": map[string]any{
+		"Stop":       []any{grp("", pathHook)},
+		"SessionEnd": []any{grp("", "swarmia-cli log-hook")},
+		"PreToolUse": []any{grp("*", pathHook), grp("Bash", "other-tool")},
+	}})
+	codexPath := filepath.Join(repo, ".codex", "hooks.json")
+	codexDoc := map[string]any{"hooks": map[string]any{
+		"Stop":       []any{grp("", onPathCommand(binaryName, "log-hook --agent codex"))},
+		"SessionEnd": []any{grp("", "swarmia-cli log-hook --agent codex")},
+	}}
+	if err := writeJSONObject(codexPath, codexDoc, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runInstall(&out, repo, installOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	rel := "node_modules/@swarmia/cli/bin/swarmia-cli"
+	claudeWant := claudeCodeAgent.hookCommand(binaryRef{rel: rel}, agent.ScopeProject)
+	doc := readSettings(t, repo)
+	for _, ev := range []string{"Stop", "SessionEnd", "PreToolUse"} {
+		got := commandsFor(t, doc, ev)
+		if !contains(got, claudeWant) || contains(got, pathHook) || contains(got, "swarmia-cli log-hook") {
+			t.Errorf("Claude Code %s = %v, want %q in place of the $PATH command", ev, got, claudeWant)
+		}
+	}
+	if got := commandsFor(t, doc, "PreToolUse"); !contains(got, "other-tool") {
+		t.Errorf("PreToolUse lost an unrelated hook: %v", got)
+	}
+	codexWant := codexAgent.hookCommand(binaryRef{rel: rel}, agent.ScopeProject)
+	for _, ev := range []string{"Stop", "SessionEnd"} {
+		if got := commandsFor(t, codexHooks(t, codexPath), ev); !reflect.DeepEqual(got, []string{codexWant}) {
+			t.Errorf("Codex %s = %v, want [%s]", ev, got, codexWant)
+		}
+	}
+	if !strings.Contains(out.String(), "updated 3 hook(s)") || !strings.Contains(out.String(), "updated 2 hook(s)") {
+		t.Errorf("output doesn't report the updates for both agents:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "Warning") {
+		t.Errorf("warned:\n%s", out.String())
 	}
 }
 
