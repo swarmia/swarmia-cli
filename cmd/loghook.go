@@ -8,10 +8,12 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -218,10 +220,28 @@ func appendLine(path string, line []byte) error {
 }
 
 // projectHasLogHook reports whether the project's own hooks for the agent
-// already run swarmia-cli log-hook, without our user-scope flag.
+// already run swarmia-cli log-hook, without our user-scope flag. A hook that
+// runs swarmia-cli from $PATH counts only if it's there.
 func projectHasLogHook(ag *agent.Agent, projectDir, repoRoot string) bool {
+	onPath := sync.OnceValue(func() bool {
+		_, err := exec.LookPath(binaryName)
+		return err == nil || errors.Is(err, exec.ErrDot)
+	})
 	for _, path := range ag.ProjectHooksFiles(projectDir, repoRoot) {
-		if hooksFileRunsLogHook(path) {
+		for _, cmd := range logHookCommands(path) {
+			if !runsFromPath(cmd) || onPath() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// runsFromPath reports whether a hook command runs swarmia-cli log-hook from
+// $PATH, bare or guarded.
+func runsFromPath(command string) bool {
+	for _, prefix := range []string{binaryName + " ", onPathCommand(binaryName, "")} {
+		if rest, ok := strings.CutPrefix(command, prefix); ok && (rest == "log-hook" || strings.HasPrefix(rest, "log-hook ")) {
 			return true
 		}
 	}
@@ -232,27 +252,51 @@ func projectHasLogHook(ag *agent.Agent, projectDir, repoRoot string) bool {
 // swarmia-cli log-hook unconditionally (not as a user-scope hook that stands
 // down for project hooks).
 func hooksFileRunsLogHook(path string) bool {
+	return len(logHookCommands(path)) > 0
+}
+
+// logHookCommands are the commands in an agent's settings or hooks file that
+// run swarmia-cli log-hook unconditionally.
+func logHookCommands(path string) []string {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return nil
 	}
 	var doc map[string]any
 	if json.Unmarshal(data, &doc) != nil {
-		return false
+		return nil
 	}
+	return logHookCommandsIn(doc)
+}
+
+// logHookCommandsIn is logHookCommands for a parsed settings or hooks file.
+func logHookCommandsIn(doc map[string]any) []string {
+	var out []string
+	for _, cmd := range allLogHookCommandsIn(doc) {
+		if !strings.Contains(cmd, skipIfProjectHooksFlag) {
+			out = append(out, cmd)
+		}
+	}
+	return out
+}
+
+// allLogHookCommandsIn is every command in a parsed settings or hooks file
+// that runs swarmia-cli log-hook, user-scope ones included.
+func allLogHookCommandsIn(doc map[string]any) []string {
+	var out []string
 	hooks, _ := doc["hooks"].(map[string]any)
 	for _, groups := range hooks {
 		gs, _ := groups.([]any)
 		for _, g := range gs {
 			gm, _ := g.(map[string]any)
 			for _, h := range asSlice(gm, "hooks") {
-				if cmd := hookCommand(h); runsSwarmia(cmd, "log-hook") && !strings.Contains(cmd, skipIfProjectHooksFlag) {
-					return true
+				if cmd := hookCommand(h); runsSwarmia(cmd, "log-hook") {
+					out = append(out, cmd)
 				}
 			}
 		}
 	}
-	return false
+	return out
 }
 
 // touchWorkingSet adds the worktrees a tool call works in, its file's and its

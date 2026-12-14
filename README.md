@@ -87,6 +87,9 @@ as a budget:
   failure can't block or derail a tool call. A failure is written to the
   state directory's `errors.log` instead; the hook only opens that file when
   something failed.
+- A user-scope hook first reads the project's hook settings, to stand down if
+  the project runs swarmia-cli itself. If those run it from `$PATH`, it also
+  looks it up there once: ~10–30 µs.
 - Concurrent hooks are serialized with file locks; nothing is written into your
   repository, git config or git hooks.
 - Delivery failures back off and retry; nothing is lost while the network or
@@ -169,7 +172,8 @@ mise use github:swarmia/swarmia-cli@0.3.3  # pinned in the repository's mise.tom
 ```
 
 Project hooks then find `swarmia-cli` on `$PATH`, so every developer needs
-mise activated in the shell they start their coding agent from.
+mise activated in the shell they start their coding agent from; for anyone
+without it, the hooks do nothing.
 
 macOS and Linux are supported, on arm64 and x64. To build from source:
 `git clone https://github.com/swarmia/swarmia-cli && cd swarmia-cli && make
@@ -205,7 +209,9 @@ Things to know:
   (`.swarmia/swarmia-cli`), the npm devDependency's launcher
   (`node_modules/@swarmia/cli/bin/swarmia-cli`), or one on `$PATH`. Until the
   repository's one exists — in a fresh clone or worktree, before `make build`
-  or `pnpm install` — the hooks quietly do nothing.
+  or `pnpm install` — the hooks quietly do nothing. So do hooks that find it
+  on `$PATH`, for teammates who don't have it there; `install` warns about
+  those.
 - **`local`** and **`user`** hooks point at the binary that ran `install`, by
   absolute path — rebuilding it updates them. Installed by a package manager
   that keeps each version in its own directory, they point at its link to the
@@ -236,7 +242,8 @@ Then activate them:
   reads a project's `.codex/` only once you've trusted the project folder,
   which it asks about the first time. `swarmia-cli config` warns about hooks
   Codex won't run. Changing a hook's command (say, reinstalling with another
-  binary) needs trusting again.
+  binary, or an `install` that reports updated hooks) needs trusting again:
+  for project hooks, by everyone; until then, Codex skips them silently.
 
 ### 3. See what it captured
 
