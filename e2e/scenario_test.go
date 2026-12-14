@@ -81,8 +81,9 @@ func runScenario(t *testing.T, ag agent) {
 	// 3. Session S2 renames it with a shell command (not its edit tools).
 	w2 := newWork()
 	run2 := e.agentStep(w2, "2-rename", "",
-		"Rename the function isSecureURL to hasSecureProtocol everywhere in src/ and test/. Do it with a "+
-			"single sed command run through the shell — do not use your file editing tools. Do not run git commands.")
+		"Rename the function isSecureURL to hasSecureProtocol everywhere in src/ and test/ by "+
+			"running exactly this command through the shell: grep -rl isSecureURL src test | xargs perl -pi -e "+
+			"'s/isSecureURL/hasSecureProtocol/g'. Do not use your file editing tools. Do not run git commands.")
 	s2 := run2.SessionID
 	if !fileContains(t, filepath.Join(e.repo, "src", "utils.ts"), "hasSecureProtocol") {
 		t.Skipf("inconclusive: the agent didn't rename the function (result %q)", run2.Result)
