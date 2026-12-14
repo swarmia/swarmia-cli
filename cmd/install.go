@@ -331,13 +331,7 @@ func (r binaryRef) String() string {
 
 // onPath reports whether hooks find swarmia-cli by name on $PATH.
 func (r binaryRef) onPath() bool {
-	if r.rel != "" || r.cmd == "" {
-		return false
-	}
-	alnum := func(c rune) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
-	return alnum(rune(r.cmd[0])) && strings.IndexFunc(r.cmd, func(c rune) bool {
-		return !alnum(c) && !strings.ContainsRune("._+-", c)
-	}) < 0
+	return r.rel == "" && r.cmd == binaryName
 }
 
 // detectBinaryRef decides how project hooks should invoke swarmia-cli, in
@@ -555,8 +549,8 @@ func installHooks(path, command string, rewrites map[string]string, specs []hook
 		}
 	}
 	res.named = nameHooks(doc)
-	for _, cmd := range logHookCommandsIn(doc) {
-		if _, ok := pathHookName(cmd); ok {
+	for _, cmd := range allLogHookCommandsIn(doc) {
+		if runsFromPath(cmd) {
 			res.pathHooks = true
 		} else {
 			res.mixedHooks = true

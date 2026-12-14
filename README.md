@@ -87,6 +87,9 @@ as a budget:
   failure can't block or derail a tool call. A failure is written to the
   state directory's `errors.log` instead; the hook only opens that file when
   something failed.
+- A user-scope hook first reads the project's hook settings, to stand down if
+  the project runs swarmia-cli itself. If those run it from `$PATH`, it also
+  looks it up there once: ~10–30 µs.
 - Concurrent hooks are serialized with file locks; nothing is written into your
   repository, git config or git hooks.
 - Delivery failures back off and retry; nothing is lost while the network or

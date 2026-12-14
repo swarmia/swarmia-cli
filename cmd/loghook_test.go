@@ -324,6 +324,30 @@ func stubOnPath(t *testing.T) string {
 	return dir
 }
 
+// Project hooks that run swarmia-cli through another command aren't $PATH
+// hooks: a user-scope hook stands down for them whatever $PATH holds.
+func TestLogHookSkipIfProjectWrapperHooks(t *testing.T) {
+	logSkipIfProjectHooks = true
+	t.Cleanup(func() { logSkipIfProjectHooks = false })
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	t.Setenv("PATH", t.TempDir())
+
+	for _, command := range []string{"exec swarmia-cli log-hook", "pnpm exec swarmia-cli log-hook"} {
+		project := t.TempDir()
+		writeSettings(t, project, map[string]any{"hooks": map[string]any{
+			"Stop": []any{grp("", command)},
+		}})
+		t.Setenv("CLAUDE_PROJECT_DIR", project)
+		if err := runLogHook(strings.NewReader(`{"hook_event_name":"Stop"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("%q: logged although the project has its own log-hook", command)
+		}
+	}
+}
+
 // A user-scope hook stands down for project hooks that run swarmia-cli from
 // $PATH only when it's there: otherwise those hooks do nothing.
 func TestLogHookSkipIfProjectPathHooks(t *testing.T) {

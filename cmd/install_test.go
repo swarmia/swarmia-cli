@@ -900,19 +900,13 @@ func TestPathHookCommand(t *testing.T) {
 
 func TestBinaryRefOnPath(t *testing.T) {
 	for cmd, want := range map[string]bool{
-		"swarmia-cli":            true,
-		"swarmia-cli-1.2_x+y":    true,
-		"":                       false,
-		"/opt/bin/swarmia-cli":   false,
-		"./swarmia-cli":          false,
-		"'/my bin/swarmia-cli'":  false,
-		"pnpm exec swarmia-cli":  false,
-		"$HOME/bin/swarmia-cli":  false,
-		"~/bin/swarmia-cli":      false,
-		"swarmia-cli;echo hello": false,
-		"-swarmia-cli":           false,
-		"..":                     false,
-		".swarmia-cli":           false,
+		"swarmia-cli":           true,
+		"swarmia-cli-v2":        false,
+		"swarmia":               false,
+		"":                      false,
+		"/opt/bin/swarmia-cli":  false,
+		"'/my bin/swarmia-cli'": false,
+		"pnpm exec swarmia-cli": false,
 	} {
 		if got := (binaryRef{cmd: cmd}).onPath(); got != want {
 			t.Errorf("onPath(%q) = %v, want %v", cmd, got, want)
@@ -920,6 +914,28 @@ func TestBinaryRefOnPath(t *testing.T) {
 	}
 	if (binaryRef{rel: binaryName}).onPath() {
 		t.Error("a repo-relative ref is on $PATH")
+	}
+}
+
+func TestRunsFromPath(t *testing.T) {
+	for command, want := range map[string]bool{
+		"swarmia-cli log-hook": true,
+		pathHook:               true,
+		"swarmia-cli log-hook --agent codex --skip-if-project-hooks":                true,
+		onPathCommand(binaryName, "log-hook --agent codex"):                         true,
+		"swarmia-cli process-logs":                                                  false,
+		"pnpm exec swarmia-cli log-hook":                                            false,
+		"npx swarmia-cli log-hook":                                                  false,
+		"env X=1 swarmia-cli log-hook":                                              false,
+		"exec swarmia-cli log-hook":                                                 false,
+		"swarmia-cli-v2 log-hook":                                                   false,
+		"/opt/bin/swarmia-cli log-hook":                                             false,
+		claudeCodeAgent.hookCommand(binaryRef{rel: binaryName}, agent.ScopeProject): false,
+		codexRootedCommand(".swarmia/swarmia-cli", "log-hook --agent codex"):        false,
+	} {
+		if got := runsFromPath(command); got != want {
+			t.Errorf("runsFromPath(%q) = %v, want %v", command, got, want)
+		}
 	}
 }
 
@@ -1006,6 +1022,15 @@ func TestInstallWarnsAboutPathHooks(t *testing.T) {
 	if out := install(newRepo(), installOpts{binaryRef: "/opt/bin/swarmia-cli"}); strings.Contains(out, "Warning") {
 		t.Errorf("--binary /opt/bin/swarmia-cli, no $PATH hooks: warned:\n%s", out)
 	}
+	for _, binary := range []string{"pnpm exec swarmia-cli", "swarmia-cli-v2"} {
+		repo := newRepo()
+		if out := install(repo, installOpts{binaryRef: binary}); strings.Contains(out, "Warning") {
+			t.Errorf("--binary %q: warned:\n%s", binary, out)
+		}
+		if got, want := commandsFor(t, readSettings(t, repo), "Stop"), []string{binary + " log-hook"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("--binary %q: Stop = %v, want %v", binary, got, want)
+		}
+	}
 	if out := install(newRepo(), installOpts{binaryRef: "swarmia-cli", scope: agent.ScopeLocal}); strings.Contains(out, warning) {
 		t.Errorf("local scope: warned:\n%s", out)
 	}
@@ -1065,6 +1090,31 @@ func TestInstallGuardsPathHooksForOtherBinary(t *testing.T) {
 				t.Errorf("dry run %v: output doesn't say %q:\n%s", opts.dryRun, want, out.String())
 			}
 		}
+	}
+}
+
+// User-scope settings that run swarmia-cli from $PATH for some events and
+// another way for others get the same warning as project ones.
+func TestInstallWarnsAboutMixedUserHooks(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "missing"))
+	path := filepath.Join(config, "settings.json")
+	doc := map[string]any{"hooks": map[string]any{
+		"Stop": []any{grp("", "swarmia-cli log-hook --skip-if-project-hooks")},
+	}}
+	if err := writeJSONObject(path, doc, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runInstall(&out, t.TempDir(), installOpts{binaryRef: "/opt/bin/swarmia-cli", scope: agent.ScopeUser}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "runs swarmia-cli from $PATH for some events and another way for others"; !strings.Contains(out.String(), want) {
+		t.Errorf("output doesn't say %q:\n%s", want, out.String())
+	}
+	if strings.Contains(out.String(), "Warning: project hooks") {
+		t.Errorf("warned about project hooks at user scope:\n%s", out.String())
 	}
 }
 
