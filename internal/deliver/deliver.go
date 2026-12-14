@@ -351,6 +351,27 @@ func Pending(sessions []*report.Session, opts Options) int {
 	return len(due)
 }
 
+// Backoff is the delivery state that holds sessions back after a failure.
+type Backoff struct {
+	Failures    int
+	NextAttempt time.Time // when the next attempt may start; zero after a success
+	LastError   string
+}
+
+// BackoffOf reads the backoff state in stateDir. A missing state is no
+// backoff, but an unreadable one is an error.
+func BackoffOf(stateDir string) (Backoff, error) {
+	data, err := os.ReadFile(filepath.Join(stateDir, "delivery.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return Backoff{}, nil
+	}
+	var st state
+	if err == nil {
+		err = json.Unmarshal(data, &st)
+	}
+	return Backoff{Failures: st.Failures, NextAttempt: st.NextAttempt, LastError: st.LastError}, err
+}
+
 // errTooLarge is a 413 reply: the caller splits the batch, or rejects a lone
 // session that is too large by itself.
 var errTooLarge = errors.New("request too large (413)")

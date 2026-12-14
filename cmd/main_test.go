@@ -25,6 +25,7 @@ func TestMain(m *testing.M) {
 		"CLAUDE_CONFIG_DIR": filepath.Join(home, ".claude"),
 		"CODEX_HOME":        filepath.Join(home, ".codex"),
 		"XDG_CONFIG_HOME":   filepath.Join(home, ".config"),
+		"XDG_CACHE_HOME":    filepath.Join(home, ".cache"),
 		"SWARMIA_STATE_DIR": filepath.Join(home, "state"),
 	} {
 		os.Setenv(k, v)
