@@ -494,6 +494,9 @@ func (d doctorReport) writeText(out io.Writer) {
 		fmt.Fprintf(out, ", %d partial", s.Partial)
 	}
 	fmt.Fprintln(out)
+	if s.NotSent > 0 && d.Config.Token != "" {
+		fmt.Fprintln(out, "              (`swarmia-cli report` says why a session isn't sent)")
+	}
 	if s.LastSent != nil {
 		fmt.Fprintf(out, "              last sent %s\n", when(s.LastSent))
 	}

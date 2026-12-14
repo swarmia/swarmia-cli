@@ -372,6 +372,52 @@ func BackoffOf(stateDir string) (Backoff, error) {
 	return Backoff{Failures: st.Failures, NextAttempt: st.NextAttempt, LastError: st.LastError}, err
 }
 
+// Explain says, by session id, why a session that was never sent can't be
+// sent now. Sessions it has nothing to say about have no entry: those sent
+// before, partial ones, and those the next run would send. Whether a sent
+// session is due again isn't explained: that depends on the payload the hooks'
+// swarmia-cli builds, which can differ from this one's. Like Deliver, it logs
+// a payload that panics.
+func Explain(sessions []*report.Session, opts Options) map[string]string {
+	failed := make([][]string, len(sessions))
+	for i, s := range sessions {
+		failed[i] = slices.Clone(s.Failed)
+	}
+	defer func() {
+		for i, s := range sessions {
+			s.Failed = failed[i]
+		}
+	}()
+	held := ""
+	if st := loadState(opts.StateDir); opts.Token == "" {
+		held = "no token configured (see `swarmia-cli config`)"
+	} else if u := st.Upgrades[opts.CLIVersion]; u.Required && opts.Now.Sub(u.At) <= upgradeMemory {
+		held = "Swarmia no longer accepts swarmia-cli " + opts.CLIVersion + ", so nothing is sent until it's upgraded"
+	} else if opts.Now.Before(st.NextAttempt) {
+		held = "delivery is backing off after a failure until " + st.NextAttempt.Local().Format("2006-01-02 15:04") +
+			"; `swarmia-cli send` retries now"
+	}
+	why := map[string]string{}
+	for _, s := range sessions {
+		if s.Partial || s.Delivery != nil {
+			continue
+		}
+		var ok bool
+		built := s.Try(report.FailedPayload, func() { _, ok = buildPayload(s, opts.Context) })
+		switch {
+		case !built:
+			why[s.ID] = "building its payload failed (see errors.log in `swarmia-cli state-dir`)"
+		case !ok && payload.IsEmpty(s):
+			why[s.ID] = "nothing happened in it yet"
+		case !ok:
+			why[s.ID] = "Swarmia can't tell which repository it worked in: that needs the worktree to still exist and an origin remote on a git host"
+		case held != "":
+			why[s.ID] = held
+		}
+	}
+	return why
+}
+
 // errTooLarge is a 413 reply: the caller splits the batch, or rejects a lone
 // session that is too large by itself.
 var errTooLarge = errors.New("request too large (413)")
