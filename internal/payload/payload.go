@@ -34,6 +34,7 @@ import (
 type Payload struct {
 	SessionID      string    `json:"session_id"`
 	Agent          string    `json:"agent"`
+	AgentWrapper   string    `json:"agent_wrapper,omitempty"`
 	Model          string    `json:"model,omitempty"`
 	MatcherVersion string    `json:"matcher_version"`
 	CLIVersion     string    `json:"cli_version"`
@@ -169,7 +170,7 @@ func Build(s *report.Session, ctx Context) (Payload, bool) {
 	masks := ctx.masks(roots, slugOf)
 
 	p := Payload{
-		SessionID: s.ID, Agent: s.Agent, Model: s.Model,
+		SessionID: s.ID, Agent: s.Agent, AgentWrapper: s.AgentWrapper, Model: s.Model,
 		MatcherVersion: attribution.Version, CLIVersion: ctx.CLIVersion,
 		AuthorEmail: author,
 		StartedAt:   s.StartedAt, EndedAt: s.EndedAt, Ended: s.Ended,

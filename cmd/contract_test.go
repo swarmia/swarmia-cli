@@ -53,6 +53,7 @@ func TestReportJSONFollowsTheContract(t *testing.T) {
 	app, lib := newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "lib"))
 	projectIn(t, parent)
 
+	t.Setenv("HERDR_PANE_ID", "p1") // run inside a wrapper
 	transcript := filepath.Join(t.TempDir(), "s.jsonl")
 	usageLine := `{"type":"assistant","requestId":"r1","message":{"id":"m1","model":"claude-test","usage":{"input_tokens":3,"output_tokens":5,"cache_read_input_tokens":7}}}` + "\n"
 	writeFile(t, transcript, usageLine)
@@ -89,6 +90,9 @@ func TestReportJSONFollowsTheContract(t *testing.T) {
 		t.Fatalf("got %d payloads, want 1", len(payloads))
 	}
 	p := payloads[0]
+	if p["agent_wrapper"] != "herdr" {
+		t.Errorf("agent_wrapper = %v, want herdr", p["agent_wrapper"])
+	}
 
 	// Every field sent is documented; every required one is there. seen
 	// collects what showed up, per table.

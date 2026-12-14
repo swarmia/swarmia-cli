@@ -71,6 +71,9 @@ type Session struct {
 	// command left a git operation stopped on an unknown commit.
 	ShellUnrecorded int          `json:"shell_unrecorded,omitempty"`
 	Attribution     *Attribution `json:"attribution,omitempty"`
+	// AgentWrapper is the app the agent runs in.
+	// The first one seen wins, as for Model.
+	AgentWrapper string `json:"agent_wrapper,omitempty"`
 	// Ended is set once the agent reported the session's end.
 	Ended bool `json:"ended,omitempty"`
 	// TranscriptPath is the agent's transcript of the session (from its hook
@@ -510,6 +513,9 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			}
 			if ev.TranscriptPath != "" {
 				s.TranscriptPath = ev.TranscriptPath
+			}
+			if s.AgentWrapper == "" {
+				s.AgentWrapper = rec.AgentWrapper
 			}
 			root := fallbackRoot
 			if rec.Git != nil && rec.Git.Root != "" {
