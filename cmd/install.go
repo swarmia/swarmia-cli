@@ -189,7 +189,7 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 			continue
 		}
 		detected++
-		res, err := installHooks(path, ag.hookCommand(ref, scope), ag.legacyHookCommands(ref, scope), ag.hooks, opts.dryRun)
+		res, err := installHooks(path, ag.hookCommand(ref, scope), ag.hookRewrites(ref, scope), ag.hooks, opts.dryRun)
 		if err != nil {
 			return fmt.Errorf("%s: %w", ag.Title, err)
 		}
@@ -269,22 +269,24 @@ func onPathCommand(name, args string) string {
 	return "command -v " + name + " >/dev/null 2>&1 || exit 0; exec " + name + " " + args
 }
 
-// legacyHookCommands are the commands install rewrites to hookCommand: those
-// earlier versions wrote for ref, and, once the repository has its own
-// swarmia-cli, those running it from $PATH.
-func (ag agentConfig) legacyHookCommands(ref binaryRef, scope agent.Scope) []string {
+// hookRewrites maps old hook commands to what install rewrites them to. $PATH
+// hooks move to the repository's own swarmia-cli if there is one.
+func (ag agentConfig) hookRewrites(ref binaryRef, scope agent.Scope) map[string]string {
 	args := ag.hookArgs(scope)
-	if ref.onPath() {
-		return []string{ref.cmd + " " + args}
+	command := ag.hookCommand(ref, scope)
+	bare := binaryName + " " + args
+	switch {
+	case ref.onPath():
+		return map[string]string{ref.cmd + " " + args: command}
+	case ref.rel != "":
+		out := map[string]string{bare: command, onPathCommand(binaryName, args): command}
+		if ag.legacyInRepo != nil {
+			out[ag.legacyInRepo(ref.rel, args)] = command
+		}
+		return out
+	default:
+		return map[string]string{bare: onPathCommand(binaryName, args)}
 	}
-	if ref.rel == "" {
-		return nil
-	}
-	out := []string{binaryName + " " + args, onPathCommand(binaryName, args)}
-	if ag.legacyInRepo != nil {
-		out = append(out, ag.legacyInRepo(ref.rel, args))
-	}
-	return out
 }
 
 func (ag agentConfig) hookArgs(scope agent.Scope) string {
@@ -509,17 +511,17 @@ var claudeHookSpecs = []hookSpec{
 }
 
 // installHooks adds log-hook, run by command, to an agent's settings file for
-// each spec, rewrites hooks running any of legacy to command, and removes
+// each spec, rewrites hooks as rewrites maps them, and removes
 // obsolete swarmia-cli hooks. The file is only written when something changed,
 // and never in a dry run.
-func installHooks(path, command string, legacy []string, specs []hookSpec, dryRun bool) (hookChanges, error) {
+func installHooks(path, command string, rewrites map[string]string, specs []hookSpec, dryRun bool) (hookChanges, error) {
 	doc, layout, err := readJSONDocument(path)
 	if err != nil {
 		return hookChanges{}, err
 	}
 	res := hookChanges{removed: removeObsoleteHooks(doc)}
-	for _, from := range legacy {
-		res.updated += replaceHookCommand(doc, from, command)
+	for from, to := range rewrites {
+		res.updated += replaceHookCommand(doc, from, to)
 	}
 	for _, s := range specs {
 		if ensureHook(doc, s, command) {

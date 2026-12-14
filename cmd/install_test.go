@@ -1015,6 +1015,35 @@ func TestInstallWarnsAboutPathHooks(t *testing.T) {
 	}
 }
 
+// Installing with a swarmia-cli neither on $PATH nor in the repository guards
+// bare $PATH hooks rather than pointing them at a path teammates may not have.
+func TestInstallGuardsPathHooksForOtherBinary(t *testing.T) {
+	repo := t.TempDir()
+	writeSettings(t, repo, map[string]any{"hooks": map[string]any{
+		"Stop":       []any{grp("", "swarmia-cli log-hook")},
+		"PreToolUse": []any{grp("*", "swarmia-cli log-hook"), grp("Bash", "other-tool")},
+	}})
+	var out bytes.Buffer
+	if err := runInstall(&out, repo, installOpts{binaryRef: "/opt/bin/swarmia-cli"}); err != nil {
+		t.Fatal(err)
+	}
+	doc := readSettings(t, repo)
+	for _, ev := range []string{"Stop", "PreToolUse"} {
+		if got := commandsFor(t, doc, ev); !contains(got, pathHook) || contains(got, "swarmia-cli log-hook") {
+			t.Errorf("%s = %v, want %q in place of the bare command", ev, got, pathHook)
+		}
+	}
+	if got := commandsFor(t, doc, "PreToolUse"); !contains(got, "other-tool") {
+		t.Errorf("PreToolUse lost an unrelated hook: %v", got)
+	}
+	if got := commandsFor(t, doc, "SessionStart"); !reflect.DeepEqual(got, []string{"/opt/bin/swarmia-cli log-hook"}) {
+		t.Errorf("SessionStart = %v, want the --binary command", got)
+	}
+	if !strings.Contains(out.String(), "updated 2 hook(s)") {
+		t.Errorf("output doesn't report the updates:\n%s", out.String())
+	}
+}
+
 // Once the repository has its own swarmia-cli, install moves hooks that run
 // it from $PATH, guarded or not, to that one.
 func TestInstallMovesPathHooksIntoRepo(t *testing.T) {

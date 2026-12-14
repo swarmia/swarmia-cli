@@ -347,6 +347,16 @@ func TestLogHookSkipIfProjectPathHooks(t *testing.T) {
 			t.Fatalf("%q, swarmia-cli on $PATH: logged although the project hook runs", command)
 		}
 
+		stub := stubOnPath(t)
+		t.Chdir(filepath.Dir(stub))
+		t.Setenv("PATH", filepath.Base(stub))
+		if err := runLogHook(strings.NewReader(`{"hook_event_name":"Stop"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("%q, swarmia-cli on a relative $PATH entry: logged although the project hook runs", command)
+		}
+
 		t.Setenv("PATH", t.TempDir())
 		if err := runLogHook(strings.NewReader(`{"hook_event_name":"Stop"}`)); err != nil {
 			t.Fatal(err)

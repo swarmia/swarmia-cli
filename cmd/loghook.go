@@ -220,7 +220,7 @@ func projectHasLogHook(ag *agent.Agent, projectDir, repoRoot string) bool {
 	for _, path := range ag.ProjectHooksFiles(projectDir, repoRoot) {
 		for _, cmd := range logHookCommands(path) {
 			if name, ok := pathHookName(cmd); ok {
-				if _, err := exec.LookPath(name); err != nil {
+				if _, err := exec.LookPath(name); err != nil && !errors.Is(err, exec.ErrDot) {
 					continue
 				}
 			}
