@@ -82,6 +82,11 @@ if [ "$count" -gt 0 ]; then
   exec "$first" "$@"
 fi
 
+# Hooks must exit 0 silently: some agents refuse the tool call when one fails.
+if [ "$1" = log-hook ]; then
+  exit 0
+fi
+
 echo "swarmia-cli: no platform package (@swarmia/cli-<os>-<arch>) for this system is installed." >&2
 echo "It ships as an optional dependency and should install automatically on macOS and" >&2
 echo "Linux (arm64, x64); reinstall with optional dependencies enabled (not --omit=optional)." >&2

@@ -195,3 +195,61 @@ func TestLauncherDeletedWorkingDirectory(t *testing.T) {
 		})
 	}
 }
+
+// TestLauncherNoPlatformPackage checks that, with no platform package
+// installed, hooks exit 0 silently and other commands explain the problem.
+func TestLauncherNoPlatformPackage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the launcher is POSIX sh")
+	}
+	launcher, err := os.ReadFile(filepath.Join("cli", "bin", "swarmia-cli"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	modules := filepath.Join(tmp, "repo", "node_modules")
+	write(t, filepath.Join(modules, "@swarmia", "cli", "bin", "swarmia-cli"), string(launcher))
+	symlink(t, "../@swarmia/cli/bin/swarmia-cli", filepath.Join(modules, ".bin", "swarmia-cli"))
+
+	for _, path := range []string{
+		filepath.Join(modules, "@swarmia", "cli", "bin", "swarmia-cli"),
+		filepath.Join(modules, ".bin", "swarmia-cli"),
+	} {
+		for _, shell := range []string{"", "dash", "bash", "ksh"} {
+			name := shell
+			if name == "" {
+				name = "shebang"
+			}
+			t.Run(name+" "+filepath.Base(filepath.Dir(path)), func(t *testing.T) {
+				run := func(args ...string) (string, int) {
+					args = append([]string{path}, args...)
+					if shell != "" {
+						if _, err := exec.LookPath(shell); err != nil {
+							t.Skipf("no %s", shell)
+						}
+						args = append([]string{shell}, args...)
+					}
+					cmd := exec.Command(args[0], args[1:]...)
+					cmd.Stdin = strings.NewReader("payload")
+					out, err := cmd.CombinedOutput()
+					if exit, ok := err.(*exec.ExitError); ok {
+						return string(out), exit.ExitCode()
+					} else if err != nil {
+						t.Fatal(err)
+					}
+					return string(out), 0
+				}
+
+				if out, code := run("log-hook", "--agent"); code != 0 || out != "" {
+					t.Errorf("log-hook: exit %d, output %q; want 0 and nothing", code, out)
+				}
+				if out, code := run("report"); code != 1 || !strings.Contains(out, "no platform package") {
+					t.Errorf("report: exit %d, want 1 and an explanation; output:\n%s", code, out)
+				}
+			})
+		}
+	}
+}
