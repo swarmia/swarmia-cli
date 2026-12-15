@@ -130,9 +130,11 @@ version:
 pnpm add -D @swarmia/cli      # or: npm install -D @swarmia/cli
 ```
 
-On systems without a binary package (Windows, or with optional dependencies
-omitted), the hooks do nothing, so they don't get in the way of teammates
-there.
+Where there's no binary package for the system (an unsupported architecture,
+or optional dependencies omitted), the hooks do nothing, so they don't get in
+the way of teammates there. This needs a POSIX shell to run the hooks: on
+native Windows, agents that run hooks in `cmd.exe` or PowerShell still report
+them as failing.
 
 Without npm, commit a launcher instead: `swarmia-cli install --launcher`
 (run with swarmia-cli installed as below) writes `.swarmia/swarmia-cli`, a
