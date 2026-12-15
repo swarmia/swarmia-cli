@@ -1237,3 +1237,38 @@ func TestListLeavesUndecodableNewerFormats(t *testing.T) {
 		t.Errorf("files = %v, want sess-1.json alone", left)
 	}
 }
+
+// Done runs while the run still holds the lock, also for a run that panics, and
+// not at all for one that doesn't get the lock.
+func TestProcessDoneRunsUnderTheLock(t *testing.T) {
+	state := t.TempDir()
+	opts := ProcessOptions{StateDir: state, LogPath: filepath.Join(state, "events.jsonl"), Now: time.Now()}
+	var got []error
+	opts.Done = func(err error) {
+		if _, lockErr := Process(ProcessOptions{StateDir: state}); !errors.Is(lockErr, ErrBusy) {
+			t.Errorf("the lock was free in Done: %v", lockErr)
+		}
+		got = append(got, err)
+	}
+	if _, err := Process(opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.AfterAttribute = func([]*Session) error { panic("boom") }
+	func() {
+		defer func() { recover() }()
+		Process(opts)
+	}()
+	if len(got) != 2 || got[0] != nil || !errors.Is(got[1], ErrPanicked) {
+		t.Errorf("Done got %v", got)
+	}
+
+	unlock, err := processLock(state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	opts.AfterAttribute = nil
+	if _, err := Process(opts); !errors.Is(err, ErrBusy) || len(got) != 2 {
+		t.Errorf("busy: err %v, Done got %v", err, got)
+	}
+}

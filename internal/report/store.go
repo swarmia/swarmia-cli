@@ -267,7 +267,13 @@ type ProcessOptions struct {
 	AfterAttribute func([]*Session) error
 	// Locked, if set, runs as soon as the run holds the lock.
 	Locked func()
+	// Done, if set, runs before the lock is released, with the run's error,
+	// or ErrPanicked while a panic unwinds.
+	Done func(error)
 }
+
+// ErrPanicked is what Done gets for a run that panics.
+var ErrPanicked = errors.New("swarmia-cli process run panicked")
 
 // ErrBusy means another Process run holds the lock.
 var ErrBusy = errors.New("another swarmia-cli process run is in progress")
@@ -283,16 +289,30 @@ type ProcessResult struct {
 // and empties the log, attributes sessions to commits, and prunes sessions
 // past retention. Only one run at a time proceeds (see Wait).
 func Process(opts ProcessOptions) (ProcessResult, error) {
-	var res ProcessResult
 	unlock, err := processLock(opts.StateDir, opts.Wait)
 	if err != nil {
-		return res, err
+		return ProcessResult{}, err
 	}
-	defer unlock()
+	returned := false
+	defer func() {
+		if !returned && opts.Done != nil {
+			opts.Done(ErrPanicked)
+		}
+		unlock()
+	}()
 	if opts.Locked != nil {
 		opts.Locked()
 	}
+	res, err := processLocked(opts)
+	returned = true
+	if opts.Done != nil {
+		opts.Done(err)
+	}
+	return res, err
+}
 
+func processLocked(opts ProcessOptions) (ProcessResult, error) {
+	var res ProcessResult
 	st := Store{Dir: filepath.Join(opts.StateDir, "sessions")}
 	sessions, newer, err := st.List()
 	if err != nil {

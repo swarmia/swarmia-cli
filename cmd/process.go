@@ -64,7 +64,16 @@ var processCmd = &cobra.Command{
 				}
 			}()
 		}
-		opts.Locked = func() { markRunStarted(opts.StateDir, opts.Now) }
+		// Stamped when the lock is taken: a start time from before the wait can be older than the
+		// previous run's outcome, which doctor would then show as this run's.
+		opts.Locked = func() { markRunStarted(opts.StateDir, time.Now()) }
+		opts.Done = func(err error) {
+			if err != nil {
+				touchStamp(opts.StateDir, runFailedStamp, time.Now())
+			} else {
+				touchStamp(opts.StateDir, runFinishedStamp, time.Now())
+			}
+		}
 		var delivered deliver.Outcome
 		if cfg, err := config.Load(configDir(repo.Root)); err == nil && cfg.Token != "" {
 			opts.AfterAttribute = func(sessions []*report.Session) error {
@@ -139,11 +148,24 @@ func processOptions(logFlag string, byAuthor, wait bool) (report.ProcessOptions,
 const backgroundLogSize = 8 << 20
 
 // runStartedStamp is touched in the state directory whenever a process run
-// takes the lock; log-hook paces the runs it starts by it.
-const runStartedStamp = "run-started"
+// takes the lock; log-hook paces the runs it starts by it. A process run
+// touches runFinishedStamp when it folds and attributes without an error,
+// and runFailedStamp when it doesn't, for doctor. A background run's delivery
+// errors don't count: they're in delivery.json.
+const (
+	runStartedStamp  = "run-started"
+	runFinishedStamp = "run-finished"
+	runFailedStamp   = "run-failed"
+)
 
 func markRunStarted(stateDir string, now time.Time) {
-	path := filepath.Join(stateDir, runStartedStamp)
+	touchStamp(stateDir, runStartedStamp, now)
+}
+
+// touchStamp sets the modification time of the file name in stateDir to now,
+// creating it if needed.
+func touchStamp(stateDir, name string, now time.Time) {
+	path := filepath.Join(stateDir, name)
 	// No O_TRUNC: only the time matters, and the file may not be ours.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
