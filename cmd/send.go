@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -14,6 +15,7 @@ import (
 var (
 	sendFile   string
 	sendDryRun bool
+	sendAll    bool
 )
 
 var sendCmd = &cobra.Command{
@@ -22,7 +24,9 @@ var sendCmd = &cobra.Command{
 	Long: "send brings the session store up to date (as `process` does) and delivers every\n" +
 		"session whose payload changed since it was last delivered, ignoring the usual\n" +
 		"throttling and any backoff after failures. What is sent for each session is\n" +
-		"exactly what `report --json` prints.\n\n" +
+		"exactly what `report --json` prints. With --all it sends every session stored\n" +
+		"for this repository (or this directory, outside one) again, changed or not.\n" +
+		"That is rarely needed; Swarmia support may ask you to run it.\n\n" +
 		"It needs a token (see `swarmia-cli config`). Background runs deliver on their\n" +
 		"own, so this is for trying things out or catching up.",
 	Args: cobra.NoArgs,
@@ -46,12 +50,21 @@ var sendCmd = &cobra.Command{
 		var outcome deliver.Outcome
 		var pending int
 		opts.AfterAttribute = func(sessions []*report.Session) error {
+			dopts := deliveryOptions(cfg, opts, true)
+			dopts.All = sendAll
 			if sendDryRun {
-				pending = deliver.Pending(sessions, deliveryOptions(cfg, opts, true))
+				pending = deliver.Pending(sessions, dopts)
 				return nil
 			}
-			outcome, err = deliver.Deliver(sessions, deliveryOptions(cfg, opts, true))
+			outcome, err = deliver.Deliver(sessions, dopts)
 			logDeliveryError(err)
+			if err != nil && outcome.Sent > 0 {
+				err = fmt.Errorf("sent %d session(s) to %s, then: %w", outcome.Sent, cfg.Endpoint, err)
+			}
+			if err != nil && sendAll && !errors.Is(err, deliver.ErrUpgradeRequired) {
+				// Unchanged sessions that didn't go out aren't sent by background runs.
+				err = fmt.Errorf("%w; run `send --all` again to send the rest", err)
+			}
 			return err
 		}
 		if _, err := report.Process(opts); err != nil {
@@ -69,6 +82,9 @@ var sendCmd = &cobra.Command{
 		if w := upgradeWarning(opts.StateDir); w != "" {
 			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", w)
 		}
+		if sendAll && outcome.Unanswered > 0 {
+			return fmt.Errorf("Swarmia didn't confirm %d session(s); run `send --all` again to send them", outcome.Unanswered)
+		}
 		return nil
 	},
 }
@@ -76,5 +92,6 @@ var sendCmd = &cobra.Command{
 func init() {
 	sendCmd.Flags().StringVar(&sendFile, "file", "", "path to the JSONL log file (overrides $SWARMIA_LOG_FILE and the default)")
 	sendCmd.Flags().BoolVar(&sendDryRun, "dry-run", false, "only report how many sessions would be sent")
+	sendCmd.Flags().BoolVar(&sendAll, "all", false, "send every session stored for this repository or directory again, even unchanged ones")
 	rootCmd.AddCommand(sendCmd)
 }

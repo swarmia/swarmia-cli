@@ -7,8 +7,9 @@
 // Each session is sent as its complete current payload; the server keeps the
 // latest version per session. A session is sent again only when its payload
 // changes (more activity, a commit pushed), at most every MinResendInterval
-// unless it has just ended. Failures back off; nothing is lost, since the
-// sessions stay in the local store until retention.
+// unless it has just ended, or when `send --all` asks for every session.
+// Failures back off; nothing is lost, since the sessions stay in the local
+// store until retention.
 //
 // The server can also ask this CLI version to upgrade: with a notice in a
 // 2xx reply (it's deprecated, still accepted), or by refusing it with 426
@@ -108,12 +109,18 @@ type Options struct {
 	Now        time.Time
 	// Force ignores MinResendInterval and any backoff (manual `send`).
 	Force bool
+	// All sends every session, even one unchanged since it was last sent or
+	// rejected (`send --all`).
+	All bool
 }
 
 // Outcome summarizes a Deliver call.
 type Outcome struct {
 	Sent, Accepted, Rejected int
-	Skipped                  string // why nothing was attempted, if so
+	// Unanswered counts sessions the server left out of its results. They
+	// keep their old Delivery, so an unchanged one isn't sent again.
+	Unanswered int
+	Skipped    string // why nothing was attempted, if so
 }
 
 // state is the backoff bookkeeping kept across runs.
@@ -187,6 +194,10 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 	if err != nil {
 		return out, err
 	}
+	if opts.All {
+		// The least recently sent go first, so rerunning a failed `send --all` sends what it missed.
+		slices.SortStableFunc(due, func(a, b pending) int { return a.sentAt().Compare(b.sentAt()) })
+	}
 
 	client := opts.Client
 	if client == nil {
@@ -222,6 +233,7 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 				continue // retry the same sessions in smaller batches
 			}
 			results, err = []Result{{SessionID: batch[0].session.ID, Status: "rejected", Error: "payload too large"}}, nil
+			limit = maxBatchSessions // the 413 may have been this session alone
 		} else if err == nil {
 			var u *Upgrade
 			if notice != nil {
@@ -242,7 +254,8 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 		for _, p := range batch {
 			r, ok := byID[p.session.ID]
 			if !ok {
-				continue // the server didn't answer for it; retry next time
+				out.Unanswered++
+				continue
 			}
 			d := &report.Delivery{Hash: p.hash, SentAt: opts.Now}
 			if r.Status == "accepted" {
@@ -275,8 +288,16 @@ type pending struct {
 	size    int
 }
 
+func (p pending) sentAt() time.Time {
+	if p.session.Delivery == nil {
+		return time.Time{}
+	}
+	return p.session.Delivery.SentAt
+}
+
 // dueSessions picks the sessions to send: new ones, and changed ones that have
-// ended or weren't sent within MinResendInterval (any changed one when forced).
+// ended or weren't sent within MinResendInterval (any changed one when forced,
+// every one with All).
 func dueSessions(sessions []*report.Session, opts Options) ([]pending, error) {
 	var due []pending
 	for _, s := range sessions {
@@ -301,7 +322,7 @@ func dueSessions(sessions []*report.Session, opts Options) ([]pending, error) {
 			return nil, err
 		}
 		hash := hashOf(data)
-		if s.Delivery != nil {
+		if s.Delivery != nil && !opts.All {
 			if s.Delivery.Hash == hash {
 				continue // unchanged since last delivered
 			}

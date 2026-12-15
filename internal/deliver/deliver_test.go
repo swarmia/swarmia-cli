@@ -117,14 +117,14 @@ func TestSessionOutsideRepositoriesIsNotSent(t *testing.T) {
 }
 
 // A partial session would replace the whole session on the server, so it
-// isn't sent, not even by send.
+// isn't sent, not even by send or send --all.
 func TestPartialSessionIsNotSent(t *testing.T) {
 	for _, force := range []bool{false, true} {
 		srv := newServer(t)
 		s := sess("a", true)
 		s.Partial = true
 		o := srv.opts(t, now)
-		o.Force = force
+		o.Force, o.All = force, force
 		out, err := Deliver([]*report.Session{s}, o)
 		if err != nil || out.Sent != 0 || len(srv.sessionsSent()) != 0 {
 			t.Errorf("force=%v: out=%+v err=%v sent=%v", force, out, err, srv.sessionsSent())
@@ -198,7 +198,9 @@ func TestMissingResultIsRetried(t *testing.T) {
 	srv.reply = func(req Request, w http.ResponseWriter) { w.Write([]byte(`{"results":[]}`)) }
 	a := sess("a", true)
 	o := srv.opts(t, now)
-	Deliver([]*report.Session{a}, o)
+	if out, _ := Deliver([]*report.Session{a}, o); out.Unanswered != 1 {
+		t.Errorf("out=%+v, want 1 unanswered", out)
+	}
 	if a.Delivery != nil {
 		t.Fatalf("marked delivered without a result: %+v", a.Delivery)
 	}
@@ -234,6 +236,42 @@ func TestServerErrorsBackOff(t *testing.T) {
 	}
 	if st := loadState(o.StateDir); st.Failures != 0 {
 		t.Errorf("backoff not reset: %+v", st)
+	}
+}
+
+// A send --all that fails partway sends what it missed first when rerun.
+func TestAllRerunSendsLeastRecentlySentFirst(t *testing.T) {
+	srv := newServer(t)
+	var sessions []*report.Session
+	for i := range 30 {
+		sessions = append(sessions, sess(fmt.Sprint("s", i), true))
+	}
+	o := srv.opts(t, now)
+	Deliver(sessions, o) // batches of 25 and 5
+
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		if len(srv.requests) > 3 {
+			http.Error(w, "boom", http.StatusServiceUnavailable)
+			return
+		}
+		acceptAll(req, w)
+	}
+	o.Force, o.All, o.Now = true, true, now.Add(time.Minute)
+	if out, err := Deliver(sessions, o); err == nil || out.Sent != 25 {
+		t.Fatalf("first send --all: out=%+v err=%v", out, err)
+	}
+
+	srv.reply = nil
+	o.Now = now.Add(2 * time.Minute)
+	if _, err := Deliver(sessions, o); err != nil {
+		t.Fatal(err)
+	}
+	var first []string
+	for _, p := range srv.requests[4].Sessions[:5] {
+		first = append(first, p.SessionID)
+	}
+	if got := strings.Join(first, ","); got != "s25,s26,s27,s28,s29" {
+		t.Errorf("rerun started with %s, want the sessions the failed run missed", got)
 	}
 }
 
@@ -290,6 +328,32 @@ func TestTooLargeSplitsBatches(t *testing.T) {
 	}
 }
 
+// A session too large by itself doesn't shrink the batches after it.
+func TestTooLargeSessionDoesNotShrinkLaterBatches(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		for _, p := range req.Sessions {
+			if p.SessionID == "huge" || len(req.Sessions) > 3 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+		acceptAll(req, w)
+	}
+	sessions := []*report.Session{sess("huge", true)}
+	for i := range 6 {
+		sessions = append(sessions, sess(fmt.Sprint("s", i), true))
+	}
+	out, err := Deliver(sessions, srv.opts(t, now))
+	if err != nil || out.Accepted != 6 || out.Rejected != 1 {
+		t.Fatalf("out=%+v err=%v", out, err)
+	}
+	// 7 and 3 sessions (413), huge alone (413), 6 sessions (413), then 3 and 3.
+	if len(srv.requests) != 6 {
+		t.Errorf("%d requests, want 6", len(srv.requests))
+	}
+}
+
 func TestForceIgnoresBackoffAndThrottle(t *testing.T) {
 	srv := newServer(t)
 	a := sess("a", false)
@@ -300,6 +364,50 @@ func TestForceIgnoresBackoffAndThrottle(t *testing.T) {
 	o.Force, o.Now = true, now.Add(time.Second)
 	if out, err := Deliver([]*report.Session{a}, o); err != nil || out.Accepted != 1 {
 		t.Errorf("forced send: %+v %v", out, err)
+	}
+}
+
+func TestAllResendsUnchangedSessionsOnce(t *testing.T) {
+	srv := newServer(t)
+	srv.reply = func(req Request, w http.ResponseWriter) {
+		var resp Response
+		for _, p := range req.Sessions {
+			r := Result{SessionID: p.SessionID, Status: "accepted"}
+			if p.SessionID == "bad" {
+				r = Result{SessionID: p.SessionID, Status: "rejected", Error: "no such repository"}
+			}
+			resp.Results = append(resp.Results, r)
+		}
+		json.NewEncoder(w).Encode(resp)
+	}
+	sessions := []*report.Session{sess("a", true), sess("bad", true), sess("b", false)}
+	o := srv.opts(t, now)
+	if out, err := Deliver(sessions, o); err != nil || out.Sent != 3 {
+		t.Fatalf("first run: out=%+v err=%v", out, err)
+	}
+
+	srv.reply = nil // the server now accepts what it rejected
+	all := o
+	all.Force, all.All, all.Now = true, true, now.Add(time.Second)
+	if n := Pending(sessions, all); n != 3 {
+		t.Errorf("Pending = %d, want 3", n)
+	}
+	if out, err := Deliver(sessions, all); err != nil || out.Accepted != 3 {
+		t.Fatalf("send --all: out=%+v err=%v", out, err)
+	}
+	if got := srv.sessionsSent(); strings.Join(got, ",") != "a,bad,b,a,bad,b" {
+		t.Errorf("sent = %v, want every session twice", got)
+	}
+	for _, s := range sessions {
+		if s.Delivery == nil || s.Delivery.Rejected != "" || !s.Delivery.SentAt.Equal(all.Now) {
+			t.Errorf("%s: delivery = %+v", s.ID, s.Delivery)
+		}
+	}
+
+	// The next normal run finds nothing changed.
+	o.Now = now.Add(MinResendInterval + time.Minute)
+	if out, err := Deliver(sessions, o); err != nil || out.Sent != 0 {
+		t.Errorf("resent after send --all: out=%+v err=%v", out, err)
 	}
 }
 

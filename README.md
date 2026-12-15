@@ -291,7 +291,9 @@ swarmia-cli config
 
 From then on, sessions are sent in the background when they end, and again
 when they change (for instance when you push a commit). `swarmia-cli send`
-sends right away; `send --dry-run` shows how many would go.
+sends right away; `send --dry-run` shows how many would go. `send --all`
+sends every session stored for the repository again, even ones that haven't
+changed. You don't normally need it, but Swarmia support may ask you to run it.
 
 ### Commands
 
@@ -300,7 +302,7 @@ sends right away; `send --dry-run` shows how many would go.
 | `install` | add hooks to the coding agents in a repository (`--trust`: trust them in Codex; `--launcher`: write a launcher to commit) |
 | `report` | show recent sessions and the committed lines they produced |
 | `config` | show the effective configuration and where it comes from; warn about untrusted Codex hooks |
-| `send` | send changed sessions to Swarmia now |
+| `send` | send changed sessions to Swarmia now (`--all`: every stored session; `--dry-run`: only count them) |
 | `process` | fold the event log and attribute sessions (runs automatically) |
 | `state-dir` | print where this repository's local state lives |
 | `log-hook` | the hook itself; agents call it |
@@ -313,6 +315,11 @@ sends right away; `send --dry-run` shows how many would go.
 Ensure your firewall allows outbound connections to the backend endpoint
 (default: `https://hook.swarmia.com/cli`, TCP `hook.swarmia.com:443`). Run
 `swarmia-cli config` to check your configured endpoint.
+
+Sessions that were sent with a wrong token aren't sent again on their own.
+After fixing the token, run `swarmia-cli send --all` in each repository where
+you started agents with the wrong one. Sessions started outside a repository
+are stored by directory, so run it in those directories too.
 
 ### Where do I see what failed?
 
@@ -454,7 +461,8 @@ Not yet covered: code moved to another file (renames).
 Each changed session's full payload — exactly `report --json` — goes in a
 gzipped `POST <endpoint>/sessions` with the token as a bearer token; the
 server keeps the latest version per session. Sessions are resent when their
-payload changes, at most every 15 minutes while still running. The endpoint
+payload changes, at most every 15 minutes while still running; `send --all`
+resends every stored session at once. The endpoint
 answers per session (`accepted` = queued, or `rejected` with a reason that
 `report` shows); failures back off exponentially, honouring `Retry-After`, and
 for six hours on an unusable token. Swarmia can also ask a version to
