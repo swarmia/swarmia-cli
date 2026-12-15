@@ -137,6 +137,14 @@ type hookChanges struct {
 	updated int
 	named   int
 	removed int
+	guarded int // bare $PATH hooks guarded rather than updated
+	// pathHooks: some hook runs swarmia-cli from $PATH; mixedHooks: others
+	// run it another way.
+	pathHooks, mixedHooks bool
+}
+
+func (c hookChanges) changed() bool {
+	return c.added > 0 || c.updated > 0 || c.guarded > 0 || c.named > 0 || c.removed > 0
 }
 
 // hookStatusMessage names swarmia-cli's hooks: Codex lists hooks by it in
@@ -174,6 +182,8 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 	fmt.Fprintf(out, "swarmia-cli: %s (%s)\n", ref, ref.source)
 
 	detected := 0
+	var pathHooks bool
+	var mixedHooks []string
 	for _, ag := range supportedAgents {
 		path, err := ag.HooksFile(repoDir, scope)
 		if noScope := (*agent.NoScopeError)(nil); errors.As(err, &noScope) {
@@ -189,7 +199,7 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 			continue
 		}
 		detected++
-		res, err := installHooks(path, ag.hookCommand(ref, scope), ag.legacyHookCommand(ref, scope), ag.hooks, opts.dryRun)
+		res, err := installHooks(path, ag.hookCommand(ref, scope), ag.hookRewrites(ref, scope), ag.hooks, opts.dryRun)
 		if err != nil {
 			return fmt.Errorf("%s: %w", ag.Title, err)
 		}
@@ -198,7 +208,11 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 			fmt.Fprintf(out, "Warning: %s already runs swarmia-cli log-hook for this project; with both, every event is logged twice. Remove the hooks from one of them.\n",
 				displayPath(repoDir, dup))
 		}
-		if res.added == 0 && res.updated == 0 && res.named == 0 && res.removed == 0 {
+		pathHooks = pathHooks || res.pathHooks
+		if res.mixedHooks {
+			mixedHooks = append(mixedHooks, rel)
+		}
+		if !res.changed() {
 			fmt.Fprintf(out, "%s (%s): already configured\n", ag.Title, rel)
 		} else {
 			verb := "added"
@@ -208,6 +222,9 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 			msg := fmt.Sprintf("%s %d hook(s)", verb, res.added)
 			if res.updated > 0 {
 				msg += fmt.Sprintf(", updated %d hook(s) to the current command", res.updated)
+			}
+			if res.guarded > 0 {
+				msg += fmt.Sprintf(", guarded %d hook(s) that run swarmia-cli from $PATH", res.guarded)
 			}
 			if res.named > 0 {
 				msg += fmt.Sprintf(", named %d hook(s)", res.named)
@@ -224,6 +241,14 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 
 	if detected == 0 {
 		fmt.Fprintln(out, "No supported coding agents detected in this repo. Nothing to do.")
+	}
+	for _, rel := range mixedHooks {
+		fmt.Fprintf(out, "Warning: %s runs swarmia-cli from $PATH for some events and another way for others, so where only one works, those events aren't logged.\n"+
+			"  Remove its swarmia-cli hooks and run install again.\n", rel)
+	}
+	if pathHooks && scope == agent.ScopeProject {
+		fmt.Fprintln(out, "Warning: project hooks run swarmia-cli from $PATH, so they do nothing for teammates who don't have it there.\n"+
+			"  To run one version for everyone, commit a launcher (--launcher) or add @swarmia/cli as an npm devDependency.")
 	}
 	return nil
 }
@@ -254,16 +279,36 @@ func (ag agentConfig) hookCommand(ref binaryRef, scope agent.Scope) string {
 	if ref.rel != "" {
 		return ag.inRepo(ref.rel, args)
 	}
+	if ref.onPath() {
+		return onPathCommand(ref.cmd, args)
+	}
 	return ref.cmd + " " + args
 }
 
-// legacyHookCommand is the command an earlier version wrote where hookCommand
-// now writes another, or "" if there's none.
-func (ag agentConfig) legacyHookCommand(ref binaryRef, scope agent.Scope) string {
-	if ref.rel == "" || ag.legacyInRepo == nil {
-		return ""
+// onPathCommand runs name, found on $PATH, with args, and does nothing,
+// quietly, for someone who doesn't have it there.
+func onPathCommand(name, args string) string {
+	return "command -v " + name + " >/dev/null 2>&1 || exit 0; exec " + name + " " + args
+}
+
+// hookRewrites maps old hook commands to what install rewrites them to. $PATH
+// hooks move to the repository's own swarmia-cli if there is one.
+func (ag agentConfig) hookRewrites(ref binaryRef, scope agent.Scope) map[string]string {
+	args := ag.hookArgs(scope)
+	command := ag.hookCommand(ref, scope)
+	bare := binaryName + " " + args
+	switch {
+	case ref.onPath():
+		return map[string]string{ref.cmd + " " + args: command}
+	case ref.rel != "":
+		out := map[string]string{bare: command, onPathCommand(binaryName, args): command}
+		if ag.legacyInRepo != nil {
+			out[ag.legacyInRepo(ref.rel, args)] = command
+		}
+		return out
+	default:
+		return map[string]string{bare: onPathCommand(binaryName, args)}
 	}
-	return ag.legacyInRepo(ref.rel, ag.hookArgs(scope))
 }
 
 func (ag agentConfig) hookArgs(scope agent.Scope) string {
@@ -282,6 +327,11 @@ func (r binaryRef) String() string {
 		return "<repo>/" + r.rel
 	}
 	return r.cmd
+}
+
+// onPath reports whether hooks find swarmia-cli by name on $PATH.
+func (r binaryRef) onPath() bool {
+	return r.rel == "" && r.cmd == binaryName
 }
 
 // detectBinaryRef decides how project hooks should invoke swarmia-cli, in
@@ -477,17 +527,21 @@ var claudeHookSpecs = []hookSpec{
 }
 
 // installHooks adds log-hook, run by command, to an agent's settings file for
-// each spec, rewrites hooks running legacy (if not "") to command, and removes
+// each spec, rewrites hooks as rewrites maps them, and removes
 // obsolete swarmia-cli hooks. The file is only written when something changed,
 // and never in a dry run.
-func installHooks(path, command, legacy string, specs []hookSpec, dryRun bool) (hookChanges, error) {
+func installHooks(path, command string, rewrites map[string]string, specs []hookSpec, dryRun bool) (hookChanges, error) {
 	doc, layout, err := readJSONDocument(path)
 	if err != nil {
 		return hookChanges{}, err
 	}
 	res := hookChanges{removed: removeObsoleteHooks(doc)}
-	if legacy != "" {
-		res.updated = replaceHookCommand(doc, legacy, command)
+	for from, to := range rewrites {
+		if n := replaceHookCommand(doc, from, to); to == command {
+			res.updated += n
+		} else {
+			res.guarded += n
+		}
 	}
 	for _, s := range specs {
 		if ensureHook(doc, s, command) {
@@ -495,7 +549,15 @@ func installHooks(path, command, legacy string, specs []hookSpec, dryRun bool) (
 		}
 	}
 	res.named = nameHooks(doc)
-	if (res.added > 0 || res.updated > 0 || res.named > 0 || res.removed > 0) && !dryRun {
+	for _, cmd := range allLogHookCommandsIn(doc) {
+		if runsFromPath(cmd) {
+			res.pathHooks = true
+		} else {
+			res.mixedHooks = true
+		}
+	}
+	res.mixedHooks = res.mixedHooks && res.pathHooks
+	if res.changed() && !dryRun {
 		if err := writeJSONObject(path, doc, layout, newKeyOrder(specs)); err != nil {
 			return hookChanges{}, err
 		}

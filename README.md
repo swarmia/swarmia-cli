@@ -36,8 +36,8 @@ coding agent ──hooks──▶ swarmia-cli log-hook ──▶ local event log
 3. **Deliver.** If a Swarmia token is configured, changed sessions are sent:
    your git email, line ranges in *pushed* commits, prompts and the agent's
    final replies (redacted, replies stripped of code), tool names, commands
-   (stripped of code) and the names of skills the agent loaded, and token
-   usage.
+   (stripped of code) and the names of skills the agent loaded, token
+   usage, and the app the agent runs in (e.g. Orca, herdr).
 
 `swarmia-cli report` shows all of this locally, at any time.
 
@@ -76,7 +76,7 @@ as a budget:
 
 | Hook | Typical cost |
 |---|---|
-| Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file and a read of `.git/HEAD`, with no `git` process |
+| Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file, a read of `.git/HEAD` and of a few environment variables, with no `git` process |
 | Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side |
 | Session end, and a turn end at most every 15 minutes | starts the background run and returns immediately |
 
@@ -87,6 +87,9 @@ as a budget:
   failure can't block or derail a tool call. A failure is written to the
   state directory's `errors.log` instead; the hook only opens that file when
   something failed.
+- A user-scope hook first reads the project's hook settings, to stand down if
+  the project runs swarmia-cli itself. If those run it from `$PATH`, it also
+  looks it up there once: ~10–30 µs.
 - Concurrent hooks are serialized with file locks; nothing is written into your
   repository, git config or git hooks.
 - Delivery failures back off and retry; nothing is lost while the network or
@@ -175,7 +178,8 @@ mise use github:swarmia/swarmia-cli@0.3.3  # pinned in the repository's mise.tom
 ```
 
 Project hooks then find `swarmia-cli` on `$PATH`, so every developer needs
-mise activated in the shell they start their coding agent from.
+mise activated in the shell they start their coding agent from; for anyone
+without it, the hooks do nothing.
 
 macOS and Linux are supported, on arm64 and x64. To build from source:
 `git clone https://github.com/swarmia/swarmia-cli && cd swarmia-cli && make
@@ -211,7 +215,9 @@ Things to know:
   (`.swarmia/swarmia-cli`), the npm devDependency's launcher
   (`node_modules/@swarmia/cli/bin/swarmia-cli`), or one on `$PATH`. Until the
   repository's one exists — in a fresh clone or worktree, before `make build`
-  or `pnpm install` — the hooks quietly do nothing.
+  or `pnpm install` — the hooks quietly do nothing. So do hooks that find it
+  on `$PATH`, for teammates who don't have it there; `install` warns about
+  those.
 - **`local`** and **`user`** hooks point at the binary that ran `install`, by
   absolute path — rebuilding it updates them. Installed by a package manager
   that keeps each version in its own directory, they point at its link to the
@@ -242,7 +248,8 @@ Then activate them:
   reads a project's `.codex/` only once you've trusted the project folder,
   which it asks about the first time. `swarmia-cli config` warns about hooks
   Codex won't run. Changing a hook's command (say, reinstalling with another
-  binary) needs trusting again.
+  binary, or an `install` that reports updated hooks) needs trusting again:
+  for project hooks, by everyone; until then, Codex skips them silently.
 
 ### 3. See what it captured
 
@@ -290,7 +297,9 @@ swarmia-cli config
 
 From then on, sessions are sent in the background when they end, and again
 when they change (for instance when you push a commit). `swarmia-cli send`
-sends right away; `send --dry-run` shows how many would go.
+sends right away; `send --dry-run` shows how many would go. `send --all`
+sends every session stored for the repository again, even ones that haven't
+changed. You don't normally need it, but Swarmia support may ask you to run it.
 
 ### Commands
 
@@ -299,7 +308,7 @@ sends right away; `send --dry-run` shows how many would go.
 | `install` | add hooks to the coding agents in a repository (`--trust`: trust them in Codex; `--launcher`: write a launcher to commit) |
 | `report` | show recent sessions and the committed lines they produced |
 | `config` | show the effective configuration and where it comes from; warn about untrusted Codex hooks |
-| `send` | send changed sessions to Swarmia now |
+| `send` | send changed sessions to Swarmia now (`--all`: every stored session; `--dry-run`: only count them) |
 | `process` | fold the event log and attribute sessions (runs automatically) |
 | `state-dir` | print where this repository's local state lives |
 | `log-hook` | the hook itself; agents call it |
@@ -312,6 +321,11 @@ sends right away; `send --dry-run` shows how many would go.
 Ensure your firewall allows outbound connections to the backend endpoint
 (default: `https://hook.swarmia.com/cli`, TCP `hook.swarmia.com:443`). Run
 `swarmia-cli config` to check your configured endpoint.
+
+Sessions that were sent with a wrong token aren't sent again on their own.
+After fixing the token, run `swarmia-cli send --all` in each repository where
+you started agents with the wrong one. Sessions started outside a repository
+are stored by directory, so run it in those directories too.
 
 ### Where do I see what failed?
 
@@ -453,7 +467,8 @@ Not yet covered: code moved to another file (renames).
 Each changed session's full payload — exactly `report --json` — goes in a
 gzipped `POST <endpoint>/sessions` with the token as a bearer token; the
 server keeps the latest version per session. Sessions are resent when their
-payload changes, at most every 15 minutes while still running. The endpoint
+payload changes, at most every 15 minutes while still running; `send --all`
+resends every stored session at once. The endpoint
 answers per session (`accepted` = queued, or `rejected` with a reason that
 `report` shows); failures back off exponentially, honouring `Retry-After`, and
 for six hours on an unusable token. Swarmia can also ask a version to
