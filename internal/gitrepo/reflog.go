@@ -17,25 +17,28 @@ import (
 // rebase start/finish — don't match.
 var createdHere = regexp.MustCompile(`^(commit( \((initial|amend|merge)\))?|(rebase|pull --rebase)( -i| --interactive)? \((pick|reword|edit|squash|fixup)\)|cherry-pick|revert|am):`)
 
-// LocallyCreatedCommits returns the commits created on this machine since the
-// given time, according to the HEAD reflogs of every worktree of the
-// repository. Reflogs expire (90 days by default) and are local to a clone, so
-// this complements rather than replaces other ways of finding one's commits.
-// Reftable repositories, whose reflogs aren't plain files, yield an empty set.
-func (r Repo) LocallyCreatedCommits(since time.Time) (map[string]bool, error) {
-	logs := []string{filepath.Join(r.CommonDir, "logs", "HEAD")}
-	wts, _ := filepath.Glob(filepath.Join(r.CommonDir, "worktrees", "*", "logs", "HEAD"))
-	logs = append(logs, wts...)
+// CommitsCreatedByWorktree returns the commits created on this machine since
+// the given time, by the worktree whose HEAD reflog shows it was created there,
+// keyed by the worktree's git directory as WorktreeKey gives it. A commit
+// rebased or cherry-picked into another worktree is created in both. Reflogs
+// expire (90 days by default) and are local to a clone, so this complements
+// rather than replaces other ways of finding one's commits. Reftable
+// repositories, whose reflogs aren't plain files, yield an empty set.
+func (r Repo) CommitsCreatedByWorktree(since time.Time) (map[string]map[string]bool, error) {
+	dirs := []string{r.CommonDir}
+	wts, _ := filepath.Glob(filepath.Join(r.CommonDir, "worktrees", "*"))
+	dirs = append(dirs, wts...)
 
-	created := map[string]bool{}
-	for _, path := range logs {
-		f, err := os.Open(path)
+	byWorktree := map[string]map[string]bool{}
+	for _, dir := range dirs {
+		f, err := os.Open(filepath.Join(dir, "logs", "HEAD"))
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return created, err
+			return byWorktree, err
 		}
+		created := map[string]bool{}
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 		for sc.Scan() {
@@ -44,8 +47,20 @@ func (r Repo) LocallyCreatedCommits(since time.Time) (map[string]bool, error) {
 			}
 		}
 		f.Close()
+		byWorktree[worktreeKey(dir)] = created
 	}
-	return created, nil
+	return byWorktree, nil
+}
+
+// WorktreeKey identifies the worktree in CommitsCreatedByWorktree's result.
+func (r Repo) WorktreeKey() string { return worktreeKey(r.GitDir) }
+
+// worktreeKey spells a git directory the same way however it was reached.
+func worktreeKey(dir string) string {
+	if c, err := Canonical(dir); err == nil {
+		return c
+	}
+	return filepath.Clean(dir)
 }
 
 // parseReflogLine splits "<old> <new> <name> <<email>> <unix time> <tz>\t<msg>".
