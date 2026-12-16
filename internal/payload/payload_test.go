@@ -111,6 +111,21 @@ func TestBuildMasksLocalPaths(t *testing.T) {
 	}
 }
 
+func TestReplaceWord(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"dev", "U"},
+		{"cat /run/devstack/grants.json", "cat /run/devstack/grants.json"},
+		{"/tmp/claude-1000/-home-dev-src/x", "/tmp/claude-1000/-home-U-src/x"},
+		{"dev@example.com, ~dev, dev_x", "U@example.com, ~U, U_x"},
+		{"devdev dev2 xdev ädev dev", "devdev dev2 xdev ädev U"},
+		{"undevelop", "undevelop"},
+	} {
+		if got := replaceWord(c.in, "dev", "U"); got != c.want {
+			t.Errorf("replaceWord(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
 // The user name is masked after redaction: masked first, it would split a
 // secret that happens to contain it into pieces no detector recognizes.
 func TestBuildRedactsSecretsContainingTheUserName(t *testing.T) {

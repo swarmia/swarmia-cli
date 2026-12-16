@@ -267,8 +267,8 @@ type mask struct {
 
 // masks hides each worktree root of the session — as <repo:slug> if it can
 // be identified, else <repo> — then the project directory as <project>, the
-// home directory as ~ and the user name (e.g. inside tool-generated temp
-// paths) as <user>.
+// home directory as ~ and the user name as <user> where it is a word of its
+// own (e.g. in tool-generated temp paths), not part of one (/run/devstack).
 func (ctx Context) masks(roots []string, slugOf func(root string) string) masks {
 	var m masks
 	for _, root := range roots {
@@ -312,7 +312,7 @@ func (m masks) around(s string, redact func(string) string) string {
 	}
 	for i, r := range m {
 		if !r.dir {
-			s = strings.ReplaceAll(s, r.from, placeholder(i))
+			s = replaceWord(s, r.from, placeholder(i))
 		}
 	}
 	for i, r := range m {
@@ -341,6 +341,33 @@ func replaceDir(s, dir, to string) string {
 		}
 		s = s[end:]
 	}
+}
+
+// replaceWord replaces word in s where it isn't part of a longer word: not
+// next to a letter or digit.
+func replaceWord(s, word, to string) string {
+	var b strings.Builder
+	start := 0 // s[:start] is written
+	for from := 0; ; {
+		i := strings.Index(s[from:], word)
+		if i < 0 {
+			b.WriteString(s[start:])
+			return b.String()
+		}
+		i += from
+		end := i + len(word)
+		if (i == 0 || !isWordByte(s[i-1])) && (end == len(s) || !isWordByte(s[end])) {
+			b.WriteString(s[start:i])
+			b.WriteString(to)
+			start = end
+		}
+		from = i + 1
+	}
+}
+
+// isWordByte is a letter or digit, counting any byte of a non-ASCII character.
+func isWordByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
 }
 
 func continuesName(rest string) bool {
