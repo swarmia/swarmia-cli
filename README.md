@@ -402,8 +402,9 @@ It holds `events.jsonl`, `sessions/` (one JSON record per session),
 `snapshots/` (for shell commands), `errors.log` (what failed; see
 Troubleshooting) and `repo.json` (which repository it is).
 Around a shell command, `log-hook` copies the text files that differ from
-`HEAD`, up to 1 MB each, to `snapshots/`. The background run deletes the
-copies nothing needs any more once they're 10 minutes old.
+`HEAD`, up to 1 MB each, to `snapshots/`. Each background run deletes the
+copies over 10 minutes old that nothing needs any more, so those of a
+repository's last session stay until an agent works there again.
 Files are owner-only (`0600`). A session file that can't be parsed is renamed
 to `<session>.corrupt`, which keeps the file's contents for 30 days. Override
 the base with `$SWARMIA_STATE_DIR`; `swarmia-cli state-dir` prints it.

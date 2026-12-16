@@ -48,8 +48,8 @@ type Record struct {
 	Changes []FileChange `json:"changes,omitempty"`
 	// Snapshot, on a shell command's records, says why its changes weren't
 	// looked for: SnapshotReadOnly, or SnapshotOverBudget / SnapshotFailed /
-	// SnapshotGitOperation when they went unrecorded (in some worktree, if
-	// it was snapshotted in several). Older binaries ignore it, losing only that.
+	// SnapshotGitOperation when they went unrecorded, all of them or those in
+	// some worktree or file. Older binaries ignore it, losing only that.
 	Snapshot string `json:"snapshot,omitempty"`
 	// Snapshotted, on a shell command's records, lists the worktree roots it
 	// was snapshotted in (see snapshot.Scope): its changes anywhere else went

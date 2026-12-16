@@ -487,6 +487,27 @@ func TestLogHookSkipsReadOnlyShellCommands(t *testing.T) {
 	}
 }
 
+// A full disk keeps the event from being logged, but the background run, which
+// frees space, must start all the same.
+func TestLogHookStartsBackgroundProcessWhenLoggingFails(t *testing.T) {
+	t.Setenv("CLAUDE_PROJECT_DIR", initRepo(t))
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	if err := os.Mkdir(path, 0o700); err != nil { // can't be written as a file
+		t.Fatal(err)
+	}
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	started := 0
+	start := startBackgroundProcess
+	startBackgroundProcess = func(string, bool) { started++ }
+	t.Cleanup(func() { startBackgroundProcess = start })
+	if err := runLogHook(strings.NewReader(`{"hook_event_name":"SessionEnd","session_id":"s"}`)); err == nil {
+		t.Error("no error for an event that wasn't logged")
+	}
+	if started != 1 {
+		t.Errorf("started %d background runs, want 1", started)
+	}
+}
+
 // Session end, or a log past the size threshold, starts a background fold;
 // only session end's waits for a run in progress. A large log starts one at
 // most every largeLogInterval after a run took the lock, and again at once if

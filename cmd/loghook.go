@@ -171,15 +171,14 @@ func runLogHook(stdin io.Reader) error {
 		return fmt.Errorf("encoding record: %w", err)
 	}
 	line = append(line, '\n')
-	if err := appendLine(path, line); err != nil {
-		return err
-	}
+	err = appendLine(path, line)
+	// Even if that failed: on a full disk, the background run is what frees space.
 	if shouldProcess(ev, path) {
 		// Waiting at session end, so a periodic run already in progress can't
 		// leave the session's last events unsent.
 		startBackgroundProcess(path, ev.Name == "SessionEnd")
 	}
-	return nil
+	return err
 }
 
 // appendLine appends a single pre-serialized line under an exclusive file lock,

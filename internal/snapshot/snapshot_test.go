@@ -310,8 +310,66 @@ func TestBinaryFilesAreNotStored(t *testing.T) {
 // (here the same text in another encoding) isn't credited to the command.
 func TestBinaryFileTurnedIntoTextAuthorsNothing(t *testing.T) {
 	f := newFixture(t)
-	f.write("notes.txt", "h\x00i\x00\n\x00")
-	check(t, f.run(func() { f.write("notes.txt", "hi\n") }), nil)
+	f.write("dirty.txt", "h\x00i\x00\n\x00")
+	f.commit(map[string]string{"committed.txt": "h\x00i\x00\n\x00"})
+	f.write("dirty.txt", "h\x00o\x00\n\x00")
+	check(t, f.run(func() {
+		f.write("dirty.txt", "ho\n")
+		f.write("committed.txt", "hi\n")
+	}), nil)
+}
+
+// A file whose content can't be stored, on a full disk say, is tried again at
+// the next snapshot. Until then what a command authors in it is unknown.
+func TestContentThatCannotBeStored(t *testing.T) {
+	f := newFixture(t)
+	blobs := filepath.Join(f.store.Dir, "blobs")
+	if err := os.MkdirAll(f.store.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blobs, nil, 0o600); err != nil { // not a directory
+		t.Fatal(err)
+	}
+	f.write("a.go", "package a\n")
+	f.write("untouched.go", "package a\n")
+	pre := f.take()
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	f.write("new.go", "package a\n")
+	changes, err := f.store.Changes(context.Background(), f.repo, pre)
+	if !errors.Is(err, errMissingBlob) {
+		t.Errorf("err = %v, want %v", err, errMissingBlob)
+	}
+	if len(changes) != 1 || changes[0].Path != "new.go" {
+		t.Errorf("changes = %+v, want new.go's alone", changes)
+	}
+
+	if err := os.Remove(blobs); err != nil {
+		t.Fatal(err)
+	}
+	check(t, f.run(func() { f.write("untouched.go", "package a\n\nvar B = 1\n") }), map[string][]string{
+		"untouched.go": {"var B = 1"},
+	})
+}
+
+// What a command authors in a file that couldn't be read before it is unknown.
+func TestFileUnreadableBeforeTheCommand(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n")
+	full := filepath.Join(f.repo.Root, "a.go")
+	if err := os.Chmod(full, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(full); err == nil {
+		t.Skip("permissions don't apply here (root, or Windows)")
+	}
+	pre := f.take()
+	if err := os.Chmod(full, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	if changes, err := f.store.Changes(context.Background(), f.repo, pre); !errors.Is(err, errMissingBlob) || len(changes) != 0 {
+		t.Errorf("changes = %+v, err = %v, want none and %v", changes, err, errMissingBlob)
+	}
 }
 
 // A file that changes between commands leaves a blob behind each time. Those

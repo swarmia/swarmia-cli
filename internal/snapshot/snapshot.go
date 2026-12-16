@@ -40,8 +40,9 @@ var ErrBudget = errors.New("snapshot exceeded its time budget")
 // from an unknown commit that must not be credited to the command.
 var ErrUnknownSource = errors.New("git operation in progress with no known source commit")
 
-// errMissingBlob means a file's content from before the command is gone from the
-// store, so what the command authored in that file is unknown.
+// errMissingBlob means a file's content from before the command couldn't be read
+// or stored, or is gone from the store, so what the command authored in that file
+// is unknown.
 var errMissingBlob = errors.New("a file's content from before the command is missing")
 
 // maxFileSize skips files too large to be hand-written source (bundles,
@@ -59,9 +60,10 @@ type Snapshot struct {
 	Stash string           `json:"stash,omitempty"`
 }
 
-// Entry is one dirty file. Blob names its content in the store; it is empty for
-// a deleted file, and for a file that is too large, not a regular file or binary
-// (Skipped). Binary says it was the latter, so an unchanged one isn't read again.
+// Entry is one dirty file. Blob names its content in the store, which lacks it if
+// it couldn't be stored. It is empty for a deleted file, for one that couldn't be
+// read, and for one that is never diffed (Skipped: too large, not a regular file
+// or binary). Binary says it was the latter, so an unchanged one isn't read again.
 type Entry struct {
 	Size    int64  `json:"size"`
 	MtimeNs int64  `json:"mtime_ns"`
@@ -145,7 +147,6 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 	}
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
 	if err != nil {
-		e.Skipped = true
 		return e
 	}
 	if isBinary(data) {
@@ -159,8 +160,8 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 	if now := time.Now(); err == nil && now.Sub(fi.ModTime()) > blobGrace/2 {
 		err = os.Chtimes(blob, now, now) // in use again: keep Prune off it until the snapshot is saved
 	}
-	if err != nil && writeAtomic(blob, data) != nil {
-		e.Blob, e.Skipped = "", true
+	if err != nil {
+		_ = writeAtomic(blob, data) // if it fails, Changes finds the content missing
 	}
 	return e
 }
@@ -267,14 +268,14 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 			before = ""
 			if !prev.Deleted {
 				blob, err := os.ReadFile(s.blobPath(prev.Blob))
-				if err != nil {
+				if err != nil || prev.Blob == "" {
 					missing = errMissingBlob
 					continue
 				}
 				before = string(blob)
 			}
 		}
-		if before == after {
+		if before == after || isBinary([]byte(before)) {
 			continue
 		}
 		refs := []string{before, preHead}
