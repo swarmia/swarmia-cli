@@ -17,7 +17,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -129,16 +128,15 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 		e.Skipped = true
 		return e
 	}
-	if prev.Size == e.Size && prev.MtimeNs == e.MtimeNs {
-		if prev.Binary {
-			e.Skipped, e.Binary = true, true
+	unchanged := prev.Size == e.Size && prev.MtimeNs == e.MtimeNs
+	if unchanged && prev.Binary {
+		e.Skipped, e.Binary = true, true
+		return e
+	}
+	if unchanged && prev.Blob != "" {
+		if _, err := os.Stat(s.blobPath(prev.Blob)); err == nil {
+			e.Blob = prev.Blob
 			return e
-		}
-		if prev.Blob != "" {
-			if _, err := os.Stat(s.blobPath(prev.Blob)); err == nil {
-				e.Blob = prev.Blob
-				return e
-			}
 		}
 	}
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
@@ -152,12 +150,12 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 	}
 	sum := sha256.Sum256(data)
 	e.Blob = hex.EncodeToString(sum[:])
-	path = s.blobPath(e.Blob)
-	fi, err = os.Stat(path)
+	blob := s.blobPath(e.Blob)
+	fi, err = os.Stat(blob)
 	if now := time.Now(); err == nil && now.Sub(fi.ModTime()) > blobGrace/2 {
-		err = os.Chtimes(path, now, now) // in use again: keep Prune off it until the snapshot is saved
+		err = os.Chtimes(blob, now, now) // in use again: keep Prune off it until the snapshot is saved
 	}
-	if err != nil && writeAtomic(path, data) != nil {
+	if err != nil && writeAtomic(blob, data) != nil {
 		e.Blob, e.Skipped = "", true
 	}
 	return e
@@ -359,12 +357,19 @@ func (s Store) prune(now time.Time, settle func()) error {
 		return err
 	}
 	cutoff := now.Add(-blobGrace)
+	isUnused := func(path string) bool {
+		if inUse[filepath.Base(path)] {
+			return false
+		}
+		fi, err := os.Stat(path)
+		return err == nil && fi.ModTime().Before(cutoff)
+	}
 	dir := filepath.Join(s.Dir, "blobs")
 	entries, _ := os.ReadDir(dir)
 	var unused []string
 	for _, de := range entries {
-		if fi, err := de.Info(); !inUse[de.Name()] && err == nil && fi.ModTime().Before(cutoff) {
-			unused = append(unused, filepath.Join(dir, de.Name()))
+		if path := filepath.Join(dir, de.Name()); isUnused(path) {
+			unused = append(unused, path)
 		}
 	}
 	if len(unused) == 0 {
@@ -378,8 +383,7 @@ func (s Store) prune(now time.Time, settle func()) error {
 		return err
 	}
 	for _, path := range unused {
-		// Stored again since: entry made it look new.
-		if fi, err := os.Stat(path); !inUse[filepath.Base(path)] && err == nil && fi.ModTime().Before(cutoff) {
+		if isUnused(path) { // not if it was stored again since: entry made it look new
 			os.Remove(path)
 		}
 	}
@@ -408,12 +412,12 @@ func (s Store) blobsInUse() (map[string]bool, error) {
 	}
 	dir = filepath.Join(s.Dir, "pending")
 	entries, err := os.ReadDir(dir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	for _, de := range entries {
 		data, err := os.ReadFile(filepath.Join(dir, de.Name()))
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
 			continue // its command ended
 		}
 		if err != nil {

@@ -483,8 +483,8 @@ func TestBackgroundRunLogsFailedDelivery(t *testing.T) {
 	}
 }
 
-// A process run deletes the snapshot blobs nothing needs, even when the rest of
-// it fails, as it would on a full disk. Hooks don't: the agent waits for them.
+// A process run prunes the snapshots, even when the rest of it fails, as it
+// would on a full disk. Hooks don't: the agent waits for them.
 func TestProcessPrunesSnapshots(t *testing.T) {
 	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
 	projectIn(t, repo)
@@ -492,33 +492,25 @@ func TestProcessPrunesSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob := filepath.Join(state, snapshotsDir, "blobs", "unused")
-	if err := os.MkdirAll(filepath.Dir(blob), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(blob, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// A pending snapshot, as Prune would wait for hooks before deleting a blob.
+	abandoned := filepath.Join(state, snapshotsDir, "pending", "abandoned")
+	writeFile(t, abandoned, "{}")
 	old := time.Now().Add(-8 * 24 * time.Hour)
-	if err := os.Chtimes(blob, old, old); err != nil {
+	if err := os.Chtimes(abandoned, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"Bash","tool_use_id":"t","tool_input":{"command":"make"}}`)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(blob); err != nil {
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "t",
+		"tool_input": map[string]any{"command": "make"}})
+	if _, err := os.Stat(abandoned); err != nil {
 		t.Errorf("a hook pruned: %v", err)
 	}
 
-	// The sessions can't be listed, so the run fails.
-	if err := os.WriteFile(filepath.Join(state, "sessions"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(state, "sessions"), "") // not a directory, so the run fails
 	if err := processCmd.RunE(processCmd, nil); err == nil {
 		t.Error("process succeeded, want it to fail")
 	}
-	if _, err := os.Stat(blob); err == nil {
-		t.Error("unused blob kept")
+	if _, err := os.Stat(abandoned); err == nil {
+		t.Error("abandoned snapshot kept")
 	}
 }
 

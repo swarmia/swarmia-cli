@@ -93,7 +93,14 @@ func (f *fixture) run(command func()) map[string][]string {
 	if !ok {
 		f.t.Fatal("snapshot not found after Save")
 	}
-	changes, err := f.store.Changes(context.Background(), f.repo, loaded[f.repo.Root])
+	return f.authored(loaded[f.repo.Root])
+}
+
+// authored is the non-blank lines a command that started from pre authored, by
+// path.
+func (f *fixture) authored(pre Snapshot) map[string][]string {
+	f.t.Helper()
+	changes, err := f.store.Changes(context.Background(), f.repo, pre)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -248,10 +255,10 @@ func (f *fixture) prune(settle func()) {
 	}
 }
 
-// age makes everything in the store look as if it was written d ago.
-func (f *fixture) age(d time.Duration) {
+// age makes everything in the store look older than blobs nothing needs are kept.
+func (f *fixture) age() {
 	f.t.Helper()
-	at := time.Now().Add(-d)
+	at := time.Now().Add(-blobGrace - time.Minute)
 	err := filepath.WalkDir(f.store.Dir, func(path string, de os.DirEntry, err error) error {
 		if err != nil || de.IsDir() {
 			return err
@@ -320,7 +327,7 @@ func TestPruneRemovesBlobsNoSnapshotRefersTo(t *testing.T) {
 	if n := f.blobCount(); n != 2 {
 		t.Fatalf("%d blobs after pruning fresh ones, want both kept", n)
 	}
-	f.age(blobGrace + time.Minute)
+	f.age()
 	f.prune(nil)
 	if n := f.blobCount(); n != 1 {
 		t.Errorf("%d blobs left, want only the latest snapshot's", n)
@@ -340,64 +347,21 @@ func TestPruneKeepsBlobsOfARunningCommand(t *testing.T) {
 	}
 	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
 	f.take() // another command's: the worktree's latest no longer has the first content
-	f.age(blobGrace + time.Minute)
+	f.age()
 	f.prune(nil)
 
 	pre, ok := f.store.Load("slow")
 	if !ok {
 		t.Fatal("the running command's snapshot was pruned")
 	}
-	changes, err := f.store.Changes(context.Background(), f.repo, pre[f.repo.Root])
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.checkSlow(changes)
+	f.prune(nil) // and again while the hook finds its changes
+	check(t, f.authored(pre[f.repo.Root]), map[string][]string{"a.go": {"func Slow() {}"}})
 
 	f.store.Discard("slow")
 	f.prune(nil)
 	if n := f.blobCount(); n != 1 {
 		t.Errorf("%d blobs once the command is done, want only the latest snapshot's", n)
 	}
-}
-
-// checkSlow checks that changes credit a command with func Slow in a.go, and
-// not with func Human, which was there before it.
-func (f *fixture) checkSlow(changes []Change) {
-	f.t.Helper()
-	if len(changes) != 1 || changes[0].Path != "a.go" {
-		f.t.Fatalf("changes = %+v, want the command's edit to a.go", changes)
-	}
-	var added []string
-	for _, h := range changes[0].Hunks {
-		for _, l := range h.Lines {
-			if l.Added && l.Text != "" {
-				added = append(added, l.Text)
-			}
-		}
-	}
-	if !reflect.DeepEqual(added, []string{"func Slow() {}"}) {
-		f.t.Errorf("credited the command with %q", added)
-	}
-}
-
-// A hook finding its command's changes reads blobs after loading the snapshot
-// that refers to them. A prune in between must leave them.
-func TestPruneWhileChangesAreFound(t *testing.T) {
-	f := newFixture(t)
-	f.write("a.go", "package a\n\nfunc Human() {}\n")
-	if err := f.store.Save("slow", Pending{f.repo.Root: f.take()}); err != nil {
-		t.Fatal(err)
-	}
-	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
-	f.take() // another command's
-	f.age(blobGrace + time.Minute)
-	pre, _ := f.store.Load("slow")
-	f.prune(nil)
-	changes, err := f.store.Changes(context.Background(), f.repo, pre[f.repo.Root])
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.checkSlow(changes)
 }
 
 // A hook may have taken an old blob's name from the latest snapshot and not
@@ -407,7 +371,7 @@ func TestPruneWaitsForRunningHooks(t *testing.T) {
 	f := newFixture(t)
 	f.write("a.go", "package a\n\nfunc Human() {}\n")
 	f.take()
-	f.age(blobGrace + time.Minute)
+	f.age()
 	pre := f.take() // the first hook's
 	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
 	f.take() // another hook's
@@ -416,11 +380,7 @@ func TestPruneWaitsForRunningHooks(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	changes, err := f.store.Changes(context.Background(), f.repo, pre)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.checkSlow(changes)
+	check(t, f.authored(pre), map[string][]string{"a.go": {"func Slow() {}"}})
 }
 
 // A blob whose content a file gets back while Prune waits stays too.
@@ -430,7 +390,7 @@ func TestPruneKeepsBlobsUsedAgainWhileItWaits(t *testing.T) {
 	old := f.take().Files["a.go"]
 	f.write("a.go", "package a\n\nfunc A() {}\n")
 	f.take()
-	f.age(blobGrace + time.Minute)
+	f.age()
 	f.prune(func() {
 		f.write("a.go", "package a\n")
 		f.store.entry(f.repo.Root, "a.go", Entry{}) // a hook that hasn't saved anything yet
@@ -446,7 +406,7 @@ func TestPruneDoesNotWaitForNothing(t *testing.T) {
 	f.prune(func() { t.Error("waited with no store") })
 	f.write("a.go", "package a\n")
 	f.take()
-	f.age(blobGrace + time.Minute)
+	f.age()
 	f.prune(func() { t.Error("waited with every blob in use") })
 }
 
@@ -472,7 +432,7 @@ func TestPruneWithUnreadableSnapshots(t *testing.T) {
 	if err := os.Mkdir(unreadable, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	f.age(blobGrace + time.Minute)
+	f.age()
 	if err := f.store.prune(time.Now(), func() {}); err == nil {
 		t.Error("no error for a pending snapshot that can't be read")
 	}
@@ -485,28 +445,6 @@ func TestPruneWithUnreadableSnapshots(t *testing.T) {
 	f.prune(nil)
 	if n := f.blobCount(); n != 1 {
 		t.Errorf("%d blobs, want files that don't parse ignored", n)
-	}
-}
-
-// A file that gets back content an old blob holds uses that blob again. Until
-// its snapshot is saved, only the blob's age keeps it from being pruned.
-func TestReusedBlobCountsAsFresh(t *testing.T) {
-	f := newFixture(t)
-	f.write("a.go", "package a\n")
-	old := f.take().Files["a.go"]
-	f.write("a.go", "package a\n\nfunc A() {}\n")
-	f.take()
-	f.age(blobGrace + time.Minute)
-	f.write("a.go", "package a\n")
-	if again := f.take().Files["a.go"]; again.Blob != old.Blob {
-		t.Fatalf("blob = %s, want %s again", again.Blob, old.Blob)
-	}
-	fi, err := os.Stat(f.store.blobPath(old.Blob))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if age := time.Since(fi.ModTime()); age > time.Minute {
-		t.Errorf("a blob in use again looks %v old", age)
 	}
 }
 
