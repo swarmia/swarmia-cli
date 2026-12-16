@@ -80,9 +80,9 @@ as a budget:
 | Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side |
 | Session end, and a turn end at most every 15 minutes | starts the background run and returns immediately |
 
-- Anything heavier — folding the log, matching edits to commits, delivery —
-  runs in a detached background process after a turn or the session ends, never
-  while the agent waits.
+- Anything heavier — folding the log, matching edits to commits, delivery,
+  deleting old snapshots — runs in a detached background process after a turn or
+  the session ends, never while the agent waits.
 - Hooks are passive: they always exit 0 and never print to the agent, so a
   failure can't block or derail a tool call. A failure is written to the
   state directory's `errors.log` instead; the hook only opens that file when
@@ -401,9 +401,9 @@ common dir, so all worktrees of a clone share it:
 It holds `events.jsonl`, `sessions/` (one JSON record per session),
 `snapshots/` (for shell commands), `errors.log` (what failed; see
 Troubleshooting) and `repo.json` (which repository it is).
-`snapshots/` holds copies of the text files that differ from `HEAD`, up to
-1 MB each. A copy that no snapshot needs any more is deleted once it's 10
-minutes old, by a later shell command's hook.
+Around a shell command, `log-hook` copies the text files that differ from
+`HEAD`, up to 1 MB each, to `snapshots/`. The background run deletes the
+copies nothing needs any more once they're 10 minutes old.
 Files are owner-only (`0600`). A session file that can't be parsed is renamed
 to `<session>.corrupt`, which keeps the file's contents for 30 days. Override
 the base with `$SWARMIA_STATE_DIR`; `swarmia-cli state-dir` prints it.

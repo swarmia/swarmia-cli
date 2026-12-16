@@ -483,6 +483,45 @@ func TestBackgroundRunLogsFailedDelivery(t *testing.T) {
 	}
 }
 
+// A process run deletes the snapshot blobs nothing needs, even when the rest of
+// it fails, as it would on a full disk. Hooks don't: the agent waits for them.
+func TestProcessPrunesSnapshots(t *testing.T) {
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := filepath.Join(state, snapshotsDir, "blobs", "unused")
+	if err := os.MkdirAll(filepath.Dir(blob), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blob, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(blob, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"Bash","tool_use_id":"t","tool_input":{"command":"make"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(blob); err != nil {
+		t.Errorf("a hook pruned: %v", err)
+	}
+
+	// The sessions can't be listed, so the run fails.
+	if err := os.WriteFile(filepath.Join(state, "sessions"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := processCmd.RunE(processCmd, nil); err == nil {
+		t.Error("process succeeded, want it to fail")
+	}
+	if _, err := os.Stat(blob); err == nil {
+		t.Error("unused blob kept")
+	}
+}
+
 // A broken configuration stops delivery on every run; the error log gets one
 // entry for it, and none for a configuration that is just missing.
 func TestBackgroundRunLogsBrokenConfigOnce(t *testing.T) {

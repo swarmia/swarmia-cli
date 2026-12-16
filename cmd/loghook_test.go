@@ -424,6 +424,9 @@ func TestLogHookRecordsShellCommandChanges(t *testing.T) {
 	if !reflect.DeepEqual(recs[1].Changes, want) {
 		t.Errorf("changes = %+v, want %+v", recs[1].Changes, want)
 	}
+	if left, _ := os.ReadDir(filepath.Join(filepath.Dir(path), snapshotsDir, "pending")); len(left) != 0 {
+		t.Errorf("the finished command's snapshot is still there: %v", left)
+	}
 }
 
 // Read-only commands aren't snapshotted: a file changed meanwhile (by the

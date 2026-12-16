@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -152,12 +153,12 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 	sum := sha256.Sum256(data)
 	e.Blob = hex.EncodeToString(sum[:])
 	path = s.blobPath(e.Blob)
-	if fi, err := os.Stat(path); err != nil {
-		if writeAtomic(path, data) != nil {
-			e.Blob, e.Skipped = "", true
-		}
-	} else if now := time.Now(); now.Sub(fi.ModTime()) > blobGrace/2 {
-		_ = os.Chtimes(path, now, now) // in use again: keep Prune off it until the snapshot is saved
+	fi, err = os.Stat(path)
+	if now := time.Now(); err == nil && now.Sub(fi.ModTime()) > blobGrace/2 {
+		err = os.Chtimes(path, now, now) // in use again: keep Prune off it until the snapshot is saved
+	}
+	if err != nil && writeAtomic(path, data) != nil {
+		e.Blob, e.Skipped = "", true
 	}
 	return e
 }
@@ -179,20 +180,22 @@ func (s Store) Save(id string, p Pending) error {
 	return writeAtomic(s.pendingPath(id), data)
 }
 
-// Load retrieves and removes what was saved for id.
+// Load retrieves what was saved for id. Until Discard, that keeps Prune off the
+// blobs it refers to.
 func (s Store) Load(id string) (Pending, bool) {
-	path := s.pendingPath(id)
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(s.pendingPath(id))
 	if err != nil {
 		return nil, false
 	}
-	os.Remove(path)
 	var p Pending
 	if json.Unmarshal(data, &p) != nil {
 		return nil, false
 	}
 	return p, true
 }
+
+// Discard removes what was saved for id, once its command's changes are found.
+func (s Store) Discard(id string) { os.Remove(s.pendingPath(id)) }
 
 // Changes diffs the worktree against the snapshot taken before a command and
 // returns the lines the command authored in each file. Files the command
@@ -323,85 +326,107 @@ func gitShow(ctx context.Context, root, rev, path string) (string, error) {
 }
 
 const (
-	// pruneInterval is how often Prune does anything.
-	pruneInterval = 10 * time.Minute
 	// blobGrace is how long a blob is kept that no snapshot refers to. A hook
 	// stores blobs before the snapshot that refers to them, so it has to be
 	// longer than a hook takes.
 	blobGrace = 10 * time.Minute
-	// pruneBudget is the most time Prune spends deleting blobs, as the agent
-	// waits for it. The next command continues where it stopped.
-	pruneBudget = 50 * time.Millisecond
+	// pruneSettle is how long Prune waits before it deletes blobs: long enough
+	// for hooks already running, which get at most Budget, to finish.
+	pruneSettle = 3 * time.Second
 )
 
 // Prune removes snapshots of commands that never reported back (the agent was
 // interrupted), the latest snapshots of worktrees and the working sets of
 // sessions that nothing has used for a while, and the blobs no remaining
 // snapshot refers to. A file that changes between commands leaves a blob behind
-// each time, so those go soon. It is cheap to call often: it does nothing if it
-// ran within the last pruneInterval.
-func (s Store) Prune(now time.Time) { s.prune(now, pruneBudget) }
+// each time, so those go soon.
+//
+// It reads every snapshot and may wait for pruneSettle, so it is for background
+// runs, not for hooks.
+func (s Store) Prune(now time.Time) error {
+	return s.prune(now, func() { time.Sleep(pruneSettle) })
+}
 
-func (s Store) prune(now time.Time, budget time.Duration) {
-	marker := filepath.Join(s.Dir, "pruned")
-	if fi, err := os.Stat(marker); err == nil && now.Sub(fi.ModTime()) < pruneInterval {
-		return
-	}
-	_ = writeAtomic(marker, nil)
+func (s Store) prune(now time.Time, settle func()) error {
 	week := now.Add(-7 * 24 * time.Hour)
 	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour))
 	removeOlderThan(filepath.Join(s.Dir, "last"), week)
 	removeOlderThan(filepath.Join(s.Dir, "sessions"), week)
 	os.Remove(filepath.Join(s.Dir, "last.json")) // where older binaries kept the one worktree's
-	if !s.pruneBlobs(now.Add(-blobGrace), time.Now().Add(budget)) {
-		os.Remove(marker) // so the next command continues
-	}
-}
 
-// pruneBlobs removes the blobs older than cutoff that neither a worktree's
-// latest snapshot nor a command still running refers to. It stops at the
-// deadline, but only after removing at least one, and reports whether it got
-// through them all.
-func (s Store) pruneBlobs(cutoff, deadline time.Time) bool {
-	keep := map[string]bool{}
-	eachJSON(filepath.Join(s.Dir, "last"), func(files map[string]Entry) {
-		for _, e := range files {
-			keep[e.Blob] = true
-		}
-	})
-	eachJSON(filepath.Join(s.Dir, "pending"), func(p Pending) {
-		for _, snap := range p {
-			for _, e := range snap.Files {
-				keep[e.Blob] = true
-			}
-		}
-	})
+	inUse, err := s.blobsInUse()
+	if err != nil {
+		return err
+	}
+	cutoff := now.Add(-blobGrace)
 	dir := filepath.Join(s.Dir, "blobs")
 	entries, _ := os.ReadDir(dir)
-	removed := false
+	var unused []string
 	for _, de := range entries {
-		if keep[de.Name()] {
-			continue
-		}
-		if removed && time.Now().After(deadline) {
-			return false
-		}
-		if fi, err := de.Info(); err == nil && fi.ModTime().Before(cutoff) {
-			removed = os.Remove(filepath.Join(dir, de.Name())) == nil || removed
+		if fi, err := de.Info(); !inUse[de.Name()] && err == nil && fi.ModTime().Before(cutoff) {
+			unused = append(unused, filepath.Join(dir, de.Name()))
 		}
 	}
-	return true
+	if len(unused) == 0 {
+		return nil
+	}
+	// A hook running now may use one of these without any file saying so: it
+	// took the name from a snapshot that was replaced since, and hasn't saved its
+	// own. Once it's done, its snapshot refers to the blob.
+	settle()
+	if inUse, err = s.blobsInUse(); err != nil {
+		return err
+	}
+	for _, path := range unused {
+		// Stored again since: entry made it look new.
+		if fi, err := os.Stat(path); !inUse[filepath.Base(path)] && err == nil && fi.ModTime().Before(cutoff) {
+			os.Remove(path)
+		}
+	}
+	return nil
 }
 
-// eachJSON calls f with each file in dir that parses as a T.
-func eachJSON[T any](dir string, f func(T)) {
-	entries, _ := os.ReadDir(dir)
-	for _, de := range entries {
-		var v T
-		if data, err := os.ReadFile(filepath.Join(dir, de.Name())); err == nil && json.Unmarshal(data, &v) == nil {
-			f(v)
+// blobsInUse is the blobs that a worktree's latest snapshot or a command still
+// running refers to. A latest snapshot that can't be read is left out: the next
+// one stores its files again. So is a pending one that doesn't parse, as Load
+// can't use it either. But one that exists and can't be read now may be
+// readable when its command ends, so that is an error.
+func (s Store) blobsInUse() (map[string]bool, error) {
+	inUse := map[string]bool{}
+	add := func(files map[string]Entry) {
+		for _, e := range files {
+			inUse[e.Blob] = true
 		}
 	}
+	dir := filepath.Join(s.Dir, "last")
+	entries, _ := os.ReadDir(dir)
+	for _, de := range entries {
+		var last map[string]Entry
+		if data, err := os.ReadFile(filepath.Join(dir, de.Name())); err == nil && json.Unmarshal(data, &last) == nil {
+			add(last)
+		}
+	}
+	dir = filepath.Join(s.Dir, "pending")
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	for _, de := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, de.Name()))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // its command ended
+		}
+		if err != nil {
+			return nil, err
+		}
+		var p Pending
+		if json.Unmarshal(data, &p) == nil {
+			for _, snap := range p {
+				add(snap.Files)
+			}
+		}
+	}
+	return inUse, nil
 }
 
 func removeOlderThan(dir string, cutoff time.Time) {

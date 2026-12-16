@@ -17,6 +17,7 @@ import (
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 	"github.com/swarmia/swarmia-cli/internal/report"
+	"github.com/swarmia/swarmia-cli/internal/snapshot"
 )
 
 var (
@@ -33,7 +34,8 @@ var processCmd = &cobra.Command{
 		"and empties the log, matches each session's edits to commits, and deletes\n" +
 		"sessions inactive for 30 days. Attribution is only recomputed when a session's\n" +
 		"edits or candidate commits changed; rebased or amended commits drop out and\n" +
-		"their replacements are matched.\n\n" +
+		"their replacements are matched. It also deletes the copies of changed files that\n" +
+		"log-hook made around shell commands and nothing needs any more.\n\n" +
 		"If a token is configured (see `swarmia-cli config`), changed sessions are then\n" +
 		"delivered to Swarmia (see `swarmia-cli send`); without one nothing is sent.\n\n" +
 		"log-hook starts it in the background when a session ends or the log grows\n" +
@@ -64,6 +66,14 @@ var processCmd = &cobra.Command{
 				}
 			}()
 		}
+		// Last, as it may wait for running hooks, and even if the rest fails: on a
+		// full disk, this is what frees space for the next run.
+		defer func() {
+			store := snapshot.Store{Dir: filepath.Join(opts.StateDir, snapshotsDir)}
+			if err := store.Prune(opts.Now); err != nil {
+				errlog.Error("snapshot_prune_failed", "", err)
+			}
+		}()
 		opts.Locked = func() { markRunStarted(opts.StateDir, opts.Now) }
 		var delivered deliver.Outcome
 		if cfg, err := config.Load(configDir(repo.Root)); err == nil && cfg.Token != "" {
@@ -133,6 +143,10 @@ func processOptions(logFlag string, byAuthor, wait bool) (report.ProcessOptions,
 	}
 	return opts, repo, nil
 }
+
+// snapshotsDir is where log-hook keeps its snapshots around shell commands, in
+// the state directory.
+const snapshotsDir = "snapshots"
 
 // backgroundLogSize is the log size at which log-hook folds it without waiting
 // for the session to end.

@@ -159,7 +159,7 @@ func runLogHook(stdin io.Reader) error {
 			rec.Git = &events.Git{Root: repo.Root, Head: st.Head, Branch: st.Branch}
 		}
 	}
-	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), "snapshots")}
+	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), snapshotsDir)}
 	if ev.Cwd == "" {
 		ev.Cwd = dir // Claude Code's project directory, or where Codex runs hooks
 	}
@@ -333,7 +333,6 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 	defer cancel()
 	switch ev.Name {
 	case "PreToolUse":
-		store.Prune(time.Now())
 		if snapshot.ReadOnly(ev.Tool.Command) {
 			rec.Snapshot = events.SnapshotReadOnly // so the command's end has nothing to diff
 			return
@@ -347,6 +346,7 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 		}
 		rec.Snapshot, rec.Snapshotted = snapshotMarker(err), slices.Sorted(maps.Keys(pre))
 	case "PostToolUse", "PostToolUseFailure":
+		defer store.Discard(ev.Tool.UseID)
 		pre, ok := store.Load(ev.Tool.UseID)
 		if !ok {
 			return // read-only, or its start already says what went wrong

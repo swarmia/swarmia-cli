@@ -213,7 +213,7 @@ func TestPruneRemovesStalePendingSnapshots(t *testing.T) {
 	if err := os.Chtimes(f.store.pendingPath("stale"), old, old); err != nil {
 		t.Fatal(err)
 	}
-	f.store.Prune(time.Now())
+	f.prune(nil)
 	if _, ok := f.store.Load("stale"); ok {
 		t.Error("stale snapshot survived pruning")
 	}
@@ -235,6 +235,17 @@ func (f *fixture) take() Snapshot {
 		f.t.Fatal(err)
 	}
 	return snap
+}
+
+// prune prunes the store now, calling settle where it would wait for hooks.
+func (f *fixture) prune(settle func()) {
+	f.t.Helper()
+	if settle == nil {
+		settle = func() {}
+	}
+	if err := f.store.prune(time.Now(), settle); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // age makes everything in the store look as if it was written d ago.
@@ -305,12 +316,12 @@ func TestPruneRemovesBlobsNoSnapshotRefersTo(t *testing.T) {
 	f.write("dev.log", "one\ntwo\n")
 	latest := f.take().Files["dev.log"]
 
-	f.store.Prune(time.Now())
+	f.prune(nil)
 	if n := f.blobCount(); n != 2 {
 		t.Fatalf("%d blobs after pruning fresh ones, want both kept", n)
 	}
 	f.age(blobGrace + time.Minute)
-	f.store.Prune(time.Now())
+	f.prune(nil)
 	if n := f.blobCount(); n != 1 {
 		t.Errorf("%d blobs left, want only the latest snapshot's", n)
 	}
@@ -330,7 +341,7 @@ func TestPruneKeepsBlobsOfARunningCommand(t *testing.T) {
 	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
 	f.take() // another command's: the worktree's latest no longer has the first content
 	f.age(blobGrace + time.Minute)
-	f.store.Prune(time.Now())
+	f.prune(nil)
 
 	pre, ok := f.store.Load("slow")
 	if !ok {
@@ -340,15 +351,140 @@ func TestPruneKeepsBlobsOfARunningCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(changes) != 1 || changes[0].Path != "a.go" {
-		t.Fatalf("changes = %+v, want the command's edit to a.go", changes)
+	f.checkSlow(changes)
+
+	f.store.Discard("slow")
+	f.prune(nil)
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs once the command is done, want only the latest snapshot's", n)
 	}
+}
+
+// checkSlow checks that changes credit a command with func Slow in a.go, and
+// not with func Human, which was there before it.
+func (f *fixture) checkSlow(changes []Change) {
+	f.t.Helper()
+	if len(changes) != 1 || changes[0].Path != "a.go" {
+		f.t.Fatalf("changes = %+v, want the command's edit to a.go", changes)
+	}
+	var added []string
 	for _, h := range changes[0].Hunks {
 		for _, l := range h.Lines {
-			if l.Added && strings.Contains(l.Text, "Human") {
-				t.Errorf("credited the command with %q", l.Text)
+			if l.Added && l.Text != "" {
+				added = append(added, l.Text)
 			}
 		}
+	}
+	if !reflect.DeepEqual(added, []string{"func Slow() {}"}) {
+		f.t.Errorf("credited the command with %q", added)
+	}
+}
+
+// A hook finding its command's changes reads blobs after loading the snapshot
+// that refers to them. A prune in between must leave them.
+func TestPruneWhileChangesAreFound(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n\nfunc Human() {}\n")
+	if err := f.store.Save("slow", Pending{f.repo.Root: f.take()}); err != nil {
+		t.Fatal(err)
+	}
+	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
+	f.take() // another command's
+	f.age(blobGrace + time.Minute)
+	pre, _ := f.store.Load("slow")
+	f.prune(nil)
+	changes, err := f.store.Changes(context.Background(), f.repo, pre[f.repo.Root])
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.checkSlow(changes)
+}
+
+// A hook may have taken an old blob's name from the latest snapshot and not
+// have saved its own yet, when another hook replaces the latest one. Nothing
+// says the blob is in use until the first hook is done, which Prune waits for.
+func TestPruneWaitsForRunningHooks(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n\nfunc Human() {}\n")
+	f.take()
+	f.age(blobGrace + time.Minute)
+	pre := f.take() // the first hook's
+	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
+	f.take() // another hook's
+	f.prune(func() {
+		if err := f.store.Save("slow", Pending{f.repo.Root: pre}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	changes, err := f.store.Changes(context.Background(), f.repo, pre)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.checkSlow(changes)
+}
+
+// A blob whose content a file gets back while Prune waits stays too.
+func TestPruneKeepsBlobsUsedAgainWhileItWaits(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n")
+	old := f.take().Files["a.go"]
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	f.take()
+	f.age(blobGrace + time.Minute)
+	f.prune(func() {
+		f.write("a.go", "package a\n")
+		f.store.entry(f.repo.Root, "a.go", Entry{}) // a hook that hasn't saved anything yet
+	})
+	if _, err := os.Stat(f.store.blobPath(old.Blob)); err != nil {
+		t.Errorf("a blob in use again was pruned: %v", err)
+	}
+}
+
+// Prune only waits when there is something to delete.
+func TestPruneDoesNotWaitForNothing(t *testing.T) {
+	f := newFixture(t)
+	f.prune(func() { t.Error("waited with no store") })
+	f.write("a.go", "package a\n")
+	f.take()
+	f.age(blobGrace + time.Minute)
+	f.prune(func() { t.Error("waited with every blob in use") })
+}
+
+// Files that don't parse, such as one a killed hook left half-written, don't
+// stop pruning. A pending snapshot that can't be read may be readable when its
+// command ends, so then no blob is deleted.
+func TestPruneWithUnreadableSnapshots(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.txt", "1\n")
+	f.take()
+	f.write("a.txt", "2\n")
+	f.take()
+	if err := f.store.Save("cmd", Pending{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"last", "pending"} {
+		if err := os.WriteFile(filepath.Join(f.store.Dir, dir, ".tmp-1"), []byte(`{"a.txt":{"si`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory in its place can't be read as a file, even by root.
+	unreadable := f.store.pendingPath("unreadable")
+	if err := os.Mkdir(unreadable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.age(blobGrace + time.Minute)
+	if err := f.store.prune(time.Now(), func() {}); err == nil {
+		t.Error("no error for a pending snapshot that can't be read")
+	}
+	if n := f.blobCount(); n != 2 {
+		t.Errorf("%d blobs, want none deleted", n)
+	}
+	if err := os.Remove(unreadable); err != nil {
+		t.Fatal(err)
+	}
+	f.prune(nil)
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs, want files that don't parse ignored", n)
 	}
 }
 
@@ -371,50 +507,6 @@ func TestReusedBlobCountsAsFresh(t *testing.T) {
 	}
 	if age := time.Since(fi.ModTime()); age > time.Minute {
 		t.Errorf("a blob in use again looks %v old", age)
-	}
-}
-
-// Pruning has a time budget, as the agent waits for it. Out of it, it still
-// removes one blob, and the next command continues without waiting for the
-// interval, so a large backlog goes over several commands.
-func TestPruneContinuesWhereItsBudgetRanOut(t *testing.T) {
-	f := newFixture(t)
-	for _, content := range []string{"1\n", "2\n", "3\n", "4\n"} {
-		f.write("a.txt", content)
-		f.take()
-	}
-	f.age(time.Hour)
-	for want := 3; want >= 1; want-- {
-		f.store.prune(time.Now(), -time.Second)
-		if n := f.blobCount(); n != want {
-			t.Fatalf("%d blobs left, want %d", n, want)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(f.store.Dir, "pruned")); err != nil {
-		t.Errorf("not marked as pruned once done: %v", err)
-	}
-}
-
-// Prune does nothing until its interval has passed.
-func TestPruneIsPaced(t *testing.T) {
-	f := newFixture(t)
-	f.store.Prune(time.Now())
-	f.write("a.txt", "1\n")
-	f.take()
-	f.write("a.txt", "2\n")
-	f.take()
-	old := time.Now().Add(-time.Hour)
-	blobs, _ := filepath.Glob(filepath.Join(f.store.Dir, "blobs", "*"))
-	for _, b := range blobs {
-		os.Chtimes(b, old, old)
-	}
-	f.store.Prune(time.Now())
-	if n := f.blobCount(); n != 2 {
-		t.Errorf("%d blobs, want none pruned within the interval", n)
-	}
-	f.store.Prune(time.Now().Add(pruneInterval + time.Second))
-	if n := f.blobCount(); n != 1 {
-		t.Errorf("%d blobs after the interval, want 1", n)
 	}
 }
 
