@@ -737,8 +737,10 @@ func addedLines(e Edit) []string {
 // Attribute (re)computes the attribution of each session that has edits, in
 // every repository it edited. For each repository it lists candidate commits
 // once — non-merge commits on any ref since the earliest edit there, the
-// user's own if opts.AuthorEmail is set — and recomputes a session only when
-// the commits touching its files, its edits, or the matcher changed. Commits
+// user's own if opts.AuthorEmail is set — of which a session is matched with
+// those not holding another session's work instead (see notOthers), and
+// recomputes a session only when the commits touching its files, its edits,
+// or the matcher changed. Commits
 // rebased or amended away are no longer reachable, so they drop out and their
 // replacements are matched. Pushed status is refreshed every time.
 //
@@ -747,6 +749,7 @@ func addedLines(e Edit) []string {
 func Attribute(sessions []*Session, opts Options, now time.Time) error {
 	repos := map[string]*repoCommits{} // by repository (see repoKeyOf)
 	keyOf := map[string]string{}       // worktree root -> repository
+	worktreeOf := map[string]string{}  // worktree root -> gitrepo.Repo.WorktreeKey
 	for _, s := range sessions {
 		for _, e := range s.Edits {
 			if e.Root == "" {
@@ -756,6 +759,9 @@ func Attribute(sessions []*Session, opts Options, now time.Time) error {
 			if !ok {
 				key = repoKeyOf(e.Root)
 				keyOf[e.Root] = key
+				if repo, err := gitrepo.Find(e.Root); err == nil {
+					worktreeOf[e.Root] = repo.WorktreeKey()
+				}
 			}
 			rc := repos[key]
 			if rc == nil {
@@ -765,6 +771,18 @@ func Attribute(sessions []*Session, opts Options, now time.Time) error {
 			if rc.earliest.IsZero() || e.At.Before(rc.earliest) {
 				rc.earliest = e.At
 			}
+			if wt := worktreeOf[e.Root]; wt != "" {
+				if rc.editedIn == nil {
+					rc.editedIn = map[string]map[string]map[string]bool{}
+				}
+				if rc.editedIn[wt] == nil {
+					rc.editedIn[wt] = map[string]map[string]bool{}
+				}
+				if rc.editedIn[wt][e.Path] == nil {
+					rc.editedIn[wt][e.Path] = map[string]bool{}
+				}
+				rc.editedIn[wt][e.Path][s.ID] = true
+			}
 		}
 	}
 	for _, rc := range repos {
@@ -772,7 +790,7 @@ func Attribute(sessions []*Session, opts Options, now time.Time) error {
 	}
 	for _, s := range sessions {
 		if len(s.Edits) > 0 {
-			s.Try(FailedAttribution, func() { attributeSession(s, repos, keyOf, now) })
+			s.Try(FailedAttribution, func() { attributeSession(s, repos, keyOf, worktreeOf, now) })
 		}
 	}
 	return nil
@@ -780,12 +798,17 @@ func Attribute(sessions []*Session, opts Options, now time.Time) error {
 
 // attributeSession matches one session's edits to the candidate commits of the
 // repositories it edited in, reusing what is unchanged since the last run.
-func attributeSession(s *Session, repos map[string]*repoCommits, keyOf map[string]string, now time.Time) {
+func attributeSession(s *Session, repos map[string]*repoCommits, keyOf, worktreeOf map[string]string, now time.Time) {
 	edited := map[string]bool{}
-	worktree := map[string]string{} // repository -> the first worktree of it this session edited in
+	worktree := map[string]string{}           // repository -> the first worktree of it this session edited in
+	worktrees := map[string]map[string]bool{} // repository -> the WorktreeKeys of those it edited in
 	for _, e := range s.Edits {
 		if e.Root != "" {
 			edited[keyOf[e.Root]] = true
+			if worktrees[keyOf[e.Root]] == nil {
+				worktrees[keyOf[e.Root]] = map[string]bool{}
+			}
+			worktrees[keyOf[e.Root]][worktreeOf[e.Root]] = true
 			if _, ok := worktree[keyOf[e.Root]]; !ok {
 				worktree[keyOf[e.Root]] = e.Root
 			}
@@ -799,7 +822,8 @@ func attributeSession(s *Session, repos map[string]*repoCommits, keyOf map[strin
 	candidates := map[string][]commit{}
 	for k := range edited {
 		if repos[k].ok {
-			candidates[k] = candidatesFor(s.Edits, repos[k].commits, func(e Edit) bool { return keyOf[e.Root] == k })
+			cs := candidatesFor(s.Edits, repos[k].commits, func(e Edit) bool { return keyOf[e.Root] == k })
+			candidates[k] = repos[k].notOthers(cs, s.ID, worktrees[k])
 		}
 	}
 	key := attributionKey(s, edited, repos, candidates)
@@ -888,6 +912,12 @@ type repoCommits struct {
 	earliest time.Time // the earliest edit in it, across sessions
 	r        *repo
 	commits  []commit
+	// createdIn holds, by gitrepo.Repo.WorktreeKey, the commits each worktree's
+	// HEAD reflog shows were created there; createdAnywhere is their union.
+	createdIn       map[string]map[string]bool
+	createdAnywhere map[string]bool
+	// editedIn holds, by WorktreeKey and path, the sessions that edited it.
+	editedIn map[string]map[string]map[string]bool
 	ok       bool // false if its commits couldn't be listed
 	panicked bool // listing them panicked
 }
@@ -905,9 +935,18 @@ func (rc *repoCommits) load(opts Options) {
 	if err != nil {
 		return
 	}
+	rc.createdIn, rc.createdAnywhere = map[string]map[string]bool{}, map[string]bool{}
+	if repo, err := gitrepo.Find(rc.root); err == nil {
+		rc.createdIn, _ = repo.CommitsCreatedByWorktree(since)
+		for _, shas := range rc.createdIn {
+			for sha := range shas {
+				rc.createdAnywhere[sha] = true
+			}
+		}
+	}
 	if opts.AuthorEmail != nil {
 		if email := opts.AuthorEmail(rc.root); email != "" {
-			commits = ownCommits(commits, rc.root, email, since)
+			commits = ownCommits(commits, email, rc.createdAnywhere)
 		}
 	}
 	rc.commits, rc.ok = commits, true
@@ -952,11 +991,7 @@ func UpdateUsage(sessions []*Session) {
 // covers commits made under another email, rebased picks and cherry-picks.
 // Reachability (commitsSince lists only commits reachable from refs) already
 // drops commits that were amended or rebased away.
-func ownCommits(commits []commit, root, email string, since time.Time) []commit {
-	created := map[string]bool{}
-	if repo, err := gitrepo.Find(root); err == nil {
-		created, _ = repo.LocallyCreatedCommits(since)
-	}
+func ownCommits(commits []commit, email string, created map[string]bool) []commit {
 	var out []commit
 	for _, c := range commits {
 		if strings.EqualFold(c.AuthorEmail, email) || created[c.SHA] {
@@ -964,6 +999,45 @@ func ownCommits(commits []commit, root, email string, since time.Time) []commit 
 		}
 	}
 	return out
+}
+
+// notOthers drops the commits that hold another session's work instead of
+// session id's: those created only in worktrees it didn't edit in
+// (worktrees), where another session edited a file the commit touches. So two
+// sessions solving one task in two worktrees of a clone aren't each credited
+// with the other's commit, whose boilerplate matches either's. A commit no
+// reflog places (made in another clone, or its worktree since removed), or
+// one created where no other session edited its files (a squash-merge into
+// the main checkout), is kept.
+func (rc *repoCommits) notOthers(commits []commit, id string, worktrees map[string]bool) []commit {
+	var out []commit
+	for _, c := range commits {
+		if !rc.createdAnywhere[c.SHA] || !rc.othersCreated(c, id, worktrees) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// othersCreated reports whether c was created only in worktrees other than
+// worktrees, at least one of which another session than id edited c's files
+// in.
+func (rc *repoCommits) othersCreated(c commit, id string, worktrees map[string]bool) bool {
+	others := false
+	for wt, created := range rc.createdIn {
+		if !created[c.SHA] {
+			continue
+		}
+		if worktrees[wt] {
+			return false
+		}
+		for path := range c.Paths {
+			for sid := range rc.editedIn[wt][path] {
+				others = others || sid != id
+			}
+		}
+	}
+	return others
 }
 
 // candidatesFor narrows commits to those that touch the file of an edit in
