@@ -40,7 +40,8 @@ func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error
 
 // After finds what a command authored in each worktree snapshotted before it,
 // in parallel, by root. A worktree that fails (one removed since, say) is
-// left out, and its error joined into the returned one.
+// left out, or has only the changes that could be found (see Changes), and its
+// error is joined into the returned one.
 func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, error) {
 	roots := make([]string, 0, len(pre))
 	for root := range pre {
@@ -65,7 +66,7 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 	wg.Wait()
 	out := map[string][]Change{}
 	for i, root := range roots {
-		if errs[i] == nil && len(changes[i]) > 0 {
+		if len(changes[i]) > 0 {
 			out[root] = changes[i]
 		}
 	}

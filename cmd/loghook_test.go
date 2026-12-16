@@ -429,6 +429,32 @@ func TestLogHookRecordsShellCommandChanges(t *testing.T) {
 	}
 }
 
+// If a file's content from before the command is gone, its changes are unknown:
+// the record says so, and keeps what the command authored in other files.
+func TestLogHookMarksMissingSnapshotContent(t *testing.T) {
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	writeFile(t, filepath.Join(repo, "dirty.go"), "package app\n\nfunc Human() {}\n")
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := shellCommand(t, repo, "make", func() {
+		if err := os.RemoveAll(filepath.Join(state, snapshotsDir, "blobs")); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(repo, "dirty.go"), "package app\n\nfunc Human() {}\n\nfunc Agent() {}\n")
+		writeFile(t, filepath.Join(repo, "new.go"), "package app\n")
+	})
+	if rec.Snapshot != events.SnapshotFailed {
+		t.Errorf("snapshot marker = %q, want %q", rec.Snapshot, events.SnapshotFailed)
+	}
+	want := []events.FileChange{{Path: "new.go", Hunks: [][]string{{"+package app"}}}}
+	if !reflect.DeepEqual(rec.Changes, want) {
+		t.Errorf("changes = %+v, want %+v", rec.Changes, want)
+	}
+}
+
 // Read-only commands aren't snapshotted: a file changed meanwhile (by the
 // developer) isn't recorded as the command's.
 func TestLogHookSkipsReadOnlyShellCommands(t *testing.T) {

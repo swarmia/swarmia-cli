@@ -40,6 +40,10 @@ var ErrBudget = errors.New("snapshot exceeded its time budget")
 // from an unknown commit that must not be credited to the command.
 var ErrUnknownSource = errors.New("git operation in progress with no known source commit")
 
+// errMissingBlob means a file's content from before the command is gone from the
+// store, so what the command authored in that file is unknown.
+var errMissingBlob = errors.New("a file's content from before the command is missing")
+
 // maxFileSize skips files too large to be hand-written source (bundles,
 // fixtures, lockfiles of huge projects); they're never diffed.
 const maxFileSize = 1 << 20
@@ -203,6 +207,8 @@ func (s Store) Discard(id string) { os.Remove(s.pendingPath(id)) }
 // conflict markers, and a stash entry the command popped. If the command left
 // such an operation stopped without saying which commit it applies, nothing
 // is recorded (ErrUnknownSource): a gap beats crediting someone else's lines.
+// A file whose content from before the command is missing is left out, and the
+// other files' changes come with errMissingBlob; any other error comes alone.
 func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]Change, error) {
 	st, err := repo.ReadState()
 	if err != nil {
@@ -229,6 +235,7 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 	}
 
 	var changes []Change
+	var missing error
 	for _, path := range sortedKeys(candidates) {
 		if ctx.Err() != nil {
 			return nil, ErrBudget
@@ -261,6 +268,7 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 			if !prev.Deleted {
 				blob, err := os.ReadFile(s.blobPath(prev.Blob))
 				if err != nil {
+					missing = errMissingBlob
 					continue
 				}
 				before = string(blob)
@@ -289,7 +297,7 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 			changes = append(changes, Change{Path: path, Hunks: hunks})
 		}
 	}
-	return changes, nil
+	return changes, missing
 }
 
 // conflictMarkers returns the lines of content that are git's conflict
