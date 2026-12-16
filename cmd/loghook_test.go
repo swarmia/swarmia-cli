@@ -453,6 +453,9 @@ func TestLogHookMarksMissingSnapshotContent(t *testing.T) {
 	if !reflect.DeepEqual(rec.Changes, want) {
 		t.Errorf("changes = %+v, want %+v", rec.Changes, want)
 	}
+	if out := runReportFor(t, false); !strings.Contains(out, "1 shell command(s) may have edits that weren't recorded") {
+		t.Errorf("report doesn't mention the command:\n%s", out)
+	}
 }
 
 // Read-only commands aren't snapshotted: a file changed meanwhile (by the

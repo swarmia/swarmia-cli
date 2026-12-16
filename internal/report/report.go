@@ -66,8 +66,8 @@ type Session struct {
 	// AILinesByPath is AILinesByRoot in format 2 and earlier, for the
 	// project's worktree alone (see upgrade).
 	AILinesByPath map[string]int `json:"ai_lines_by_path,omitempty"`
-	// ShellUnrecorded counts shell commands whose changes weren't recorded:
-	// snapshotting the worktree around them ran out of time or failed, or the
+	// ShellUnrecorded counts shell commands whose changes weren't recorded, or
+	// not all of them: snapshotting the worktree around them ran out of time or failed, or the
 	// command left a git operation stopped on an unknown commit.
 	ShellUnrecorded int          `json:"shell_unrecorded,omitempty"`
 	Attribution     *Attribution `json:"attribution,omitempty"`

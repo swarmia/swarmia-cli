@@ -317,6 +317,33 @@ func TestBinaryFileTurnedIntoTextAuthorsNothing(t *testing.T) {
 		f.write("dirty.txt", "ho\n")
 		f.write("committed.txt", "hi\n")
 	}), nil)
+
+	if err := os.Remove(filepath.Join(f.repo.Root, "committed.txt")); err != nil {
+		t.Fatal(err)
+	}
+	check(t, f.run(func() { f.write("committed.txt", "hi\n") }), nil)
+
+	// What it held is known again once it is text, though still binary in HEAD.
+	check(t, f.run(func() { f.write("committed.txt", "hi\nnew\n") }), map[string][]string{
+		"committed.txt": {"new"},
+	})
+}
+
+// A command that only rewrote a file with the same content, or restored it from
+// HEAD, authored nothing in it, even if its content from before is missing.
+func TestMissingContentOfFilesTheCommandAuthoredNothingIn(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"restored.go": "package a\n"})
+	f.write("restored.go", "package b\n")
+	f.write("same.go", "package a\n\nvar B = 1\n")
+	pre := f.take()
+	if err := os.RemoveAll(filepath.Join(f.store.Dir, "blobs")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond) // distinct mtimes on coarse filesystems
+	f.write("restored.go", "package a\n")
+	f.write("same.go", "package a\n\nvar B = 1\n")
+	check(t, f.authored(pre), nil)
 }
 
 // A file whose content can't be stored, on a full disk say, is tried again at
@@ -503,6 +530,85 @@ func TestPruneWithUnreadableSnapshots(t *testing.T) {
 	f.prune(nil)
 	if n := f.blobCount(); n != 1 {
 		t.Errorf("%d blobs, want files that don't parse ignored", n)
+	}
+}
+
+func TestPruneReportsBlobsItCannotDelete(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.txt", "1\n")
+	f.take()
+	f.write("a.txt", "2\n")
+	f.take()
+	// A directory with a file in it can't be deleted as a file, even by root.
+	blobs := filepath.Join(f.store.Dir, "blobs")
+	if err := os.MkdirAll(filepath.Join(blobs, "0", "file"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.age()
+	at := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(blobs, "0"), at, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.prune(time.Now(), func() {}); err == nil {
+		t.Error("no error for a blob that can't be deleted")
+	}
+	if n := f.blobCount(); n != 2 {
+		t.Errorf("%d blobs, want the other unused one deleted", n)
+	}
+
+	if err := os.RemoveAll(blobs); err != nil {
+		t.Fatal(err)
+	}
+	f.prune(nil) // nothing was stored yet: no error
+	if err := os.WriteFile(blobs, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.prune(time.Now(), func() {}); err == nil {
+		t.Error("no error for blobs that can't be listed")
+	}
+}
+
+// expiring is a context that runs out of time once expired says so.
+type expiring struct {
+	context.Context
+	expired func() bool
+}
+
+func (c expiring) Err() error {
+	if c.expired() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// A snapshot that runs out of time leaves the next one less to do: what it
+// stored, and what was stored before for the files it didn't get to, is kept.
+func TestSnapshotOverBudgetKeepsWhatItStored(t *testing.T) {
+	f := newFixture(t)
+	takeUntil := func(blobs int) {
+		t.Helper()
+		ctx := expiring{context.Background(), func() bool { return f.blobCount() >= blobs }}
+		if _, err := f.store.Take(ctx, f.repo); !errors.Is(err, ErrBudget) {
+			t.Fatalf("err = %v, want %v", err, ErrBudget)
+		}
+		f.age()
+		f.prune(nil)
+	}
+	f.write("a.txt", "a\n")
+	f.write("b.txt", "b\n")
+	takeUntil(1)
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs, want a.txt's kept", n)
+	}
+	f.take()
+	f.write("a.txt", "new\n")
+	takeUntil(3)
+	if n := f.blobCount(); n != 2 {
+		t.Errorf("%d blobs, want a.txt's new one and b.txt's kept", n)
+	}
+	last := f.store.readLast(f.repo.Root)
+	if last["a.txt"].Blob != blobName([]byte("new\n")) || last["b.txt"].Blob != blobName([]byte("b\n")) {
+		t.Errorf("latest snapshot = %+v", last)
 	}
 }
 

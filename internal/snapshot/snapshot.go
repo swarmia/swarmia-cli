@@ -98,7 +98,8 @@ func (s Store) lastPath(root string) string {
 	return filepath.Join(s.Dir, "last", hex.EncodeToString(sum[:8])+".json")
 }
 
-// Take snapshots the worktree's dirty files.
+// Take snapshots the worktree's dirty files. If it runs out of time, it still
+// keeps what it stored as the worktree's latest, so the next one gets further.
 func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 	st, err := repo.ReadState()
 	if err != nil {
@@ -111,8 +112,14 @@ func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 	last := s.readLast(repo.Root)
 	_, busy := repo.InProgress()
 	snap := Snapshot{Head: st.Head, Files: map[string]Entry{}, Busy: busy, Stash: repo.Stash()}
-	for _, path := range dirty {
+	for i, path := range dirty {
 		if ctx.Err() != nil {
+			for _, path := range dirty[i:] {
+				if e, ok := last[path]; ok {
+					snap.Files[path] = e
+				}
+			}
+			s.writeLast(repo.Root, snap.Files)
 			return Snapshot{}, ErrBudget
 		}
 		snap.Files[path] = s.entry(repo.Root, path, last[path])
@@ -153,8 +160,7 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 		e.Skipped, e.Binary = true, true
 		return e
 	}
-	sum := sha256.Sum256(data)
-	e.Blob = hex.EncodeToString(sum[:])
+	e.Blob = blobName(data)
 	blob := s.blobPath(e.Blob)
 	fi, err = os.Stat(blob)
 	if now := time.Now(); err == nil && now.Sub(fi.ModTime()) > blobGrace/2 {
@@ -164,6 +170,12 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 		_ = writeAtomic(blob, data) // if it fails, Changes finds the content missing
 	}
 	return e
+}
+
+// blobName is the name of a blob with the given content.
+func blobName(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // isBinary reports whether a file's content is binary: it has a NUL byte.
@@ -269,13 +281,15 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 			if !prev.Deleted {
 				blob, err := os.ReadFile(s.blobPath(prev.Blob))
 				if err != nil || prev.Blob == "" {
-					missing = errMissingBlob
+					if prev.Blob != blobName(data) && after != preHead { // else it authored nothing
+						missing = errMissingBlob
+					}
 					continue
 				}
 				before = string(blob)
 			}
 		}
-		if before == after || isBinary([]byte(before)) {
+		if before == after || isBinary([]byte(before)) || prev.Deleted && isBinary([]byte(preHead)) {
 			continue
 		}
 		refs := []string{before, preHead}
@@ -374,7 +388,10 @@ func (s Store) prune(now time.Time, settle func()) error {
 		return err == nil && fi.ModTime().Before(cutoff)
 	}
 	dir := filepath.Join(s.Dir, "blobs")
-	entries, _ := os.ReadDir(dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	var unused []string
 	for _, de := range entries {
 		if path := filepath.Join(dir, de.Name()); isUnused(path) {
@@ -391,12 +408,15 @@ func (s Store) prune(now time.Time, settle func()) error {
 	if inUse, err = s.blobsInUse(); err != nil {
 		return err
 	}
+	var failed error // the last one: they likely all fail for the same reason
 	for _, path := range unused {
 		if isUnused(path) { // not if it was stored again since: entry made it look new
-			os.Remove(path)
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				failed = err
+			}
 		}
 	}
-	return nil
+	return failed
 }
 
 // blobsInUse is the blobs that a worktree's latest snapshot or a command still
