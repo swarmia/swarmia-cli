@@ -56,13 +56,15 @@ type Snapshot struct {
 }
 
 // Entry is one dirty file. Blob names its content in the store; it is empty for
-// a deleted file, and for a file too large or not a regular file (Skipped).
+// a deleted file, and for a file that is too large, not a regular file or binary
+// (Skipped). Binary says it was the latter, so an unchanged one isn't read again.
 type Entry struct {
 	Size    int64  `json:"size"`
 	MtimeNs int64  `json:"mtime_ns"`
 	Blob    string `json:"blob,omitempty"`
 	Deleted bool   `json:"deleted,omitempty"`
 	Skipped bool   `json:"skipped,omitempty"`
+	Binary  bool   `json:"binary,omitempty"`
 }
 
 // Change is what a command authored in one file.
@@ -114,7 +116,8 @@ func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 }
 
 // entry stats a dirty file and stores its content, reusing the previous
-// snapshot's blob when size and mtime are unchanged.
+// snapshot's blob when size and mtime are unchanged. Binary files are never
+// diffed, so their content isn't stored.
 func (s Store) entry(root, path string, prev Entry) Entry {
 	fi, err := os.Lstat(filepath.Join(root, filepath.FromSlash(path)))
 	if err != nil {
@@ -125,10 +128,16 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 		e.Skipped = true
 		return e
 	}
-	if prev.Blob != "" && prev.Size == e.Size && prev.MtimeNs == e.MtimeNs {
-		if _, err := os.Stat(s.blobPath(prev.Blob)); err == nil {
-			e.Blob = prev.Blob
+	if prev.Size == e.Size && prev.MtimeNs == e.MtimeNs {
+		if prev.Binary {
+			e.Skipped, e.Binary = true, true
 			return e
+		}
+		if prev.Blob != "" {
+			if _, err := os.Stat(s.blobPath(prev.Blob)); err == nil {
+				e.Blob = prev.Blob
+				return e
+			}
 		}
 	}
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
@@ -136,15 +145,25 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 		e.Skipped = true
 		return e
 	}
+	if isBinary(data) {
+		e.Skipped, e.Binary = true, true
+		return e
+	}
 	sum := sha256.Sum256(data)
 	e.Blob = hex.EncodeToString(sum[:])
-	if _, err := os.Stat(s.blobPath(e.Blob)); err != nil {
-		if writeAtomic(s.blobPath(e.Blob), data) != nil {
+	path = s.blobPath(e.Blob)
+	if fi, err := os.Stat(path); err != nil {
+		if writeAtomic(path, data) != nil {
 			e.Blob, e.Skipped = "", true
 		}
+	} else if now := time.Now(); now.Sub(fi.ModTime()) > blobGrace/2 {
+		_ = os.Chtimes(path, now, now) // in use again: keep Prune off it until the snapshot is saved
 	}
 	return e
 }
+
+// isBinary reports whether a file's content is binary: it has a NUL byte.
+func isBinary(data []byte) bool { return bytes.IndexByte(data, 0) >= 0 }
 
 // Pending is what was snapshotted before a command: a Snapshot per worktree,
 // by root.
@@ -226,7 +245,7 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 			continue // untouched by the command
 		}
 		data, err := os.ReadFile(full)
-		if err != nil || bytes.IndexByte(data, 0) >= 0 {
+		if err != nil || isBinary(data) {
 			continue // unreadable or binary
 		}
 		after := string(data)
@@ -303,43 +322,94 @@ func gitShow(ctx context.Context, root, rev, path string) (string, error) {
 	return string(out), nil
 }
 
+const (
+	// pruneInterval is how often Prune does anything.
+	pruneInterval = 10 * time.Minute
+	// blobGrace is how long a blob is kept that no snapshot refers to. A hook
+	// stores blobs before the snapshot that refers to them, so it has to be
+	// longer than a hook takes.
+	blobGrace = 10 * time.Minute
+	// pruneBudget is the most time Prune spends deleting blobs, as the agent
+	// waits for it. The next command continues where it stopped.
+	pruneBudget = 50 * time.Millisecond
+)
+
 // Prune removes snapshots of commands that never reported back (the agent was
-// interrupted), and the latest snapshots of worktrees, the working sets of
-// sessions and the blobs nothing has used for a while. It is cheap to call
-// often: it does nothing if it ran within the last hour.
-func (s Store) Prune(now time.Time) {
+// interrupted), the latest snapshots of worktrees and the working sets of
+// sessions that nothing has used for a while, and the blobs no remaining
+// snapshot refers to. A file that changes between commands leaves a blob behind
+// each time, so those go soon. It is cheap to call often: it does nothing if it
+// ran within the last pruneInterval.
+func (s Store) Prune(now time.Time) { s.prune(now, pruneBudget) }
+
+func (s Store) prune(now time.Time, budget time.Duration) {
 	marker := filepath.Join(s.Dir, "pruned")
-	if fi, err := os.Stat(marker); err == nil && now.Sub(fi.ModTime()) < time.Hour {
+	if fi, err := os.Stat(marker); err == nil && now.Sub(fi.ModTime()) < pruneInterval {
 		return
 	}
 	_ = writeAtomic(marker, nil)
 	week := now.Add(-7 * 24 * time.Hour)
-	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour), nil)
-	removeOlderThan(filepath.Join(s.Dir, "last"), week, nil)
-	removeOlderThan(filepath.Join(s.Dir, "sessions"), week, nil)
+	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour))
+	removeOlderThan(filepath.Join(s.Dir, "last"), week)
+	removeOlderThan(filepath.Join(s.Dir, "sessions"), week)
 	os.Remove(filepath.Join(s.Dir, "last.json")) // where older binaries kept the one worktree's
+	if !s.pruneBlobs(now.Add(-blobGrace), time.Now().Add(budget)) {
+		os.Remove(marker) // so the next command continues
+	}
+}
+
+// pruneBlobs removes the blobs older than cutoff that neither a worktree's
+// latest snapshot nor a command still running refers to. It stops at the
+// deadline, but only after removing at least one, and reports whether it got
+// through them all.
+func (s Store) pruneBlobs(cutoff, deadline time.Time) bool {
 	keep := map[string]bool{}
-	entries, _ := os.ReadDir(filepath.Join(s.Dir, "last"))
-	for _, de := range entries {
-		var last map[string]Entry
-		if data, err := os.ReadFile(filepath.Join(s.Dir, "last", de.Name())); err == nil && json.Unmarshal(data, &last) == nil {
-			for _, e := range last {
+	eachJSON(filepath.Join(s.Dir, "last"), func(files map[string]Entry) {
+		for _, e := range files {
+			keep[e.Blob] = true
+		}
+	})
+	eachJSON(filepath.Join(s.Dir, "pending"), func(p Pending) {
+		for _, snap := range p {
+			for _, e := range snap.Files {
 				keep[e.Blob] = true
 			}
 		}
+	})
+	dir := filepath.Join(s.Dir, "blobs")
+	entries, _ := os.ReadDir(dir)
+	removed := false
+	for _, de := range entries {
+		if keep[de.Name()] {
+			continue
+		}
+		if removed && time.Now().After(deadline) {
+			return false
+		}
+		if fi, err := de.Info(); err == nil && fi.ModTime().Before(cutoff) {
+			removed = os.Remove(filepath.Join(dir, de.Name())) == nil || removed
+		}
 	}
-	removeOlderThan(filepath.Join(s.Dir, "blobs"), week, keep)
+	return true
 }
 
-func removeOlderThan(dir string, cutoff time.Time, keep map[string]bool) {
+// eachJSON calls f with each file in dir that parses as a T.
+func eachJSON[T any](dir string, f func(T)) {
+	entries, _ := os.ReadDir(dir)
+	for _, de := range entries {
+		var v T
+		if data, err := os.ReadFile(filepath.Join(dir, de.Name())); err == nil && json.Unmarshal(data, &v) == nil {
+			f(v)
+		}
+	}
+}
+
+func removeOlderThan(dir string, cutoff time.Time) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	for _, de := range entries {
-		if keep[de.Name()] {
-			continue
-		}
 		if fi, err := de.Info(); err == nil && fi.ModTime().Before(cutoff) {
 			os.Remove(filepath.Join(dir, de.Name()))
 		}

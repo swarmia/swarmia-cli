@@ -222,6 +222,202 @@ func TestPruneRemovesStalePendingSnapshots(t *testing.T) {
 	}
 }
 
+// blobCount is how many file contents the store holds.
+func (f *fixture) blobCount() int {
+	entries, _ := os.ReadDir(filepath.Join(f.store.Dir, "blobs"))
+	return len(entries)
+}
+
+func (f *fixture) take() Snapshot {
+	f.t.Helper()
+	snap, err := f.store.Take(context.Background(), f.repo)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return snap
+}
+
+// age makes everything in the store look as if it was written d ago.
+func (f *fixture) age(d time.Duration) {
+	f.t.Helper()
+	at := time.Now().Add(-d)
+	err := filepath.WalkDir(f.store.Dir, func(path string, de os.DirEntry, err error) error {
+		if err != nil || de.IsDir() {
+			return err
+		}
+		return os.Chtimes(path, at, at)
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// Binary files are never diffed, so their content isn't stored, and an
+// unchanged one isn't read again.
+func TestBinaryFilesAreNotStored(t *testing.T) {
+	f := newFixture(t)
+	f.write("dev.db", "text first\n\x00\x01") // the NUL isn't at the start
+	first := f.take().Files["dev.db"]
+	if !first.Binary || !first.Skipped || first.Blob != "" {
+		t.Errorf("entry = %+v, want it skipped as binary", first)
+	}
+	if n := f.blobCount(); n != 0 {
+		t.Errorf("stored %d blobs for a binary file", n)
+	}
+
+	// Text of the same size and mtime would be stored if the file was read.
+	path := filepath.Join(f.repo.Root, "dev.db")
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write("dev.db", strings.Repeat("x", int(fi.Size())))
+	if err := os.Chtimes(path, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if again := f.take().Files["dev.db"]; again != first {
+		t.Errorf("entry = %+v, want %+v without reading the file again", again, first)
+	}
+
+	later := fi.ModTime().Add(time.Second)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if e := f.take().Files["dev.db"]; e.Binary || e.Skipped || e.Blob == "" {
+		t.Errorf("entry = %+v, want a file that became text stored", e)
+	}
+}
+
+// What a binary file held isn't known after the command, so text in its place
+// (here the same text in another encoding) isn't credited to the command.
+func TestBinaryFileTurnedIntoTextAuthorsNothing(t *testing.T) {
+	f := newFixture(t)
+	f.write("notes.txt", "h\x00i\x00\n\x00")
+	check(t, f.run(func() { f.write("notes.txt", "hi\n") }), nil)
+}
+
+// A file that changes between commands leaves a blob behind each time. Those
+// go once they're older than any hook that may still be about to use them.
+func TestPruneRemovesBlobsNoSnapshotRefersTo(t *testing.T) {
+	f := newFixture(t)
+	f.write("dev.log", "one\n")
+	f.take()
+	f.write("dev.log", "one\ntwo\n")
+	latest := f.take().Files["dev.log"]
+
+	f.store.Prune(time.Now())
+	if n := f.blobCount(); n != 2 {
+		t.Fatalf("%d blobs after pruning fresh ones, want both kept", n)
+	}
+	f.age(blobGrace + time.Minute)
+	f.store.Prune(time.Now())
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs left, want only the latest snapshot's", n)
+	}
+	if _, err := os.Stat(f.store.blobPath(latest.Blob)); err != nil {
+		t.Errorf("the latest snapshot's blob was pruned: %v", err)
+	}
+}
+
+// A command may run for longer than blobs are kept, while other commands'
+// snapshots move on. What it started from must still be there when it ends.
+func TestPruneKeepsBlobsOfARunningCommand(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n\nfunc Human() {}\n")
+	if err := f.store.Save("slow", Pending{f.repo.Root: f.take()}); err != nil {
+		t.Fatal(err)
+	}
+	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
+	f.take() // another command's: the worktree's latest no longer has the first content
+	f.age(blobGrace + time.Minute)
+	f.store.Prune(time.Now())
+
+	pre, ok := f.store.Load("slow")
+	if !ok {
+		t.Fatal("the running command's snapshot was pruned")
+	}
+	changes, err := f.store.Changes(context.Background(), f.repo, pre[f.repo.Root])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 1 || changes[0].Path != "a.go" {
+		t.Fatalf("changes = %+v, want the command's edit to a.go", changes)
+	}
+	for _, h := range changes[0].Hunks {
+		for _, l := range h.Lines {
+			if l.Added && strings.Contains(l.Text, "Human") {
+				t.Errorf("credited the command with %q", l.Text)
+			}
+		}
+	}
+}
+
+// A file that gets back content an old blob holds uses that blob again. Until
+// its snapshot is saved, only the blob's age keeps it from being pruned.
+func TestReusedBlobCountsAsFresh(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n")
+	old := f.take().Files["a.go"]
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	f.take()
+	f.age(blobGrace + time.Minute)
+	f.write("a.go", "package a\n")
+	if again := f.take().Files["a.go"]; again.Blob != old.Blob {
+		t.Fatalf("blob = %s, want %s again", again.Blob, old.Blob)
+	}
+	fi, err := os.Stat(f.store.blobPath(old.Blob))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if age := time.Since(fi.ModTime()); age > time.Minute {
+		t.Errorf("a blob in use again looks %v old", age)
+	}
+}
+
+// Pruning has a time budget, as the agent waits for it. Out of it, it still
+// removes one blob, and the next command continues without waiting for the
+// interval, so a large backlog goes over several commands.
+func TestPruneContinuesWhereItsBudgetRanOut(t *testing.T) {
+	f := newFixture(t)
+	for _, content := range []string{"1\n", "2\n", "3\n", "4\n"} {
+		f.write("a.txt", content)
+		f.take()
+	}
+	f.age(time.Hour)
+	for want := 3; want >= 1; want-- {
+		f.store.prune(time.Now(), -time.Second)
+		if n := f.blobCount(); n != want {
+			t.Fatalf("%d blobs left, want %d", n, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.store.Dir, "pruned")); err != nil {
+		t.Errorf("not marked as pruned once done: %v", err)
+	}
+}
+
+// Prune does nothing until its interval has passed.
+func TestPruneIsPaced(t *testing.T) {
+	f := newFixture(t)
+	f.store.Prune(time.Now())
+	f.write("a.txt", "1\n")
+	f.take()
+	f.write("a.txt", "2\n")
+	f.take()
+	old := time.Now().Add(-time.Hour)
+	blobs, _ := filepath.Glob(filepath.Join(f.store.Dir, "blobs", "*"))
+	for _, b := range blobs {
+		os.Chtimes(b, old, old)
+	}
+	f.store.Prune(time.Now())
+	if n := f.blobCount(); n != 2 {
+		t.Errorf("%d blobs, want none pruned within the interval", n)
+	}
+	f.store.Prune(time.Now().Add(pruneInterval + time.Second))
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs after the interval, want 1", n)
+	}
+}
+
 // Out of time, both sides give up with ErrBudget rather than record partial
 // (or, with a base missing, inflated) changes.
 func TestSnapshotsStopAtTheBudget(t *testing.T) {
