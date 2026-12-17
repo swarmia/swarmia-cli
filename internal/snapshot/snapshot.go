@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,24 +108,35 @@ func (s Store) blobPath(sum string) string { return filepath.Join(s.Dir, "blobs"
 // lastPath keeps a worktree's latest snapshot, whose blobs the next one
 // reuses.
 func (s Store) lastPath(root string) string {
+	return filepath.Join(s.Dir, "last", rootKey(root)+".json")
+}
+
+// rootKey names a worktree's files in the store.
+func rootKey(root string) string {
 	sum := sha256.Sum256([]byte(root))
-	return filepath.Join(s.Dir, "last", hex.EncodeToString(sum[:8])+".json")
+	return hex.EncodeToString(sum[:8])
 }
 
 // Take snapshots the worktree's dirty files. If it runs out of time, it still
 // keeps what it stored as the worktree's latest, so the next one gets further.
+// If it got nowhere, it counts that against the worktree (see slowFor).
 func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
+	index := indexStamp(repo)
 	st, err := repo.ReadState()
 	if err != nil {
 		return Snapshot{}, err
 	}
 	dirty, err := dirtyPaths(ctx, repo.Root)
 	if err != nil {
+		if errors.Is(err, ErrBudget) {
+			s.markSlow(repo.Root, index)
+		}
 		return Snapshot{}, err
 	}
 	last := s.readLast(repo.Root)
 	_, busy := repo.InProgress()
 	snap := Snapshot{Head: st.Head, Files: map[string]Entry{}, Busy: busy, Stash: repo.Stash()}
+	read := false
 	for i, path := range dirty {
 		if ctx.Err() != nil {
 			for _, path := range dirty[i:] {
@@ -133,45 +145,54 @@ func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 				}
 			}
 			s.writeLast(repo.Root, snap.Files)
+			if read {
+				s.clearSlow(repo.Root)
+			} else {
+				s.markSlow(repo.Root, index) // the next one would stop at the same file
+			}
 			return Snapshot{}, ErrBudget
 		}
-		snap.Files[path] = s.entry(repo.Root, path, last[path])
+		e, fresh := s.entry(repo.Root, path, last[path])
+		snap.Files[path] = e
+		read = read || fresh
 	}
 	s.writeLast(repo.Root, snap.Files)
+	s.clearSlow(repo.Root)
 	return snap, nil
 }
 
 // entry stats a dirty file and stores its content, reusing the previous
 // snapshot's blob when size and mtime are unchanged. Binary files are never
-// diffed, so their content isn't stored.
-func (s Store) entry(root, path string, prev Entry) Entry {
+// diffed, so their content isn't stored. read says it read the file's content,
+// which the next snapshot needn't do again unless the file changes.
+func (s Store) entry(root, path string, prev Entry) (e Entry, read bool) {
 	fi, err := os.Lstat(filepath.Join(root, filepath.FromSlash(path)))
 	if err != nil {
-		return Entry{Deleted: true}
+		return Entry{Deleted: true}, false
 	}
-	e := Entry{Size: fi.Size(), MtimeNs: fi.ModTime().UnixNano()}
+	e = Entry{Size: fi.Size(), MtimeNs: fi.ModTime().UnixNano()}
 	if !fi.Mode().IsRegular() || fi.Size() > maxFileSize {
 		e.Skipped = true
-		return e
+		return e, false
 	}
 	unchanged := prev.Size == e.Size && prev.MtimeNs == e.MtimeNs
 	if unchanged && prev.Binary {
 		e.Skipped, e.Binary = true, true
-		return e
+		return e, false
 	}
 	if unchanged && prev.Blob != "" {
 		if _, err := os.Stat(s.blobPath(prev.Blob)); err == nil {
 			e.Blob = prev.Blob
-			return e
+			return e, false
 		}
 	}
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
 	if err != nil {
-		return e
+		return e, false
 	}
 	if isBinary(data) {
 		e.Skipped, e.Binary = true, true
-		return e
+		return e, true
 	}
 	e.Blob = blobName(data)
 	blob := s.blobPath(e.Blob)
@@ -182,7 +203,7 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 	if err != nil {
 		_ = writeAtomic(blob, data) // if it fails, Changes finds the content missing
 	}
-	return e
+	return e, true
 }
 
 // blobName is the name of a blob with the given content.
@@ -238,7 +259,10 @@ func (s Store) Discard(id string) { os.Remove(s.claimedPath(id)) }
 // is recorded (ErrUnknownSource): a gap beats crediting someone else's lines.
 // A file whose content from before the command is missing is left out, and the
 // other files' changes come with errMissingBlob; any other error comes alone.
+// If git status runs out of time, it counts that against the worktree (see
+// slowFor).
 func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]Change, error) {
+	index := indexStamp(repo)
 	st, err := repo.ReadState()
 	if err != nil {
 		return nil, err
@@ -253,8 +277,12 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 	}
 	dirty, err := dirtyPaths(ctx, repo.Root)
 	if err != nil {
+		if errors.Is(err, ErrBudget) {
+			s.markSlow(repo.Root, index)
+		}
 		return nil, err
 	}
+	s.clearSlow(repo.Root)
 	candidates := map[string]bool{}
 	for path := range pre.Files {
 		candidates[path] = true
@@ -374,9 +402,10 @@ const (
 
 // Prune removes snapshots of commands that never reported back (the agent was
 // interrupted), the latest snapshots of worktrees and the working sets of
-// sessions that nothing has used for a while, and the blobs no remaining
-// snapshot refers to. A file that changes between commands leaves a blob behind
-// each time, so those go soon.
+// sessions that nothing has used for a while, counts of slow worktrees that
+// Before no longer skips, and the blobs no remaining snapshot refers to. A
+// file that changes between commands leaves a blob behind each time, so those
+// go soon.
 //
 // It reads every snapshot and may wait for pruneSettle, so it is for background
 // runs, not for hooks. It does nothing while another run prunes.
@@ -400,6 +429,7 @@ func (s Store) prune(now time.Time, settle func()) error {
 	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour))
 	removeOlderThan(filepath.Join(s.Dir, "last"), week)
 	removeOlderThan(filepath.Join(s.Dir, "sessions"), week)
+	removeOlderThan(filepath.Join(s.Dir, "slow"), now.Add(-slowFor))
 	os.Remove(filepath.Join(s.Dir, "last.json")) // where older binaries kept the one worktree's
 
 	inUse, err := s.blobsInUse()
@@ -531,6 +561,93 @@ func dirtyPaths(ctx context.Context, root string) ([]string, error) {
 		}
 	}
 	return paths, nil
+}
+
+// slowFor is how long Before skips a worktree after slowStrikes snapshots in a
+// row there ran out of time without getting anywhere, each within slowFor of
+// the one before: git status didn't finish, or no file was read. The next would likely stop at the same point, adding the
+// whole Budget to every command for nothing. One such snapshot isn't enough: a
+// cold file cache or a busy machine can slow a single git status down. A
+// change to the worktree's index ends the skip sooner: the agent's own git
+// status refreshes a stale index, the usual cause, and git add or a checkout
+// change what status has to look at.
+const slowFor = 10 * time.Minute
+
+const slowStrikes = 2
+
+// errSkipped is Before's error for a worktree it skipped (see slowFor).
+var errSkipped = fmt.Errorf("skipped: recent snapshots there got nowhere: %w", ErrBudget)
+
+// slow counts the snapshots in a row of a worktree that got nowhere with its
+// index as it is: when the latest was, and the index's stamp from before it
+// started.
+type slow struct {
+	At      time.Time `json:"at"`
+	Index   stamp     `json:"index"`
+	Strikes int       `json:"strikes"`
+}
+
+// stamp is a file's size, mtime and, where there is one, ID (see fileID);
+// zero if it doesn't exist.
+type stamp struct {
+	Size    int64  `json:"size"`
+	MtimeNs int64  `json:"mtime_ns"`
+	ID      uint64 `json:"id,omitempty"`
+}
+
+// indexStamp is the stamp of the worktree's index, which git rewrites
+// whenever it changes.
+func indexStamp(repo gitrepo.Repo) stamp {
+	fi, err := os.Stat(filepath.Join(repo.GitDir, "index"))
+	if err != nil {
+		return stamp{}
+	}
+	return stamp{Size: fi.Size(), MtimeNs: fi.ModTime().UnixNano(), ID: fileID(fi)}
+}
+
+func (s Store) slowPath(root string) string {
+	return filepath.Join(s.Dir, "slow", rootKey(root)+".json")
+}
+
+// markSlow counts a snapshot of the worktree at root that got nowhere, with its
+// index as it was before that snapshot started. One with another index, or
+// slowFor after the last, starts the count again.
+func (s Store) markSlow(root string, index stamp) {
+	sl := slow{At: time.Now(), Index: index, Strikes: 1}
+	if prev, ok := s.readSlow(root); ok && prev.Index == index && recent(prev.At, sl.At) {
+		sl.Strikes = prev.Strikes + 1
+	}
+	if data, err := json.Marshal(sl); err == nil {
+		_ = writeAtomic(s.slowPath(root), data)
+	}
+}
+
+// clearSlow ends the count for the worktree at root: its git status finished
+// in time.
+func (s Store) clearSlow(root string) { os.Remove(s.slowPath(root)) }
+
+func (s Store) readSlow(root string) (slow, bool) {
+	var sl slow
+	data, err := os.ReadFile(s.slowPath(root))
+	if err != nil || json.Unmarshal(data, &sl) != nil {
+		return slow{}, false
+	}
+	return sl, true
+}
+
+// isSlow reports whether Before should skip the worktree at now: the latest
+// slowStrikes snapshots there got nowhere, the last less than slowFor ago, and
+// its index hasn't changed since.
+func (s Store) isSlow(repo gitrepo.Repo, now time.Time) bool {
+	sl, ok := s.readSlow(repo.Root)
+	return ok && sl.Strikes >= slowStrikes && recent(sl.At, now) && indexStamp(repo) == sl.Index
+}
+
+// recent reports whether now is less than slowFor after at. A clock that went
+// back makes nothing recent.
+func recent(at, now time.Time) bool {
+	since := now.Sub(at)
+	return since >= 0 && since < slowFor
 }
 
 func (s Store) readLast(root string) map[string]Entry {

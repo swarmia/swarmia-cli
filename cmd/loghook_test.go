@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/fslock"
+	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 	"github.com/swarmia/swarmia-cli/internal/report"
 	"github.com/swarmia/swarmia-cli/internal/snapshot"
 )
@@ -480,6 +483,62 @@ func TestLogHookLeavesAClaimedSnapshot(t *testing.T) {
 	hook(t, event("PostToolUse"))
 	if left, _ := os.ReadDir(filepath.Join(state, snapshotsDir, "pending")); len(left) != 1 {
 		t.Errorf("pending = %v, want the claimed snapshot", left)
+	}
+}
+
+// A worktree whose snapshots got nowhere in time is skipped by later commands,
+// which are still snapshotted in the others, until its index changes. Each
+// skip is marked over-budget, so report counts it.
+func TestShellCommandSkipsSlowWorktree(t *testing.T) {
+	parent := tempDir(t)
+	app, lib := newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "lib"))
+	projectIn(t, app)
+	state, err := repoStateDir(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowLib, err := gitrepo.Find(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	store := snapshot.Store{Dir: filepath.Join(state, snapshotsDir)}
+	for range 2 {
+		if _, err := store.Take(done, slowLib); !errors.Is(err, snapshot.ErrBudget) {
+			t.Fatalf("Take = %v, want ErrBudget", err)
+		}
+	}
+
+	write := func(name string) func() {
+		return func() {
+			writeFile(t, filepath.Join(app, name), "package app\n\nvar X = 1\n")
+			writeFile(t, filepath.Join(lib, name), "package lib\n\nvar X = 1\n")
+		}
+	}
+	rec := shellCommand(t, app, "make -C ../lib", write("a.go"))
+	if want := []string{" a.go"}; !reflect.DeepEqual(changed(rec), want) || !reflect.DeepEqual(rec.Snapshotted, []string{app}) {
+		t.Errorf("changes = %q, snapshotted = %q; want %q in app only", changed(rec), rec.Snapshotted, want)
+	}
+	path, err := eventsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pre := recs[len(recs)-2]; pre.Snapshot != events.SnapshotOverBudget || !reflect.DeepEqual(pre.Snapshotted, []string{app}) {
+		t.Errorf("PreToolUse: snapshot = %q, snapshotted = %q; want %q, app only", pre.Snapshot, pre.Snapshotted, events.SnapshotOverBudget)
+	}
+	if out := runReportFor(t, false); !strings.Contains(out, "1 shell command(s) may have edits that weren't recorded") {
+		t.Errorf("report doesn't count the command:\n%s", out)
+	}
+
+	git(t, lib, "add", "a.go")
+	rec = shellCommand(t, app, "make -C ../lib", write("b.go"))
+	if want := []string{" b.go", lib + " b.go"}; !reflect.DeepEqual(changed(rec), want) || rec.Snapshot != "" {
+		t.Errorf("after lib's index changed: changes = %q, snapshot = %q; want %q", changed(rec), rec.Snapshot, want)
 	}
 }
 

@@ -1,0 +1,327 @@
+package snapshot
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/swarmia/swarmia-cli/internal/gitrepo"
+)
+
+// expiresAfter is a context that runs out of time once Err has been asked n
+// times. Take asks after git status and before each file; Changes the same.
+func expiresAfter(n int) context.Context {
+	calls := 0
+	return expiring{context.Background(), func() bool {
+		calls++
+		return calls > n
+	}}
+}
+
+// before runs Before on one worktree.
+func (f *fixture) before(repo gitrepo.Repo) (Pending, error) {
+	f.t.Helper()
+	return f.store.Before(context.Background(), []gitrepo.Repo{repo})
+}
+
+// wantSkipped fails unless Before skips the worktree.
+func (f *fixture) wantSkipped(repo gitrepo.Repo) {
+	f.t.Helper()
+	pre, err := f.before(repo)
+	if len(pre) != 0 || !errors.Is(err, errSkipped) || !errors.Is(err, ErrBudget) {
+		f.t.Fatalf("Before = %v, %v; want it skipped, with ErrBudget", pre, err)
+	}
+}
+
+// wantSnapshotted fails unless Before snapshots the worktree.
+func (f *fixture) wantSnapshotted(repo gitrepo.Repo) {
+	f.t.Helper()
+	pre, err := f.before(repo)
+	if err != nil || len(pre) != 1 {
+		f.t.Fatalf("Before = %v, %v; want it snapshotted", pre, err)
+	}
+}
+
+// statusOverBudget runs a snapshot whose git status runs out of time.
+func (f *fixture) statusOverBudget(repo gitrepo.Repo) {
+	f.t.Helper()
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.store.Take(done, repo); !errors.Is(err, ErrBudget) {
+		f.t.Fatalf("Take = %v, want ErrBudget", err)
+	}
+}
+
+// slowDown runs as many snapshots in a row that get nowhere as it takes for
+// Before to skip the worktree.
+func (f *fixture) slowDown(repo gitrepo.Repo) {
+	f.t.Helper()
+	for range slowStrikes {
+		f.statusOverBudget(repo)
+	}
+}
+
+// Snapshots whose git status runs out of time again and again would be no
+// luckier with the next command, so the worktree is skipped until its index
+// changes: the agent's own git status refreshing a stale one, say. One alone
+// isn't enough: it may have met a cold file cache.
+func TestWorktreeIsSkippedUntilItsIndexChanges(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	for range slowStrikes - 1 {
+		f.statusOverBudget(f.repo)
+	}
+	if _, err := f.store.Take(context.Background(), f.repo); err != nil {
+		t.Fatalf("Take after fewer than slowStrikes: %v", err)
+	}
+	f.slowDown(f.repo)
+	f.wantSkipped(f.repo)
+	f.wantSkipped(f.repo) // a skip doesn't end it
+
+	f.git(f.repo.Root, "add", "a.go")
+	f.wantSnapshotted(f.repo)
+}
+
+// Only snapshots in a row count: one whose git status finished in between, or
+// a change to the index, starts the count again.
+func TestOnlySnapshotsInARowCount(t *testing.T) {
+	for name, between := range map[string]func(f *fixture){
+		"snapshot":     func(f *fixture) { f.take() },
+		"index change": func(f *fixture) { f.git(f.repo.Root, "add", "a.go") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.commit(map[string]string{"a.go": "package a\n"})
+			f.write("a.go", "package a\n\nfunc A() {}\n")
+			f.statusOverBudget(f.repo)
+			between(f)
+			for range slowStrikes - 1 {
+				f.statusOverBudget(f.repo)
+			}
+			f.wantSnapshotted(f.repo)
+		})
+	}
+}
+
+// The worktree is skipped for slowFor at most.
+func TestWorktreeIsSkippedForAWhile(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	f.slowDown(f.repo)
+	sl, ok := f.store.readSlow(f.repo.Root)
+	if !ok || sl.Strikes != slowStrikes {
+		t.Fatalf("slow = %+v, %v; want %d strikes", sl, ok, slowStrikes)
+	}
+	for _, tc := range []struct {
+		at   time.Time
+		want bool
+	}{
+		{sl.At, true},
+		{sl.At.Add(slowFor - time.Nanosecond), true},
+		{sl.At.Add(slowFor), false},
+		{sl.At.Add(-time.Second), false}, // the clock went back: don't trust the count
+	} {
+		if got := f.store.isSlow(f.repo, tc.at); got != tc.want {
+			t.Errorf("isSlow %v after the last strike = %v, want %v", tc.at.Sub(sl.At), got, tc.want)
+		}
+	}
+
+	f.age()
+	f.prune(nil)
+	if _, err := os.Stat(f.store.slowPath(f.repo.Root)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Prune left the expired count: %v", err)
+	}
+	f.wantSnapshotted(f.repo)
+}
+
+// A snapshot that runs out of time while reading files keeps what it read (see
+// TestSnapshotOverBudgetKeepsWhatItStored), so the next one gets further: it
+// doesn't count against the worktree, and ends the count. A binary file
+// counts as read: the next one doesn't read it.
+func TestSnapshotsThatReadFilesAreNotSkipped(t *testing.T) {
+	for _, first := range []string{"a\n", "a\x00"} {
+		f := newFixture(t)
+		f.write("a.txt", first)
+		f.write("b.txt", "b\n")
+		f.write("c.txt", "c\n")
+		f.statusOverBudget(f.repo)
+		// After git status, a.txt; then after a.txt again, b.txt.
+		for n, file := range []string{"a.txt", "b.txt"} {
+			if _, err := f.store.Take(expiresAfter(n+2), f.repo); !errors.Is(err, ErrBudget) {
+				t.Fatalf("Take = %v, want ErrBudget", err)
+			}
+			if e := f.store.readLast(f.repo.Root)[file]; e.Blob == "" && !e.Binary {
+				t.Fatalf("%s = %+v, want it read before the budget ran out", file, e)
+			}
+			if sl, ok := f.store.readSlow(f.repo.Root); ok {
+				t.Fatalf("after reading %s: %+v, want the count ended", file, sl)
+			}
+		}
+		f.statusOverBudget(f.repo)
+		f.wantSnapshotted(f.repo)
+	}
+}
+
+// One that runs out of time before it reads any file would stop at the same
+// file next time, even if it got through files it had read before.
+func TestSnapshotsThatReadNoFileAreSkipped(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.txt", "a\n")
+	f.take()
+	f.write("b.txt", "b\n")
+	last, err := os.Stat(f.store.lastPath(f.repo.Root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond) // distinct mtimes on coarse filesystems
+
+	// After git status and a.txt, unchanged since the last snapshot.
+	for range slowStrikes {
+		if _, err := f.store.Take(expiresAfter(2), f.repo); !errors.Is(err, ErrBudget) {
+			t.Fatalf("Take = %v, want ErrBudget", err)
+		}
+	}
+	if fi, err := os.Stat(f.store.lastPath(f.repo.Root)); err != nil || !fi.ModTime().After(last.ModTime()) {
+		t.Fatalf("the latest snapshot wasn't saved, so git status ran out of time instead: %v", err)
+	}
+	f.wantSkipped(f.repo)
+}
+
+// After a command, git status running out of time counts against the worktree
+// too. A command that changed too many files to diff in time doesn't: the next
+// one likely changes fewer, and git status did finish, which ends the count.
+func TestChangesOverBudget(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	pre := f.take()
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	statusOverBudget := func() {
+		t.Helper()
+		if _, err := f.store.Changes(done, f.repo, pre); !errors.Is(err, ErrBudget) {
+			t.Fatalf("Changes = %v, want ErrBudget", err)
+		}
+	}
+
+	statusOverBudget()
+	if _, err := f.store.Changes(expiresAfter(1), f.repo, pre); !errors.Is(err, ErrBudget) {
+		t.Fatalf("Changes = %v, want ErrBudget", err)
+	}
+	for range slowStrikes - 1 {
+		statusOverBudget()
+	}
+	f.wantSnapshotted(f.repo)
+
+	for range slowStrikes {
+		statusOverBudget()
+	}
+	f.wantSkipped(f.repo)
+}
+
+// Each worktree has its own index and is skipped on its own: a linked
+// worktree's index isn't the main one's.
+func TestWorktreesAreSkippedOneByOne(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	dir := filepath.Join(t.TempDir(), "linked")
+	f.git(f.repo.Root, "worktree", "add", "-q", "-b", "linked", dir)
+	linked, err := gitrepo.Find(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linked.GitDir == f.repo.GitDir {
+		t.Fatal("the linked worktree shares the main one's git directory")
+	}
+	f.slowDown(linked)
+	f.wantSnapshotted(f.repo)
+	f.wantSkipped(linked)
+
+	f.write("b.go", "package a\n")
+	f.git(f.repo.Root, "add", "b.go") // the main worktree's index
+	f.wantSkipped(linked)
+	f.git(linked.Root, "reset", "-q") // rewrites the linked worktree's index
+	f.wantSnapshotted(linked)
+}
+
+// ageSlow moves the worktree's latest strike back by d.
+func (f *fixture) ageSlow(d time.Duration) {
+	f.t.Helper()
+	sl, ok := f.store.readSlow(f.repo.Root)
+	if !ok {
+		f.t.Fatal("no strikes")
+	}
+	sl.At = sl.At.Add(-d)
+	data, err := json.Marshal(sl)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := writeAtomic(f.store.slowPath(f.repo.Root), data); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// Strikes slowFor apart aren't in a row, whether or not Prune removed the
+// older one: two cold caches hours apart don't make a worktree slow, and once
+// a skip ends, it takes slowStrikes more to start another.
+func TestStrikesFarApartDontCount(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	f.statusOverBudget(f.repo)
+	f.ageSlow(slowFor)
+	for range slowStrikes - 1 {
+		f.statusOverBudget(f.repo)
+	}
+	f.wantSnapshotted(f.repo)
+
+	f.slowDown(f.repo)
+	f.wantSkipped(f.repo)
+	f.ageSlow(slowFor) // the skip ends, and the next snapshot gets nowhere again
+	for range slowStrikes - 1 {
+		f.statusOverBudget(f.repo)
+	}
+	f.wantSnapshotted(f.repo)
+}
+
+// Git writes the index by renaming a new file over it. Where mtimes are coarse,
+// a rewrite in the same second with the same size, as git add of a changed
+// file makes, still ends the skip.
+func TestIndexRewriteKeepingSizeAndMtimeEndsTheSkip(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no file IDs on Windows; NTFS mtimes show every write")
+	}
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	f.slowDown(f.repo)
+	f.wantSkipped(f.repo)
+
+	index := filepath.Join(f.repo.GitDir, "index")
+	before, err := os.Stat(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := index + ".lock"
+	if err := os.WriteFile(lock, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(lock, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(lock, index); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(index); err != nil || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("the rewrite changed the index's size or mtime: %v", err)
+	}
+	f.wantSnapshotted(f.repo)
+}

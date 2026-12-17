@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 )
@@ -20,12 +21,19 @@ const MaxRepos = 8
 const maxWorkingSet = 32
 
 // Before snapshots each worktree, in parallel. A worktree that fails is left
-// out of the result, and its error joined into the returned one.
+// out of the result, and its error joined into the returned one. So is one
+// where recent snapshots got nowhere (see slowFor), which it skips, with an
+// error that is ErrBudget.
 func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error) {
 	snaps := make([]Snapshot, len(repos))
 	errs := make([]error, len(repos))
+	now := time.Now()
 	var wg sync.WaitGroup
 	for i, repo := range repos {
+		if s.isSlow(repo, now) {
+			errs[i] = errSkipped
+			continue
+		}
 		wg.Go(func() { snaps[i], errs[i] = s.Take(ctx, repo) })
 	}
 	wg.Wait()
