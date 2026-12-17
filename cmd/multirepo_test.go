@@ -485,7 +485,8 @@ func TestBackgroundRunLogsFailedDelivery(t *testing.T) {
 }
 
 // A process run prunes the snapshots, even when the rest of it fails, as it
-// would on a full disk. Hooks don't: the agent waits for them.
+// would on a full disk, or finds another run in progress. Hooks don't: the
+// agent waits for them.
 func TestProcessPrunesSnapshots(t *testing.T) {
 	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
 	projectIn(t, repo)
@@ -495,18 +496,21 @@ func TestProcessPrunesSnapshots(t *testing.T) {
 	}
 	// A pending snapshot, as Prune would wait for hooks before deleting a blob.
 	abandoned := filepath.Join(state, snapshotsDir, "pending", "abandoned")
-	writeFile(t, abandoned, "{}")
-	old := time.Now().Add(-8 * 24 * time.Hour)
-	if err := os.Chtimes(abandoned, old, old); err != nil {
-		t.Fatal(err)
+	abandon := func() {
+		writeFile(t, abandoned, "{}")
+		old := time.Now().Add(-8 * 24 * time.Hour)
+		if err := os.Chtimes(abandoned, old, old); err != nil {
+			t.Fatal(err)
+		}
 	}
+	abandon()
 	hook(t, map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "t",
 		"tool_input": map[string]any{"command": "make"}})
 	if _, err := os.Stat(abandoned); err != nil {
 		t.Errorf("a hook pruned: %v", err)
 	}
 
-	// A background run that finds another in progress leaves pruning to that one.
+	// The run holding the lock may be report or send, which don't prune.
 	lock, err := os.OpenFile(filepath.Join(state, "process.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -528,10 +532,11 @@ func TestProcessPrunesSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(abandoned); err != nil {
-		t.Errorf("a run that found another in progress pruned: %v", err)
+	if _, err := os.Stat(abandoned); err == nil {
+		t.Error("a run that found another in progress kept the abandoned snapshot")
 	}
 
+	abandon()
 	writeFile(t, filepath.Join(state, "sessions"), "") // not a directory, so the run fails
 	if err := processCmd.RunE(processCmd, nil); err == nil {
 		t.Error("process succeeded, want it to fail")

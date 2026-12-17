@@ -345,11 +345,11 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 		}
 		rec.Snapshot, rec.Snapshotted = snapshotMarker(err), slices.Sorted(maps.Keys(pre))
 	case "PostToolUse", "PostToolUseFailure":
-		defer store.Discard(ev.Tool.UseID)
 		pre, ok := store.Load(ev.Tool.UseID)
 		if !ok {
-			return // read-only, or its start already says what went wrong
+			return // read-only, its start already says what went wrong, or another copy of this hook has it
 		}
+		defer store.Discard(ev.Tool.UseID) // only by the hook that claimed it
 		changes, err := store.After(ctx, pre)
 		rec.Snapshot, rec.Snapshotted = snapshotMarker(err), slices.Sorted(maps.Keys(pre))
 		own := ""

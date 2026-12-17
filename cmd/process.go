@@ -67,13 +67,9 @@ var processCmd = &cobra.Command{
 			}()
 		}
 		// Last, as it may wait for running hooks, and even if the rest fails: on a
-		// full disk, this is what frees space for the next run. Not if another run
-		// is in progress: that one prunes.
-		busy := false
+		// full disk, this is what frees space for the next run. Also if another run
+		// holds the lock: report and send do, and don't prune.
 		defer func() {
-			if busy {
-				return
-			}
 			store := snapshot.Store{Dir: filepath.Join(opts.StateDir, snapshotsDir)}
 			if err := store.Prune(opts.Now); err != nil {
 				errlog.Error("snapshot_prune_failed", "", err)
@@ -92,7 +88,6 @@ var processCmd = &cobra.Command{
 		}
 		res, err := report.Process(opts)
 		if errors.Is(err, report.ErrBusy) {
-			busy = true
 			return nil // a run is already in progress
 		}
 		if err != nil {

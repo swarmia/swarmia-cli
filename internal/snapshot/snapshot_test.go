@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -224,6 +225,43 @@ func TestLoadClaimsTheSnapshot(t *testing.T) {
 	f.store.Discard("cmd")
 	if left, _ := os.ReadDir(filepath.Join(f.store.Dir, "pending")); len(left) != 0 {
 		t.Errorf("left after Discard: %v", left)
+	}
+
+	// One it can't use isn't left for Discard, which only follows a Load that worked.
+	if err := os.WriteFile(f.store.pendingPath("broken"), []byte(`{"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.store.Load("broken"); ok {
+		t.Error("loaded a snapshot that doesn't parse")
+	}
+	if left, _ := os.ReadDir(filepath.Join(f.store.Dir, "pending")); len(left) != 0 {
+		t.Errorf("left after a failed Load: %v", left)
+	}
+}
+
+// Prune lists the pending snapshots, then reads them: one claimed in between
+// still counts, under its new name.
+func TestPruneFindsSnapshotsClaimedWhileItReads(t *testing.T) {
+	f := newFixture(t)
+	if err := f.store.Save("cmd", Pending{f.repo.Root: {Files: map[string]Entry{"a.go": {Blob: "b"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.store.Dir, "pending")
+	listed := filepath.Base(f.store.pendingPath("cmd"))
+	if _, ok := f.store.Load("cmd"); !ok {
+		t.Fatal("snapshot not found after Save")
+	}
+	data, err := readPending(dir, listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p Pending
+	if err := json.Unmarshal(data, &p); err != nil || p[f.repo.Root].Files["a.go"].Blob != "b" {
+		t.Errorf("read %s, %v; want the claimed snapshot", data, err)
+	}
+	f.store.Discard("cmd")
+	if _, err := readPending(dir, listed); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err = %v once its command ended, want it not to exist", err)
 	}
 }
 

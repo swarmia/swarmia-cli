@@ -88,14 +88,20 @@ type Store struct {
 // pendingPath is where a command's Pending waits. The ".repos" suffix keeps
 // older binaries, which kept one Snapshot there, from reading it.
 func (s Store) pendingPath(id string) string {
-	return filepath.Join(s.Dir, "pending", safeName(id)+".repos.json")
+	return filepath.Join(s.Dir, "pending", safeName(id)+pendingSuffix)
 }
 
 // claimedPath is where Load moves a command's Pending, so that only one hook
 // finds its changes.
 func (s Store) claimedPath(id string) string {
-	return filepath.Join(s.Dir, "pending", safeName(id)+".claimed.json")
+	return filepath.Join(s.Dir, "pending", safeName(id)+claimedSuffix)
 }
+
+const (
+	pendingSuffix = ".repos.json"
+	claimedSuffix = ".claimed.json"
+)
+
 func (s Store) blobPath(sum string) string { return filepath.Join(s.Dir, "blobs", sum) }
 
 // lastPath keeps a worktree's latest snapshot, whose blobs the next one
@@ -204,24 +210,22 @@ func (s Store) Save(id string, p Pending) error {
 
 // Load retrieves what was saved for id, and claims it: another Load for id,
 // from a second copy of the hook, finds nothing. Until Discard, the claimed
-// copy keeps Prune off the blobs it refers to.
+// copy keeps Prune off the blobs it refers to. One it can't use, it removes.
 func (s Store) Load(id string) (Pending, bool) {
 	claimed := s.claimedPath(id)
 	if os.Rename(s.pendingPath(id), claimed) != nil {
 		return nil, false
 	}
-	data, err := os.ReadFile(claimed)
-	if err != nil {
-		return nil, false
-	}
 	var p Pending
-	if json.Unmarshal(data, &p) != nil {
+	if data, err := os.ReadFile(claimed); err != nil || json.Unmarshal(data, &p) != nil {
+		os.Remove(claimed)
 		return nil, false
 	}
 	return p, true
 }
 
-// Discard removes what Load claimed for id, once its command's changes are found.
+// Discard removes what Load claimed for id, once its command's changes are
+// found. Only the caller whose Load succeeded may call it.
 func (s Store) Discard(id string) { os.Remove(s.claimedPath(id)) }
 
 // Changes diffs the worktree against the snapshot taken before a command and
@@ -468,7 +472,7 @@ func (s Store) blobsInUse() (map[string]bool, error) {
 		return nil, err
 	}
 	for _, de := range entries {
-		data, err := os.ReadFile(filepath.Join(dir, de.Name()))
+		data, err := readPending(dir, de.Name())
 		if errors.Is(err, os.ErrNotExist) {
 			continue // its command ended
 		}
@@ -483,6 +487,16 @@ func (s Store) blobsInUse() (map[string]bool, error) {
 		}
 	}
 	return inUse, nil
+}
+
+// readPending reads a file listed in dir. A command's Pending that is gone may
+// have been claimed by Load since it was listed, under a name the listing lacks.
+func readPending(dir, name string) ([]byte, error) {
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if base, ok := strings.CutSuffix(name, pendingSuffix); ok && errors.Is(err, os.ErrNotExist) {
+		return os.ReadFile(filepath.Join(dir, base+claimedSuffix))
+	}
+	return data, err
 }
 
 func removeOlderThan(dir string, cutoff time.Time) {

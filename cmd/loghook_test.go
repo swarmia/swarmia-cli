@@ -17,6 +17,7 @@ import (
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/report"
+	"github.com/swarmia/swarmia-cli/internal/snapshot"
 )
 
 // fslock.Lock must exclude a second opener of the same file until released; that
@@ -455,6 +456,30 @@ func TestLogHookMarksMissingSnapshotContent(t *testing.T) {
 	}
 	if out := runReportFor(t, false); !strings.Contains(out, "1 shell command(s) may have edits that weren't recorded") {
 		t.Errorf("report doesn't mention the command:\n%s", out)
+	}
+}
+
+// With the hooks installed twice, the copy of a command's end that finds its
+// snapshot claimed by the other leaves it be: the other still needs it.
+func TestLogHookLeavesAClaimedSnapshot(t *testing.T) {
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(name string) map[string]any {
+		return map[string]any{"hook_event_name": name, "tool_name": "Bash", "tool_use_id": "t",
+			"cwd": repo, "tool_input": map[string]any{"command": "make"}}
+	}
+	hook(t, event("PreToolUse"))
+	store := snapshot.Store{Dir: filepath.Join(state, snapshotsDir)}
+	if _, ok := store.Load("t"); !ok { // the other copy, still finding the changes
+		t.Fatal("no snapshot after PreToolUse")
+	}
+	hook(t, event("PostToolUse"))
+	if left, _ := os.ReadDir(filepath.Join(state, snapshotsDir, "pending")); len(left) != 1 {
+		t.Errorf("pending = %v, want the claimed snapshot", left)
 	}
 }
 
