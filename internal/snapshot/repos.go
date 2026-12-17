@@ -27,7 +27,7 @@ const maxWorkingSet = 32
 func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error) {
 	snaps := make([]Snapshot, len(repos))
 	errs := make([]error, len(repos))
-	now, counts := time.Now(), fullBudget(ctx)
+	now, full := time.Now(), fullBudget(ctx)
 	var wg sync.WaitGroup
 	for i, repo := range repos {
 		wg.Go(func() {
@@ -39,9 +39,7 @@ func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error
 				return
 			}
 			snaps[i], errs[i] = s.Take(ctx, repo)
-			if counts {
-				s.countSlow(repo.Root, index, now, errs[i])
-			}
+			s.countSlow(repo.Root, index, now, full, errs[i])
 		})
 	}
 	wg.Wait()
@@ -66,7 +64,7 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 	}
 	changes := make([][]Change, len(roots))
 	errs := make([]error, len(roots))
-	start, counts := time.Now(), fullBudget(ctx)
+	start, full := time.Now(), fullBudget(ctx)
 	var wg sync.WaitGroup
 	for i, root := range roots {
 		wg.Go(func() {
@@ -83,9 +81,7 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 			// Never skipped: it was snapshotted before. A worktree whose Before
 			// got nowhere isn't in pre, so a command counts against it once at
 			// most.
-			if counts {
-				s.countSlow(root, index, start, errs[i])
-			}
+			s.countSlow(root, index, start, full, errs[i])
 		})
 	}
 	wg.Wait()
@@ -101,8 +97,7 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 // fullBudget reports whether ctx leaves the snapshots nearly all of Budget.
 // Only then does one that gets nowhere say its worktree is slow: the hook may
 // have spent the rest finding the worktrees (many paths on a slow mount, say),
-// or the machine paused. Otherwise the outcome neither counts nor ends the
-// count (see countSlow).
+// or the machine paused (see countSlow).
 func fullBudget(ctx context.Context) bool {
 	deadline, ok := ctx.Deadline()
 	return !ok || time.Until(deadline) >= Budget*9/10

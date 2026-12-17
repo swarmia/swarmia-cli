@@ -238,7 +238,7 @@ func TestSnapshotsAlongsideEachOtherCountOnce(t *testing.T) {
 	f.commit(map[string]string{"a.go": "package a\n"})
 	start := time.Now()
 	f.stall(f.repo, 1)
-	f.store.countSlow(f.repo.Root, indexStamp(f.repo), start, errStalled) // started before the first was counted
+	f.store.countSlow(f.repo.Root, indexStamp(f.repo), start, true, errStalled) // started before the first was counted
 	if sl, ok := f.store.readSlow(f.repo.Root); !ok || sl.Strikes != 1 {
 		t.Fatalf("slow = %+v, %v; want 1 strike", sl, ok)
 	}
@@ -257,8 +257,9 @@ type withDeadline struct {
 func (c withDeadline) Deadline() (time.Time, bool) { return time.Now().Add(c.left), true }
 
 // A snapshot left short of its Budget, by the hook finding the worktrees or a
-// paused machine, says nothing about the worktree: it neither counts nor ends
-// the count. One left nearly all of it counts.
+// paused machine, getting nowhere says nothing about the worktree: it doesn't
+// count. One left nearly all of it counts. One that gets somewhere ends the
+// count, whatever time it had.
 func TestSnapshotsLeftShortOfTimeDontCount(t *testing.T) {
 	f := newFixture(t)
 	f.commit(map[string]string{"a.go": "package a\n"})
@@ -273,6 +274,15 @@ func TestSnapshotsLeftShortOfTimeDontCount(t *testing.T) {
 	}
 	f.beforeOverBudget(withDeadline{outOfTime(), Budget}, f.repo)
 	f.wantSkipped(f.repo)
+
+	f.write("b.go", "package a\n")
+	f.git(f.repo.Root, "add", "b.go") // ends the skip
+	f.stall(f.repo, slowStrikes-1)
+	if pre, err := f.store.Before(withDeadline{context.Background(), Budget * 8 / 10}, []gitrepo.Repo{f.repo}); err != nil || len(pre) != 1 {
+		t.Fatalf("Before = %v, %v; want it snapshotted", pre, err)
+	}
+	f.stall(f.repo, slowStrikes-1)
+	f.wantSnapshotted(f.repo)
 }
 
 // ageSlow moves the worktree's latest strike back by d.

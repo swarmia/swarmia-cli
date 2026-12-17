@@ -608,15 +608,20 @@ func (s Store) slowPath(root string) string {
 }
 
 // countSlow keeps count of the snapshots in a row of the worktree at root that
-// got nowhere, from a snapshot's error, when it started, and its index as it
-// was then. One that got nowhere with another index than the last, or slowFor
-// after it, starts the count again. One that started before the last was
-// counted ran alongside it (parallel tool calls), slowed down by the same
-// moment, so it doesn't count. Its git status finishing in time ends the
-// count. Other errors (git status failed, or didn't run) leave it.
-func (s Store) countSlow(root string, index stamp, start time.Time, err error) {
+// got nowhere, from a snapshot's error, when it started, its index as it was
+// then, and whether it had the full Budget (see fullBudget). One that got
+// nowhere without the full Budget doesn't count. Nor does one that started
+// before the last was counted: it ran alongside it (parallel tool calls),
+// slowed down by the same moment. One that got nowhere with another index
+// than the last, or slowFor after it, starts the count again. Its git status
+// finishing in time ends the count, whatever time it had. Other errors (git
+// status failed, or didn't run) leave it.
+func (s Store) countSlow(root string, index stamp, start time.Time, full bool, err error) {
 	switch {
 	case errors.Is(err, errStalled):
+		if !full {
+			return
+		}
 		sl := slow{At: time.Now(), Index: index, Strikes: 1}
 		if prev, ok := s.readSlow(root); ok && prev.Index == index && recent(prev.At, sl.At) {
 			if prev.At.After(start) {
