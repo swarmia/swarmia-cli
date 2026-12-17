@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -539,6 +540,26 @@ func TestShellCommandSkipsSlowWorktree(t *testing.T) {
 	rec = shellCommand(t, app, "make -C ../lib", write("b.go"))
 	if want := []string{" b.go", lib + " b.go"}; !reflect.DeepEqual(changed(rec), want) || rec.Snapshot != "" {
 		t.Errorf("after lib's index changed: changes = %q, snapshot = %q; want %q", changed(rec), rec.Snapshot, want)
+	}
+}
+
+// Finding which worktrees a command may write in doesn't use up the snapshot's
+// time: a slow lookup (many paths on a slow mount, say) leaves the worktree
+// snapshotted, not counted as getting nowhere.
+func TestSlowScopeLeavesTheSnapshotItsTime(t *testing.T) {
+	app := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, app)
+	defer func(orig func(string, string, []string) []gitrepo.Repo) { scope = orig }(scope)
+	scope = func(command, cwd string, workingSet []string) []gitrepo.Repo {
+		time.Sleep(snapshot.Budget + 10*time.Millisecond)
+		return snapshot.Scope(command, cwd, workingSet)
+	}
+	for i := range 2 { // enough to skip the worktree, were they counted
+		name := fmt.Sprintf("%c.go", 'a'+i)
+		rec := shellCommand(t, app, "make", func() { writeFile(t, filepath.Join(app, name), "package app\n\nvar X = 1\n") })
+		if want := []string{" " + name}; !reflect.DeepEqual(changed(rec), want) || rec.Snapshot != "" {
+			t.Errorf("changes = %q, snapshot = %q; want %q", changed(rec), rec.Snapshot, want)
+		}
 	}
 }
 
