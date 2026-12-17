@@ -18,6 +18,7 @@ import (
 	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
+	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/payload"
 )
 
@@ -503,6 +504,32 @@ func TestProcessPrunesSnapshots(t *testing.T) {
 		"tool_input": map[string]any{"command": "make"}})
 	if _, err := os.Stat(abandoned); err != nil {
 		t.Errorf("a hook pruned: %v", err)
+	}
+
+	// A background run that finds another in progress leaves pruning to that one.
+	lock, err := os.OpenFile(filepath.Join(state, "process.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, ok, err := fslock.TryLock(lock)
+	if err != nil || !ok {
+		t.Fatalf("locking: %v, %v", ok, err)
+	}
+	processBackground = true
+	t.Cleanup(func() {
+		processBackground = false
+		errlog.Setup("", "", "")
+		debug.SetCrashOutput(nil, debug.CrashOptions{})
+	})
+	err = processCmd.RunE(processCmd, nil)
+	processBackground = false
+	unlock()
+	lock.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(abandoned); err != nil {
+		t.Errorf("a run that found another in progress pruned: %v", err)
 	}
 
 	writeFile(t, filepath.Join(state, "sessions"), "") // not a directory, so the run fails

@@ -514,6 +514,22 @@ func TestPruneDoesNotWaitForNothing(t *testing.T) {
 	f.prune(func() { t.Error("waited with every blob in use") })
 }
 
+// Background runs that end together don't all scan and delete the same blobs.
+func TestPruneSkipsWhileAnotherRunPrunes(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n")
+	f.take()
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	f.take()
+	f.age()
+	f.prune(func() {
+		f.prune(func() { t.Error("a second run pruned at the same time") })
+	})
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs, want only the latest snapshot's", n)
+	}
+}
+
 // Files that don't parse, such as one a killed hook left half-written, don't
 // stop pruning. A pending snapshot that can't be read may be readable when its
 // command ends, so then no blob is deleted.

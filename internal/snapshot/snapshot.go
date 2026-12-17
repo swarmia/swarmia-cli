@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/attribution"
+	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 )
 
@@ -374,12 +375,23 @@ const (
 // each time, so those go soon.
 //
 // It reads every snapshot and may wait for pruneSettle, so it is for background
-// runs, not for hooks.
+// runs, not for hooks. It does nothing while another run prunes.
 func (s Store) Prune(now time.Time) error {
 	return s.prune(now, func() { time.Sleep(pruneSettle) })
 }
 
 func (s Store) prune(now time.Time, settle func()) error {
+	// Without a lock file, as on a full disk, it prunes all the same: that frees space.
+	if f, err := os.OpenFile(filepath.Join(s.Dir, "prune.lock"), os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		defer f.Close()
+		unlock, ok, err := fslock.TryLock(f)
+		if err == nil && !ok {
+			return nil
+		}
+		if ok {
+			defer unlock()
+		}
+	}
 	week := now.Add(-7 * 24 * time.Hour)
 	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour))
 	removeOlderThan(filepath.Join(s.Dir, "last"), week)
