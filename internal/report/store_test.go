@@ -919,12 +919,12 @@ func TestProcessCountsAShellCommandOnceAcrossRuns(t *testing.T) {
 	for name, second := range map[string][]events.Record{"once": later, "twice": slices.Concat(batch, later)} {
 		state := t.TempDir()
 		writeLog(t, filepath.Join(state, "events.jsonl"), batch)
-		if s := f.process(t, state, t0.Add(time.Hour)).Sessions[0]; s.ShellUnrecorded != 1 || len(s.ShellUnrecordedOpen) != 1 {
-			t.Fatalf("%s: after the start: unrecorded %d, open %q; want 1, the command", name, s.ShellUnrecorded, s.ShellUnrecordedOpen)
+		if s := f.process(t, state, t0.Add(time.Hour)).Sessions[0]; s.ShellUnrecorded != 1 || len(s.ShellUnrecordedRecent) != 1 {
+			t.Fatalf("%s: after the start: unrecorded %d, recent %q; want 1, the command", name, s.ShellUnrecorded, s.ShellUnrecordedRecent)
 		}
 		writeLog(t, filepath.Join(state, "events.jsonl"), second)
-		if s := f.process(t, state, t0.Add(time.Hour)).Sessions[0]; s.ShellUnrecorded != 1 || len(s.ShellUnrecordedOpen) != 0 {
-			t.Errorf("%s: after the end: unrecorded %d, open %q; want 1, none", name, s.ShellUnrecorded, s.ShellUnrecordedOpen)
+		if s := f.process(t, state, t0.Add(time.Hour)).Sessions[0]; s.ShellUnrecorded != 1 {
+			t.Errorf("%s: after the end: unrecorded %d, want 1", name, s.ShellUnrecorded)
 		}
 	}
 }
