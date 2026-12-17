@@ -78,7 +78,10 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 			}
 			index := indexStamp(repo)
 			changes[i], errs[i] = s.Changes(ctx, repo, pre[root])
-			s.countSlow(root, index, start, errs[i]) // never skipped: it was snapshotted before
+			// Never skipped: it was snapshotted before. A worktree whose Before
+			// got nowhere isn't in pre, so a command counts against it once at
+			// most.
+			s.countSlow(root, index, start, errs[i])
 		})
 	}
 	wg.Wait()
