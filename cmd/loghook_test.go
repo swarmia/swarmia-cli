@@ -486,12 +486,12 @@ func TestLogHookLeavesAClaimedSnapshot(t *testing.T) {
 	}
 }
 
-// A worktree whose snapshots got nowhere in time is skipped by later commands,
-// which are still snapshotted in the others, until its index changes. Each
-// skip is marked over-budget, so report counts it.
-func TestShellCommandSkipsSlowWorktree(t *testing.T) {
+// appWithSlowLib makes sibling repositories app, the project, and lib, whose
+// recent snapshots got nowhere in time, so commands skip it.
+func appWithSlowLib(t *testing.T) (app, lib string) {
+	t.Helper()
 	parent := tempDir(t)
-	app, lib := newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "lib"))
+	app, lib = newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "lib"))
 	projectIn(t, app)
 	state, err := repoStateDir(app)
 	if err != nil {
@@ -509,6 +509,14 @@ func TestShellCommandSkipsSlowWorktree(t *testing.T) {
 			t.Fatalf("Before = %v, want ErrBudget", err)
 		}
 	}
+	return app, lib
+}
+
+// A worktree whose snapshots got nowhere in time is skipped by later commands,
+// which are still snapshotted in the others, until its index changes. Each
+// skip is marked over-budget, so report counts it.
+func TestShellCommandSkipsSlowWorktree(t *testing.T) {
+	app, lib := appWithSlowLib(t)
 
 	write := func(name string) func() {
 		return func() {
@@ -565,6 +573,33 @@ func TestSlowScopeDoesntCountAgainstTheWorktree(t *testing.T) {
 	scope = snapshot.Scope
 	if rec := shellCommand(t, app, "make", edit("c.go")); !reflect.DeepEqual(changed(rec), []string{" c.go"}) || rec.Snapshot != "" {
 		t.Errorf("changes = %q, snapshot = %q; want c.go recorded", changed(rec), rec.Snapshot)
+	}
+}
+
+// A command that goes unrecorded both at its start, in a skipped worktree, and
+// at its end, in the one it was snapshotted in, is one command for report.
+func TestReportCountsAShellCommandUnrecordedTwiceOnce(t *testing.T) {
+	app, _ := appWithSlowLib(t)
+
+	// A rebase stopped without naming its commit: app's changes go unrecorded.
+	rec := shellCommand(t, app, "make -C ../lib", func() {
+		if err := os.Mkdir(filepath.Join(app, ".git", "rebase-merge"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	})
+	path, err := eventsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pre := recs[len(recs)-2]; pre.Snapshot != events.SnapshotOverBudget || rec.Snapshot != events.SnapshotGitOperation {
+		t.Fatalf("snapshot markers = %q, %q; want %q, %q", pre.Snapshot, rec.Snapshot, events.SnapshotOverBudget, events.SnapshotGitOperation)
+	}
+	if out := runReportFor(t, false); !strings.Contains(out, "1 shell command(s) may have edits that weren't recorded") {
+		t.Errorf("report doesn't count the command once:\n%s", out)
 	}
 }
 

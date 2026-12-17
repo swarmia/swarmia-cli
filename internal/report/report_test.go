@@ -453,21 +453,77 @@ func TestBuildAttributesCodexPatch(t *testing.T) {
 	}
 }
 
+// shellRecord is a record of a shell command's start or end (event), marked
+// with why its changes weren't looked for, if they weren't.
+func shellRecord(event, id, marker string) events.Record {
+	return events.Record{LoggedAt: t0.Format(time.RFC3339), Snapshot: marker,
+		Event: json.RawMessage(`{"hook_event_name":"` + event + `","session_id":"s","tool_name":"Bash","tool_use_id":"` + id + `"}`)}
+}
+
 // Shell commands whose snapshot ran out of time or failed are counted, so a
 // gap in a session's shell edits shows; read-only ones aren't gaps.
 func TestFoldCountsUnrecordedShellCommands(t *testing.T) {
-	rec := func(event, marker string) events.Record {
-		return events.Record{LoggedAt: t0.Format(time.RFC3339), Snapshot: marker,
-			Event: json.RawMessage(`{"hook_event_name":"` + event + `","session_id":"s","tool_name":"Bash","tool_use_id":"toolu_` + marker + `"}`)}
-	}
 	sessions := map[string]*Session{}
 	Fold(sessions, []events.Record{
-		rec("PreToolUse", events.SnapshotReadOnly),
-		rec("PreToolUse", events.SnapshotOverBudget),
-		rec("PostToolUse", events.SnapshotFailed),
+		shellRecord("PreToolUse", "toolu_1", events.SnapshotReadOnly),
+		shellRecord("PreToolUse", "toolu_2", events.SnapshotOverBudget),
+		shellRecord("PostToolUse", "toolu_3", events.SnapshotFailed),
 	}, "")
 	if got := sessions["s"].ShellUnrecorded; got != 2 {
 		t.Errorf("ShellUnrecorded = %d, want 2", got)
+	}
+}
+
+// A command whose start and end both went unrecorded, in different worktrees
+// (see snapshot.Scope), counts once, as does one logged by two copies of the
+// hooks; one whose end never comes counts all the same. (Ends folded in a
+// later run: see TestProcessCountsAShellCommandOnceAcrossRuns.)
+func TestFoldCountsAShellCommandOnce(t *testing.T) {
+	at := func(rec events.Record, sec int) events.Record {
+		rec.LoggedAt = t0.Add(time.Duration(sec) * time.Second).Format(time.RFC3339)
+		return rec
+	}
+	sessions := map[string]*Session{}
+	Fold(sessions, []events.Record{
+		shellRecord("PreToolUse", "toolu_1", events.SnapshotOverBudget),
+		shellRecord("PostToolUse", "toolu_1", events.SnapshotGitOperation),
+		shellRecord("PreToolUse", "toolu_2", events.SnapshotFailed),
+		// Two copies of the hooks: each logs the start, and the one that
+		// didn't claim the snapshot logs the end first, unmarked.
+		at(shellRecord("PreToolUse", "toolu_3", events.SnapshotOverBudget), 1),
+		at(shellRecord("PreToolUse", "toolu_3", events.SnapshotOverBudget), 2),
+		at(shellRecord("PostToolUse", "toolu_3", ""), 3),
+		at(shellRecord("PostToolUse", "toolu_3", events.SnapshotFailed), 4),
+	}, "")
+	if s := sessions["s"]; s.ShellUnrecorded != 3 || !reflect.DeepEqual(s.ShellUnrecordedRecent, []string{"toolu_1", "toolu_2", "toolu_3"}) {
+		t.Errorf("ShellUnrecorded = %d, recent %q; want 3, each command", s.ShellUnrecorded, s.ShellUnrecordedRecent)
+	}
+
+	// A command's end logged after the session's (quit while its hook ran)
+	// isn't counted again.
+	Fold(sessions, []events.Record{
+		at(shellRecord("PreToolUse", "toolu_4", events.SnapshotOverBudget), 5),
+		at(shellRecord("SessionEnd", "", ""), 6),
+	}, "")
+	Fold(sessions, []events.Record{at(shellRecord("PostToolUse", "toolu_4", events.SnapshotFailed), 7)}, "")
+	if s := sessions["s"]; s.ShellUnrecorded != 4 {
+		t.Errorf("end after the session's: ShellUnrecorded = %d, want 4", s.ShellUnrecorded)
+	}
+
+	// The latest are kept up to the cap, newest last.
+	sessions = map[string]*Session{}
+	var starts []events.Record
+	var want []string
+	for i := range maxShellUnrecordedRecent + 3 {
+		id := fmt.Sprintf("toolu_%d", i)
+		starts = append(starts, shellRecord("PreToolUse", id, events.SnapshotOverBudget))
+		if i >= 3 {
+			want = append(want, id)
+		}
+	}
+	Fold(sessions, starts, "")
+	if s := sessions["s"]; s.ShellUnrecorded != len(starts) || !reflect.DeepEqual(s.ShellUnrecordedRecent, want) {
+		t.Errorf("ShellUnrecorded = %d, recent %q; want %d, %q", s.ShellUnrecorded, s.ShellUnrecordedRecent, len(starts), want)
 	}
 }
 

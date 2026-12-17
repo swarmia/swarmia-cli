@@ -898,6 +898,37 @@ func TestProcessRefoldingALogAddsNothing(t *testing.T) {
 	}
 }
 
+// A shell command whose start and end both went unrecorded counts once when
+// they are folded in different runs, with the session saved in between, also
+// when the first run's batch is folded again.
+func TestProcessCountsAShellCommandOnceAcrossRuns(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t0.Add(-time.Hour), "me@example.com", "base", map[string]string{"README": "hi\n"})
+	shell := func(at time.Time, event, snapshot string) {
+		f.log(at, map[string]any{"hook_event_name": event, "tool_name": "Bash", "tool_use_id": "toolu_make",
+			"tool_input": map[string]any{"command": "make"}})
+		f.recs[len(f.recs)-1].Snapshot = snapshot
+	}
+	f.log(t0, map[string]any{"hook_event_name": "UserPromptSubmit", "prompt": "build"})
+	shell(t0.Add(time.Second), "PreToolUse", events.SnapshotOverBudget)
+	batch := f.recs
+	f.recs = nil
+	shell(t0.Add(2*time.Second), "PostToolUse", events.SnapshotFailed)
+	later := f.recs
+
+	for name, second := range map[string][]events.Record{"once": later, "twice": slices.Concat(batch, later)} {
+		state := t.TempDir()
+		writeLog(t, filepath.Join(state, "events.jsonl"), batch)
+		if s := f.process(t, state, t0.Add(time.Hour)).Sessions[0]; s.ShellUnrecorded != 1 || len(s.ShellUnrecordedRecent) != 1 {
+			t.Fatalf("%s: after the start: unrecorded %d, recent %q; want 1, the command", name, s.ShellUnrecorded, s.ShellUnrecordedRecent)
+		}
+		writeLog(t, filepath.Join(state, "events.jsonl"), second)
+		if s := f.process(t, state, t0.Add(time.Hour)).Sessions[0]; s.ShellUnrecorded != 1 {
+			t.Errorf("%s: after the end: unrecorded %d, want 1", name, s.ShellUnrecorded)
+		}
+	}
+}
+
 // Hooks configured twice can log a copy of a session's last folded record after
 // the run, behind new records of the session. Those new records are folded.
 func TestProcessFoldsRecordsBeforeALateDuplicate(t *testing.T) {

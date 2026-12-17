@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -70,8 +71,14 @@ type Session struct {
 	// not all of them: snapshotting the worktree around them ran out of time
 	// (or was skipped, as recent snapshots there had) or failed, or the
 	// command left a git operation stopped on an unknown commit.
-	ShellUnrecorded int          `json:"shell_unrecorded,omitempty"`
-	Attribution     *Attribution `json:"attribution,omitempty"`
+	ShellUnrecorded int `json:"shell_unrecorded,omitempty"`
+	// ShellUnrecordedRecent holds the tool use ids of the latest commands
+	// counted in ShellUnrecorded, so each counts once (see countUnrecorded).
+	// It's kept when the session ends, as a command's end can be logged after
+	// the session's. Older binaries drop it, which can only count a command
+	// twice.
+	ShellUnrecordedRecent []string     `json:"shell_unrecorded_recent,omitempty"`
+	Attribution           *Attribution `json:"attribution,omitempty"`
 	// AgentWrapper is the app the agent runs in.
 	// The first one seen wins, as for Model.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`
@@ -525,10 +532,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if s.Root == "" {
 				s.Root = root
 			}
-			switch rec.Snapshot {
-			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
-				s.ShellUnrecorded++
-			}
+			s.countUnrecorded(ev.Tool.UseID, rec.Snapshot)
 			// The model the session started with: the first one an event reports
 			// (Claude Code's SessionStart, any of Codex's events). A resumed
 			// session's SessionStart reports the model it's resumed with.
@@ -614,6 +618,33 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		sessions[id] = s
 	}
 	return failed
+}
+
+// maxShellUnrecordedRecent caps Session.ShellUnrecordedRecent: commands
+// counted longer ago are taken to have ended.
+const maxShellUnrecordedRecent = 32
+
+// countUnrecorded counts a shell command (by its tool use id) in
+// ShellUnrecorded if one of its records says its changes went unrecorded
+// (marker), once: both its start and its end can say so, about different
+// worktrees (see snapshot.Scope), and with the hooks installed twice, each
+// copy logs its own start.
+func (s *Session) countUnrecorded(id, marker string) {
+	switch marker {
+	case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
+	default:
+		return
+	}
+	if id != "" && slices.Contains(s.ShellUnrecordedRecent, id) {
+		return
+	}
+	s.ShellUnrecorded++
+	if id != "" {
+		s.ShellUnrecordedRecent = append(s.ShellUnrecordedRecent, id)
+		if len(s.ShellUnrecordedRecent) > maxShellUnrecordedRecent {
+			s.ShellUnrecordedRecent = s.ShellUnrecordedRecent[1:]
+		}
+	}
 }
 
 func recordKey(rec events.Record) string {
