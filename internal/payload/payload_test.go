@@ -2,6 +2,7 @@ package payload
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/attribution"
+	"github.com/swarmia/swarmia-cli/internal/redact"
 	"github.com/swarmia/swarmia-cli/internal/report"
 	"github.com/swarmia/swarmia-cli/internal/usage"
 )
@@ -107,6 +109,115 @@ func TestBuildMasksLocalPaths(t *testing.T) {
 		}
 	}
 	if want := "see <repo:github.com/jdoe/app>/README. Paths are relative to <repo:github.com/jdoe/app>. Not ~/src/app.old"; p.Turns[0].Prompt != want {
+		t.Errorf("prompt = %q, want %q", p.Turns[0].Prompt, want)
+	}
+}
+
+// Redaction takes a long worktree name with a number in it for a secret. Redacted first, the
+// root would no longer match its mask, and the rest of the path would be sent.
+func TestBuildMasksRandomLookingDirectories(t *testing.T) {
+	const name = "fix-1042-mask-paths-before-redacting-commands"
+	if !strings.Contains(redact.Text(name), "[REDACTED:high-entropy]") {
+		t.Fatalf("%s isn't redacted, so this tests nothing", name)
+	}
+	root, project, home := "/src/"+name, "/work/"+name, "/home/"+name
+	s := session()
+	s.Root = root
+	s.Tools = []report.Tool{
+		{At: at, Name: "Bash", Root: root, Command: "ls " + root + "/internal " + project + "/a " + home + "/b"},
+		{At: at, Name: "Skill", Root: root, Skill: "local:" + root + "/x"},
+	}
+	ctx := contextFor(map[string]RepoInfo{root: app})
+	ctx.ProjectDir, ctx.Home = project, home
+	p := only(t, s, ctx)
+	if want := "ls <repo:github.com/acme/app>/internal <project>/a ~/b"; p.Tools[0].Command != want {
+		t.Errorf("command = %q, want %q", p.Tools[0].Command, want)
+	}
+	if want := "local:<repo:github.com/acme/app>/x"; p.Tools[1].Skill != want {
+		t.Errorf("skill = %q, want %q", p.Tools[1].Skill, want)
+	}
+}
+
+// Masking changes a command's length, but not which code is dropped from it or where it's cut.
+func TestBuildLimitsCommandsWithMaskedPaths(t *testing.T) {
+	s := session()
+	s.Root = "/src/" + strings.Repeat("long-name/", 10) + "app"
+	script := "cd " + s.Root + " && sed -i s/old/new/ x.go"
+	s.Tools = []report.Tool{
+		{At: at, Name: "Bash", Root: s.Root, Command: `bash -c "` + script + `"`},
+		{At: at, Name: "Bash", Root: s.Root, Command: "cat" + strings.Repeat(" "+s.Root+"/x.go", 200)},
+	}
+	p := only(t, s, contextFor(map[string]RepoInfo{s.Root: app}))
+	if want := fmt.Sprintf(`bash -c "[%d chars omitted]"`, len(script)); p.Tools[0].Command != want {
+		t.Errorf("command = %q, want %q", p.Tools[0].Command, want)
+	}
+	if got := p.Tools[1].Command; len(got) != 1000+len("…") || strings.Contains(got, "\x00") {
+		t.Errorf("command of %d bytes = %q, want it cut at 1000", len(got), got)
+	}
+}
+
+// A worktree root can also occur in a URL, where masking it must not hide a secret.
+func TestBuildRedactsURLSecretsContainingARoot(t *testing.T) {
+	// The webhook is split so that secret scanners don't flag this file.
+	secrets := "curl https://hooks.slack.com/" + "services/T0AAAAAAA/B0AAAAAAA/abcdefgh12345678 postgres://admin:hunter2pass@db/prod"
+	want := "curl [REDACTED:slack-webhook] postgres://admin:[REDACTED:password]@db/prod"
+	for _, root := range []string{"/", "/services"} {
+		s := session()
+		s.Root = root
+		s.Tools = []report.Tool{{At: at, Name: "Bash", Root: root, Command: secrets}}
+		s.Turns = []report.Turn{{At: at, Text: secrets, EndedAt: &at, Response: secrets}}
+		p := only(t, s, contextFor(map[string]RepoInfo{root: app}))
+		for field, got := range map[string]string{
+			"command": p.Tools[0].Command, "prompt": p.Turns[0].Prompt, "response": p.Turns[0].Response,
+		} {
+			if got != want {
+				t.Errorf("root %s: %s = %q, want %q", root, field, got, want)
+			}
+		}
+	}
+}
+
+// Masking a directory named like a secret must not hide that a value is assigned to it.
+func TestBuildRedactsSecretsAssignedToARoot(t *testing.T) {
+	for _, root := range []string{"/api/token", "/src/auth-token.d", "/src/password", "/src/pwd"} {
+		s := session()
+		s.Root = root
+		in := "curl https://example.com" + root + "=short/password " + root + "/x"
+		want := "=[REDACTED:secret] <repo:github.com/acme/app>/x"
+		if root == "/src/password" || root == "/src/pwd" {
+			want = "=[REDACTED:password] <repo:github.com/acme/app>/x"
+		}
+		want = "curl https://example.com<repo:github.com/acme/app>" + want
+		s.Tools = []report.Tool{{At: at, Name: "Bash", Root: root, Command: in}}
+		s.Turns = []report.Turn{{At: at, Text: in, EndedAt: &at, Response: in}}
+		p := only(t, s, contextFor(map[string]RepoInfo{root: app}))
+		for field, got := range map[string]string{
+			"command": p.Tools[0].Command, "prompt": p.Turns[0].Prompt, "response": p.Turns[0].Response,
+		} {
+			if got != want {
+				t.Errorf("root %s: %s = %q, want %q", root, field, got, want)
+			}
+		}
+	}
+}
+
+func TestBuildMasksARootWithASpaceInACodeFence(t *testing.T) {
+	s := session()
+	s.Root = "/work/customer name/api"
+	in := "See " + s.Root + ":\n```" + s.Root + "/x.go\ncode\n```"
+	s.Turns = []report.Turn{{At: at, Text: in, EndedAt: &at, Response: in}}
+	p := only(t, s, contextFor(map[string]RepoInfo{s.Root: app}))
+	want := "See <repo:github.com/acme/app>:\n[code omitted: 1 line]"
+	if p.Turns[0].Prompt != want || p.Turns[0].Response != want {
+		t.Errorf("prompt = %q, response = %q, want %q", p.Turns[0].Prompt, p.Turns[0].Response, want)
+	}
+}
+
+func TestBuildDropsAPasteThatFollowsAURL(t *testing.T) {
+	s := session()
+	s.Turns = []report.Turn{{At: at, Text: "https://user:<pasted_content>alice@example.com\nprivate source code\n</pasted_content>"}}
+	p := only(t, s, contextFor(map[string]RepoInfo{s.Root: app}))
+	if want := "https://user:[pasted content omitted: 2 lines]"; p.Turns[0].Prompt != want {
 		t.Errorf("prompt = %q, want %q", p.Turns[0].Prompt, want)
 	}
 }

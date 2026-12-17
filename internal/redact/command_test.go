@@ -36,14 +36,14 @@ func TestCommandStripsCode(t *testing.T) {
 			"curl -u admin:[REDACTED:password] https://x && export API_TOKEN=[REDACTED:secret]",
 		},
 	} {
-		if got := Command(tc.in); got != tc.want {
+		if got := Command(tc.in, Text); got != tc.want {
 			t.Errorf("Command(%q)\n got %q\nwant %q", tc.in, got, tc.want)
 		}
 	}
 }
 
 func TestCommandCapsLength(t *testing.T) {
-	got := Command("echo " + strings.Repeat("word ", 500))
+	got := Command("echo "+strings.Repeat("word ", 500), Text)
 	if len(got) > maxCommand+len("…") {
 		t.Errorf("length %d exceeds cap", len(got))
 	}

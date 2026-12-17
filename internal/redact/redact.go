@@ -28,6 +28,8 @@ type pattern struct {
 
 var privateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----.*?(-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|$)`)
 
+var slackWebhook = regexp.MustCompile(`https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+`)
+
 // providerTokens are formats specific enough to redact on sight.
 var providerTokens = []pattern{
 	{"swarmia-token", regexp.MustCompile(`\bswm_cli_[0-9a-f]{32,}`)},
@@ -35,7 +37,7 @@ var providerTokens = []pattern{
 	{"github-token", regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,255}\b`)},
 	{"gitlab-token", regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}`)},
 	{"slack-token", regexp.MustCompile(`\bxox[abprs]-[A-Za-z0-9-]{10,}`)},
-	{"slack-webhook", regexp.MustCompile(`https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+`)},
+	{"slack-webhook", slackWebhook},
 	{"aws-access-key", regexp.MustCompile(`\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b`)},
 	{"google-api-key", regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}`)},
 	{"stripe-key", regexp.MustCompile(`\b(?:sk|rk|pk)_(?:live|test)_[0-9A-Za-z]{16,}`)},
@@ -57,9 +59,12 @@ var userFlagPassword = regexp.MustCompile(`((?:^|\s)(?:-u|--user)[\s=]+["']?[^\s
 // (JDBC, ODBC, libpq keyword DSNs).
 var connPassword = regexp.MustCompile(`(?i)\b((?:password|pwd)\s*=\s*)([^\s;'"]+)`)
 
+// secretWord is what makes a name look like a secret's.
+const secretWord = `(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|auth[_-]?key|credentials?|private[_-]?key)`
+
 // secretAssignment matches a secret-looking name assigned a value, in shell,
 // env, YAML, JSON or code: NAME=value, name: value, "name": "value".
-var secretAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|auth[_-]?key|credentials?|private[_-]?key)[A-Za-z0-9_.-]*["']?\s*(?::=|[:=])\s*["']?)([^\s"'` + "`" + `,;(){}<>]{6,})`)
+var secretAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*` + secretWord + `[A-Za-z0-9_.-]*["']?\s*(?::=|[:=])\s*["']?)([^\s"'` + "`" + `,;(){}<>]{6,})`)
 
 // candidate matches tokens worth an entropy check.
 var candidate = regexp.MustCompile(`[A-Za-z0-9+_=-]{24,}`)
@@ -91,6 +96,24 @@ func Text(s string) string {
 		return tok
 	})
 	return s
+}
+
+var secretWordAtEnd = regexp.MustCompile(`(?i)(` + secretWord + `|pwd)[A-Za-z0-9_.-]*$`)
+
+// SecretWord returns the word at the end of path that makes Text redact a value assigned to
+// the path, such as token in /src/api-token=…, or "" if there is none.
+func SecretWord(path string) string {
+	if m := secretWordAtEnd.FindStringSubmatch(path); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// URLs returns s with only the secrets redacted that are recognized by the URL around them.
+// Masking a directory such as /services in the URL would hide them from Text.
+func URLs(s string) string {
+	s = slackWebhook.ReplaceAllString(s, marker("slack-webhook"))
+	return urlPassword.ReplaceAllString(s, "${1}"+marker("password")+"${3}")
 }
 
 func marker(kind string) string { return "[REDACTED:" + kind + "]" }

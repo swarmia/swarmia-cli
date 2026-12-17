@@ -19,10 +19,10 @@ import (
 var pasteOpen = regexp.MustCompile(`<pasted_content(?:\s+id="([^"]*)")?\s*>`)
 
 // Prompt returns a developer's prompt with pasted content and fenced code
-// blocks replaced by lines saying how much there was, then redacted (see
-// Text).
-func Prompt(text string) string {
-	return Text(stripFences(stripPastes(text)))
+// blocks replaced by lines saying how much there was, then redacted with
+// redactText (Text, or a function that also masks paths).
+func Prompt(text string, redactText func(string) string) string {
+	return redactText(stripFences(stripPastes(text)))
 }
 
 // stripPastes replaces each paste, tags included, with a placeholder. A paste

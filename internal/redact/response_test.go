@@ -15,6 +15,7 @@ func TestResponse(t *testing.T) {
 		{"fenced block", "Here's the fix:\n\n```go\nfunc f() {\n\treturn 1\n}\n```\n\nDone.",
 			"Here's the fix:\n\n[go code omitted: 3 lines]\n\nDone."},
 		{"fence without language", "Run:\n```\nmake test\n```", "Run:\n[code omitted: 1 line]"},
+		{"fence with a path", "```/src/my app/x.go\ncode\n```", "[code omitted: 1 line]"},
 		{"tilde fence", "~~~\na\nb\n~~~\nafter", "[code omitted: 2 lines]\nafter"},
 		{"indented in a list", "1. Change it:\n   ```diff\n   -a\n   +b\n   ```\n2. Test",
 			"1. Change it:\n   [diff code omitted: 2 lines]\n2. Test"},

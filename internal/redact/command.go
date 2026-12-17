@@ -30,8 +30,9 @@ const (
 )
 
 // Command returns cmd with heredoc bodies, inline scripts and long quoted
-// strings replaced by short placeholders, then redacted (see Text).
-func Command(cmd string) string {
+// strings replaced by short placeholders, then redacted with redactText (Text,
+// or a function that also masks paths), and capped in length.
+func Command(cmd string, redactText func(string) string) string {
 	cmd = stripHeredocs(cmd)
 	cmd = inlineScript.ReplaceAllStringFunc(cmd, func(m string) string {
 		sub := inlineScript.FindStringSubmatch(m)
@@ -43,7 +44,7 @@ func Command(cmd string) string {
 		}
 		return fmt.Sprintf("%c[%d chars omitted]%c", q[0], len(q)-2, q[0])
 	})
-	cmd = Text(cmd)
+	cmd = redactText(cmd)
 	if len(cmd) > maxCommand {
 		cmd = cmd[:maxCommand] + "…"
 	}

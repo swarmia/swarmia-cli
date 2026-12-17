@@ -67,7 +67,8 @@ func stripFences(text string) string {
 			n++
 		}
 		what := "code"
-		if lang != "" && len(lang) <= 20 {
+		// A path here may be cut at a space, and then no longer matches its mask.
+		if lang != "" && len(lang) <= 20 && !strings.Contains(lang, "/") {
 			what = lang + " code"
 		}
 		out = append(out, fmt.Sprintf("%s[%s omitted: %d %s]", indent, what, n, plural(n, "line")))
