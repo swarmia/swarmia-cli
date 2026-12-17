@@ -125,8 +125,9 @@ func writeInstallChecks(out io.Writer, dir string, scope agent.Scope) {
 	if len(problems) == 0 {
 		return
 	}
-	fmt.Fprintln(out, "\nProblems found (see `swarmia-cli doctor`):")
-	writeChecks(out, problems, true)
+	st := stylerFor(out)
+	fmt.Fprintln(out, "\n"+st.bold("Problems found (see `swarmia-cli doctor`):"))
+	writeChecks(out, st, problems, true)
 }
 
 func init() {

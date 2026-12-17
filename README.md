@@ -323,13 +323,14 @@ Run `swarmia-cli doctor` in the repository. It shows the last runs, delivery
 and recent errors, and checks that the hooks' swarmia-cli exists and, where it
 can tell without running it, which version it is, that the state directory is
 writable, that a token is configured, and that the endpoint answers through
-your proxy. Its output masks the token and holds no prompts or code, but error
-messages can name local paths and hosts, so read it before you paste it into a
-support request. `swarmia-cli doctor --agent-prompt` prints a prompt for your
-coding agent that also checks what only the agent can see, such as whether its
-hooks fired in the current session. `install` runs the same checks when it
-finishes, and prints only the problems; with a token configured, that includes
-one request to the endpoint, which can take up to 5 seconds.
+your proxy. Its last line says whether swarmia-cli appears to work. Its output
+masks the token and holds no prompts or code, but error messages can name local
+paths and hosts, so read it before you paste it into a support request.
+`swarmia-cli doctor --agent-prompt` prints a prompt for your coding agent that
+also checks what only the agent can see, such as whether its hooks fired in the
+current session. `install` runs the same checks when it finishes, and prints
+only the problems; with a token configured, that includes one request to the
+endpoint, which can take up to 5 seconds.
 
 ### Why aren't my sessions being delivered?
 

@@ -75,7 +75,7 @@ var doctorCmd = &cobra.Command{
 			enc.SetIndent("", "  ")
 			return enc.Encode(d)
 		}
-		d.writeText(out)
+		d.writeText(out, stylerFor(out))
 		return nil
 	},
 }
@@ -122,6 +122,10 @@ type doctorReport struct {
 	// which has no time.
 	CrashOutput bool    `json:"crash_output"`
 	Checks      []check `json:"checks"`
+	// Status and Summary say whether swarmia-cli appears to work: Status is checkOK, checkWarn or
+	// checkFail.
+	Status  string `json:"status"`
+	Summary string `json:"summary"`
 }
 
 type doctorConfig struct {
@@ -275,6 +279,7 @@ func diagnose(root, logPath string, offline bool, now time.Time) doctorReport {
 		projectDir: pd, repoRoot: root, fromAgent: os.Getenv("CLAUDE_PROJECT_DIR") != "",
 		stateDir: stateDir, cfg: cfg, cfgErr: cfgErr, offline: offline,
 	})
+	d.Status, d.Summary = d.summary()
 	return d
 }
 
@@ -407,138 +412,231 @@ func storedSessions(dir string) (doctorSessions, *lastEvent) {
 	return out, newest
 }
 
-// writeText prints the report for people.
-func (d doctorReport) writeText(out io.Writer) {
+// writeText prints the report for people, styled by st.
+func (d doctorReport) writeText(out io.Writer, st styler) {
 	now := time.Now()
 	when := func(t *time.Time) string {
 		if t == nil {
 			return "never"
 		}
-		return t.Local().Format("2006-01-02 15:04") + " (" + ago(now.Sub(*t)) + ")"
+		return t.Local().Format("2006-01-02 15:04") + st.dim(" ("+ago(now.Sub(*t))+")")
 	}
-	fmt.Fprintf(out, "swarmia-cli %s (%s)\n", d.Version, d.Platform)
+	field := func(label, value string) {
+		if label != "" {
+			label += ":"
+		}
+		fmt.Fprintf(out, "  %s %s\n", st.dim(fmt.Sprintf("%-11s", label)), value)
+	}
+	heading := func(title string) { fmt.Fprintf(out, "\n%s\n", st.bold(title)) }
+
+	fmt.Fprintf(out, "%s %s\n", st.bold("swarmia-cli "+d.Version), st.dim("("+d.Platform+")"))
 	repo := d.Repository
 	if repo == "" {
 		repo = "(not in a git repository)"
 	}
 	if d.LaunchDir != "" {
-		repo += "  (run in " + d.LaunchDir + ")"
+		repo += st.dim("  (run in " + d.LaunchDir + ")")
 	}
-	fmt.Fprintf(out, "repository:   %s\n", repo)
-	fmt.Fprintf(out, "state dir:    %s\n", d.StateDir)
+	field("repository", repo)
+	field("state dir", d.StateDir)
 
-	fmt.Fprintln(out, "\nConfiguration")
+	heading("Configuration")
 	if d.Config.Error != "" {
-		fmt.Fprintf(out, "  can't be read: %s\n", d.Config.Error)
+		field("", st.red("can't be read: "+d.Config.Error))
 	} else {
-		token := "(not set, so sessions aren't sent)"
+		token := st.red("not set, so sessions aren't sent")
 		if d.Config.Token != "" {
-			token = d.Config.Token + "  (" + d.Config.TokenSource + ")"
+			token = d.Config.Token + st.dim("  ("+d.Config.TokenSource+")")
 		}
 		prompts := "shared"
 		if !d.Config.Prompts {
 			prompts = "withheld"
 		}
-		fmt.Fprintf(out, "  token:      %s\n", token)
-		fmt.Fprintf(out, "  endpoint:   %s  (%s)\n", d.Config.Endpoint, d.Config.EndpointSource)
-		fmt.Fprintf(out, "  prompts:    %s\n", prompts)
+		field("token", token)
+		field("endpoint", d.Config.Endpoint+st.dim("  ("+d.Config.EndpointSource+")"))
+		field("prompts", prompts)
 	}
 
-	fmt.Fprintln(out, "\nActivity")
+	heading("Activity")
 	logLine := humanBytes(d.EventLog.Bytes)
 	if d.EventLog.Modified == nil {
 		logLine = "none yet"
 	}
-	fmt.Fprintf(out, "  event log:  %s\n", logLine)
+	field("event log", logLine)
 	if e := d.EventLog.LastEvent; e != nil {
 		hook := ""
 		if e.Hook != "" {
 			hook = ", " + e.Hook
 		}
-		fmt.Fprintf(out, "  last event: %s  %s, session %s%s\n", when(&e.At), e.Agent, shortID(e.Session), hook)
+		field("last event", when(&e.At)+"  "+e.Agent+", session "+shortID(e.Session)+hook)
 	} else if d.EventLog.Unreadable != "" {
-		fmt.Fprintf(out, "  last event: can't be read from the event log: %s\n", d.EventLog.Unreadable)
+		field("last event", st.red("can't be read from the event log: "+d.EventLog.Unreadable))
 	} else {
-		fmt.Fprintln(out, "  last event: none recorded")
+		field("last event", st.yellow("none recorded"))
 	}
-	fmt.Fprintf(out, "  process:    last started %s\n", when(d.Runs.LastStarted))
-	fmt.Fprintf(out, "              last succeeded %s\n", when(d.Runs.LastSucceeded))
-	if d.Runs.LastFailed != nil {
-		fmt.Fprintf(out, "              last failed %s\n", when(d.Runs.LastFailed))
+	r := d.Runs
+	succeeded := when(r.LastSucceeded)
+	if r.LastStarted != nil && r.LastSucceeded == nil {
+		succeeded = st.yellow(succeeded)
 	}
-	if r := d.Runs; r.LastStarted != nil && (r.LastSucceeded == nil || r.LastStarted.After(*r.LastSucceeded)) &&
+	field("process", "last started "+when(r.LastStarted))
+	field("", "last succeeded "+succeeded)
+	if r.LastFailed != nil {
+		field("", st.status(d.runStatus(), "last failed ")+when(r.LastFailed))
+	}
+	if r.LastStarted != nil && (r.LastSucceeded == nil || r.LastStarted.After(*r.LastSucceeded)) &&
 		(r.LastFailed == nil || r.LastStarted.After(*r.LastFailed)) {
-		fmt.Fprintln(out, "              the last run's outcome isn't recorded: it's still running, or it was stopped")
+		field("", st.dim("the last run's outcome isn't recorded: it's still running, or it was stopped"))
 	}
 	switch dl := d.Delivery; {
 	case dl.Unreadable != "":
-		fmt.Fprintf(out, "  delivery:   its state can't be read: %s\n", dl.Unreadable)
+		field("delivery", st.red("its state can't be read: "+dl.Unreadable))
 	case dl.NextAttempt != nil && dl.NextAttempt.After(now):
-		fmt.Fprintf(out, "  delivery:   backing off until %s after %d failure(s): %s\n",
-			dl.NextAttempt.Local().Format("2006-01-02 15:04"), dl.Failures, dl.LastError)
+		field("delivery", st.yellow(fmt.Sprintf("backing off until %s after %d failure(s): %s",
+			dl.NextAttempt.Local().Format("2006-01-02 15:04"), dl.Failures, dl.LastError)))
 	case dl.Failures > 0:
-		fmt.Fprintf(out, "  delivery:   %d failure(s) in a row, retried on the next run; last error: %s\n", dl.Failures, dl.LastError)
+		field("delivery", st.yellow(fmt.Sprintf("%d failure(s) in a row, retried on the next run; last error: %s", dl.Failures, dl.LastError)))
 	case d.Config.Error != "":
-		fmt.Fprintln(out, "  delivery:   off (the configuration can't be read)")
+		field("delivery", "off (the configuration can't be read)")
 	case d.Config.Token == "":
-		fmt.Fprintln(out, "  delivery:   off (no token)")
+		field("delivery", "off (no token)")
 	default:
-		fmt.Fprintln(out, "  delivery:   no failures recorded")
+		field("delivery", "no failures recorded")
 	}
 	s := d.Sessions
 	if s.DirError != "" {
-		fmt.Fprintf(out, "  sessions:   can't be listed: %s\n", s.DirError)
+		field("sessions", st.red("can't be listed: "+s.DirError))
 	}
-	fmt.Fprintf(out, "  sessions:   %d stored: %d sent, %d rejected, %d never sent", s.Stored, s.Sent, s.Rejected, s.NotSent)
+	rejected := fmt.Sprintf("%d rejected", s.Rejected)
+	if s.Rejected > 0 {
+		rejected = st.yellow(rejected)
+	}
+	counts := fmt.Sprintf("%d stored: %d sent, %s, %d never sent", s.Stored, s.Sent, rejected, s.NotSent)
 	if s.Partial > 0 {
-		fmt.Fprintf(out, ", %d partial", s.Partial)
+		counts += fmt.Sprintf(", %d partial", s.Partial)
 	}
-	fmt.Fprintln(out)
+	field("sessions", counts)
 	if s.NotSent > 0 && d.Config.Token != "" {
-		fmt.Fprintln(out, "              (`swarmia-cli report` says why a session isn't sent)")
+		field("", st.dim("(`swarmia-cli report` says why a session isn't sent)"))
 	}
 	if s.LastSent != nil {
-		fmt.Fprintf(out, "              last sent %s\n", when(s.LastSent))
+		field("", "last sent "+when(s.LastSent))
 	}
 	for _, r := range s.Rejections {
-		fmt.Fprintf(out, "              rejected: %s\n", r)
+		field("", st.yellow("rejected: ")+r)
 	}
 	if s.Unreadable > 0 {
-		fmt.Fprintf(out, "              %d session file(s) can't be read\n", s.Unreadable)
+		field("", st.yellow(fmt.Sprintf("%d session file(s) can't be read", s.Unreadable)))
 	}
 	if s.SetAside > 0 {
-		fmt.Fprintf(out, "              %d unreadable session file(s) set aside\n", s.SetAside)
+		field("", fmt.Sprintf("%d unreadable session file(s) set aside", s.SetAside))
 	}
 
-	fmt.Fprintf(out, "\nErrors logged in the last %d days\n", int(doctorErrorWindow.Hours()/24))
+	heading(fmt.Sprintf("Errors logged in the last %d days", int(doctorErrorWindow.Hours()/24)))
 	if len(d.Errors) == 0 && !d.CrashOutput {
-		fmt.Fprintln(out, "  none")
+		fmt.Fprintln(out, "  "+st.dim("none"))
 	}
 	if d.CrashOutput {
-		fmt.Fprintln(out, "  errors.log also has crash output; see it in the state dir")
+		fmt.Fprintln(out, "  "+st.yellow("errors.log also has crash output; see it in the state dir"))
 	}
 	for _, e := range d.Errors {
 		sess := ""
 		if e.Session != "" {
 			sess = " session=" + shortID(e.Session)
 		}
-		fmt.Fprintf(out, "  %s  %s %s  %s%s: %s\n", e.At.Local().Format("2006-01-02 15:04"), e.Command, e.Version, e.Code, sess, e.Message)
+		fmt.Fprintf(out, "  %s  %s  %s: %s\n", st.dim(e.At.Local().Format("2006-01-02 15:04")),
+			st.dim(e.Command+" "+e.Version), st.red(e.Code)+sess, e.Message)
 	}
 
-	fmt.Fprintln(out, "\nChecks")
-	writeChecks(out, d.Checks, false)
+	heading("Checks")
+	writeChecks(out, st, d.Checks, false)
+
+	fmt.Fprintf(out, "\n%s %s\n", strings.TrimSpace(st.mark(d.Status)), st.bold(st.status(d.Status, d.Summary)))
+}
+
+// runStatus is checkWarn when the last process run that finished failed.
+func (d doctorReport) runStatus() string {
+	r := d.Runs
+	if r.LastFailed != nil && (r.LastSucceeded == nil || r.LastFailed.After(*r.LastSucceeded)) {
+		return checkWarn
+	}
+	return checkOK
+}
+
+// summary says in one line whether swarmia-cli appears to work in the repository, and its status.
+func (d doctorReport) summary() (string, string) {
+	var fails, warns int
+	noToken := false
+	for _, c := range d.Checks {
+		switch {
+		case c.Name == "token" && c.Status == checkFail:
+			noToken = true
+		case c.Status == checkFail:
+			fails++
+		case c.Status == checkWarn:
+			warns++
+		}
+	}
+	var notes []string
+	if noToken {
+		notes = append(notes, "no token is configured")
+	}
+	if fails > 0 {
+		notes = append(notes, plural(fails, "check")+" failed")
+	}
+	if warns > 0 {
+		verb := " warn"
+		if warns == 1 {
+			verb = " warns"
+		}
+		notes = append(notes, plural(warns, "check")+verb)
+	}
+	if d.runStatus() == checkWarn {
+		notes = append(notes, "the last process run failed")
+	}
+	if dl := d.Delivery; dl.Unreadable != "" || dl.Failures > 0 {
+		notes = append(notes, "sending sessions fails")
+	}
+	if d.Sessions.DirError != "" || d.Sessions.Unreadable > 0 {
+		notes = append(notes, "some stored sessions can't be read")
+	}
+	switch {
+	case noToken || fails > 0:
+		return checkFail, "swarmia-cli doesn't work in this repository: " + strings.Join(notes, ", ") + "."
+	case len(notes) > 0:
+		return checkWarn, "swarmia-cli works here, but " + strings.Join(notes, ", ") + "."
+	case d.EventLog.LastEvent == nil && d.EventLog.Unreadable == "":
+		return checkOK, "swarmia-cli is installed here, but hasn't recorded anything yet: start an agent session to try it."
+	default:
+		return checkOK, "swarmia-cli is set up and working in this repository."
+	}
+}
+
+func plural(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
 }
 
 // writeChecks prints checks, one per line with its hint below; with
 // problemsOnly, those that failed or warn.
-func writeChecks(out io.Writer, checks []check, problemsOnly bool) {
+func writeChecks(out io.Writer, st styler, checks []check, problemsOnly bool) {
+	indent := "        "
+	if st.on {
+		indent = "     "
+	}
 	for _, c := range checks {
 		if problemsOnly && c.Status != checkWarn && c.Status != checkFail {
 			continue
 		}
-		fmt.Fprintf(out, "  %-4s  %s\n", strings.ToUpper(c.Status), c.Message)
+		msg := c.Message
+		if c.Status == checkSkip {
+			msg = st.dim(msg)
+		}
+		fmt.Fprintf(out, "  %s  %s\n", st.mark(c.Status), msg)
 		if c.Hint != "" {
-			fmt.Fprintf(out, "        %s\n", c.Hint)
+			fmt.Fprintf(out, "%s%s\n", indent, st.dim(c.Hint))
 		}
 	}
 }

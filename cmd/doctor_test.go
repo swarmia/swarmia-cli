@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -119,7 +120,7 @@ func TestDoctorReportsStateAndMasksTheToken(t *testing.T) {
 	}
 
 	var text bytes.Buffer
-	d.writeText(&text)
+	d.writeText(&text, styler{})
 	data, _ := json.Marshal(d)
 	for _, out := range []string{text.String(), string(data)} {
 		if strings.Contains(out, doctorToken) || strings.Contains(out, doctorToken[8:]) {
@@ -128,7 +129,8 @@ func TestDoctorReportsStateAndMasksTheToken(t *testing.T) {
 	}
 	for _, line := range []string{"token:      swm_…cdef  (environment)", "backing off until", "after 3 failure(s)",
 		"codex, session sess-123, PostToolUse", "3 stored: 1 sent, 1 rejected, 1 never sent", "rejected: payload too large",
-		"1 unreadable session file(s) set aside", "process_failed: git: exit status 128", "last failed 20"} {
+		"1 unreadable session file(s) set aside", "process_failed: git: exit status 128", "last failed 20",
+		"\nFAIL swarmia-cli doesn't work in this repository: "} {
 		if !strings.Contains(text.String(), line) {
 			t.Errorf("text lacks %q:\n%s", line, text.String())
 		}
@@ -684,7 +686,7 @@ func TestDoctorLastEventInALargeLog(t *testing.T) {
 		t.Errorf("huge last record: %+v", d.EventLog)
 	}
 	var text bytes.Buffer
-	d.writeText(&text)
+	d.writeText(&text, styler{})
 	if !strings.Contains(text.String(), "last event: can't be read from the event log") {
 		t.Errorf("text:\n%s", text.String())
 	}
@@ -742,7 +744,7 @@ func TestDoctorSaysWhenARunsOutcomeIsntRecorded(t *testing.T) {
 		{doctorRuns{}, false},
 	} {
 		var text bytes.Buffer
-		doctorReport{Runs: tc.runs}.writeText(&text)
+		doctorReport{Runs: tc.runs}.writeText(&text, styler{})
 		if got := strings.Contains(text.String(), "the last run's outcome isn't recorded"); got != tc.want {
 			t.Errorf("%+v: says the outcome isn't recorded: %v", tc.runs, got)
 		}
@@ -836,5 +838,39 @@ func TestStateDirChecksFindsUnwritableFiles(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(sessions, 0o700) })
 	if checks := stateDirChecks(dir); !findCheck(checks, "state-dir", checkFail, "sessions") {
 		t.Errorf("read-only sessions: %+v", checks)
+	}
+}
+
+func TestDoctorSummary(t *testing.T) {
+	now := time.Now()
+	earlier := now.Add(-time.Hour)
+	event := &lastEvent{At: now}
+	working := doctorReport{Config: doctorConfig{Token: "swm_…cdef"}, EventLog: doctorLog{LastEvent: event},
+		Checks: []check{{Status: checkOK}, {Status: checkSkip}}}
+	for _, tc := range []struct {
+		name   string
+		edit   func(d *doctorReport)
+		status string
+		want   string
+	}{
+		{"working", func(d *doctorReport) {}, checkOK, "set up and working"},
+		{"no token", func(d *doctorReport) {
+			d.Checks = append(d.Checks, check{Name: "token", Status: checkFail})
+		}, checkFail, "doesn't work in this repository: no token is configured."},
+		{"nothing recorded", func(d *doctorReport) { d.EventLog.LastEvent = nil }, checkOK, "hasn't recorded anything yet"},
+		{"warning", func(d *doctorReport) { d.Checks = append(d.Checks, check{Status: checkWarn}) }, checkWarn, "works here, but 1 check warns"},
+		{"failed run", func(d *doctorReport) { d.Runs = doctorRuns{LastSucceeded: &earlier, LastFailed: &now} }, checkWarn,
+			"the last process run failed"},
+		{"delivery", func(d *doctorReport) { d.Delivery.Failures = 2 }, checkWarn, "sending sessions fails"},
+		{"failed checks", func(d *doctorReport) {
+			d.Checks = append(d.Checks, check{Status: checkFail}, check{Status: checkFail}, check{Status: checkWarn})
+		}, checkFail, "doesn't work in this repository: 2 checks failed, 1 check warns."},
+	} {
+		d := working
+		d.Checks = slices.Clone(working.Checks)
+		tc.edit(&d)
+		if status, summary := d.summary(); status != tc.status || !strings.Contains(summary, tc.want) {
+			t.Errorf("%s: %s %q, want %s %q", tc.name, status, summary, tc.status, tc.want)
+		}
 	}
 }
