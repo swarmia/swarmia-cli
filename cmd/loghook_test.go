@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -543,10 +542,11 @@ func TestShellCommandSkipsSlowWorktree(t *testing.T) {
 	}
 }
 
-// Finding which worktrees a command may write in doesn't use up the snapshot's
-// time: a slow lookup (many paths on a slow mount, say) leaves the worktree
-// snapshotted, not counted as getting nowhere.
-func TestSlowScopeLeavesTheSnapshotItsTime(t *testing.T) {
+// Finding which worktrees a command may write in comes out of the snapshot's
+// time, so the agent waits no longer. A slow lookup (many paths on a slow
+// mount, say) leaves the command unrecorded, but doesn't count against the
+// worktree: later commands are snapshotted.
+func TestSlowScopeDoesntCountAgainstTheWorktree(t *testing.T) {
 	app := newRepoAt(t, filepath.Join(tempDir(t), "app"))
 	projectIn(t, app)
 	defer func(orig func(string, string, []string) []gitrepo.Repo) { scope = orig }(scope)
@@ -554,12 +554,17 @@ func TestSlowScopeLeavesTheSnapshotItsTime(t *testing.T) {
 		time.Sleep(snapshot.Budget + 10*time.Millisecond)
 		return snapshot.Scope(command, cwd, workingSet)
 	}
-	for i := range 2 { // enough to skip the worktree, were they counted
-		name := fmt.Sprintf("%c.go", 'a'+i)
-		rec := shellCommand(t, app, "make", func() { writeFile(t, filepath.Join(app, name), "package app\n\nvar X = 1\n") })
-		if want := []string{" " + name}; !reflect.DeepEqual(changed(rec), want) || rec.Snapshot != "" {
-			t.Errorf("changes = %q, snapshot = %q; want %q", changed(rec), rec.Snapshot, want)
+	edit := func(name string) func() {
+		return func() { writeFile(t, filepath.Join(app, name), "package app\n\nvar X = 1\n") }
+	}
+	for _, name := range []string{"a.go", "b.go"} { // enough to skip the worktree, were they counted
+		if rec := shellCommand(t, app, "make "+name, edit(name)); len(changed(rec)) != 0 {
+			t.Errorf("changes = %q, want none: the lookup used up the budget", changed(rec))
 		}
+	}
+	scope = snapshot.Scope
+	if rec := shellCommand(t, app, "make", edit("c.go")); !reflect.DeepEqual(changed(rec), []string{" c.go"}) || rec.Snapshot != "" {
+		t.Errorf("changes = %q, snapshot = %q; want c.go recorded", changed(rec), rec.Snapshot)
 	}
 }
 

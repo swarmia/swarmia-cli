@@ -328,9 +328,11 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 	if !ev.Tool.Shell || ev.Tool.UseID == "" {
 		return
 	}
-	// Each side's Budget starts with the snapshot itself: running out of it
-	// counts against the worktree (see snapshot.Before), so finding which
-	// worktrees to snapshot must not use it up.
+	// Finding which worktrees to snapshot comes out of the same Budget, so the
+	// agent waits no longer; a snapshot left short of it doesn't count against
+	// its worktree (see snapshot.Before).
+	ctx, cancel := context.WithTimeout(context.Background(), snapshot.Budget)
+	defer cancel()
 	switch ev.Name {
 	case "PreToolUse":
 		if snapshot.ReadOnly(ev.Tool.Command) {
@@ -338,8 +340,6 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 			return
 		}
 		repos := scope(ev.Tool.Command, ev.Cwd, store.WorkingSet(ev.SessionID))
-		ctx, cancel := context.WithTimeout(context.Background(), snapshot.Budget)
-		defer cancel()
 		pre, err := store.Before(ctx, repos)
 		if len(pre) > 0 {
 			if serr := store.Save(ev.Tool.UseID, pre); err == nil {
@@ -353,8 +353,6 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 			return // read-only, its start already says what went wrong, or another copy of this hook has it
 		}
 		defer store.Discard(ev.Tool.UseID) // only by the hook that claimed it
-		ctx, cancel := context.WithTimeout(context.Background(), snapshot.Budget)
-		defer cancel()
 		changes, err := store.After(ctx, pre)
 		rec.Snapshot, rec.Snapshotted = snapshotMarker(err), slices.Sorted(maps.Keys(pre))
 		own := ""

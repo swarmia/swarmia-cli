@@ -248,6 +248,33 @@ func TestSnapshotsAlongsideEachOtherCountOnce(t *testing.T) {
 	f.wantSkipped(f.repo)
 }
 
+// withDeadline is ctx with a deadline left after it, which ctx doesn't keep.
+type withDeadline struct {
+	context.Context
+	left time.Duration
+}
+
+func (c withDeadline) Deadline() (time.Time, bool) { return time.Now().Add(c.left), true }
+
+// A snapshot left short of its Budget, by the hook finding the worktrees or a
+// paused machine, says nothing about the worktree: it neither counts nor ends
+// the count. One left nearly all of it counts.
+func TestSnapshotsLeftShortOfTimeDontCount(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	f.stall(f.repo, 1)
+	short := withDeadline{outOfTime(), Budget * 8 / 10}
+	f.beforeOverBudget(short, f.repo)
+	if _, err := f.store.After(short, Pending{f.repo.Root: f.take()}); !errors.Is(err, ErrBudget) {
+		t.Fatalf("After = %v, want ErrBudget", err)
+	}
+	if sl, ok := f.store.readSlow(f.repo.Root); !ok || sl.Strikes != 1 {
+		t.Fatalf("slow = %+v, %v; want the 1 strike from before", sl, ok)
+	}
+	f.beforeOverBudget(withDeadline{outOfTime(), Budget}, f.repo)
+	f.wantSkipped(f.repo)
+}
+
 // ageSlow moves the worktree's latest strike back by d.
 func (f *fixture) ageSlow(d time.Duration) {
 	f.t.Helper()
