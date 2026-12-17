@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/attribution"
+	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 )
 
@@ -39,6 +40,11 @@ var ErrBudget = errors.New("snapshot exceeded its time budget")
 // without saying which commit it is applying, so the worktree holds content
 // from an unknown commit that must not be credited to the command.
 var ErrUnknownSource = errors.New("git operation in progress with no known source commit")
+
+// errMissingBlob means a file's content from before the command couldn't be read
+// or stored, or is gone from the store, so what the command authored in that file
+// is unknown.
+var errMissingBlob = errors.New("a file's content from before the command is missing")
 
 // maxFileSize skips files too large to be hand-written source (bundles,
 // fixtures, lockfiles of huge projects); they're never diffed.
@@ -55,14 +61,17 @@ type Snapshot struct {
 	Stash string           `json:"stash,omitempty"`
 }
 
-// Entry is one dirty file. Blob names its content in the store; it is empty for
-// a deleted file, and for a file too large or not a regular file (Skipped).
+// Entry is one dirty file. Blob names its content in the store, which lacks it if
+// it couldn't be stored. It is empty for a deleted file, for one that couldn't be
+// read, and for one that is never diffed (Skipped: too large, not a regular file
+// or binary). Binary says it was the latter, so an unchanged one isn't read again.
 type Entry struct {
 	Size    int64  `json:"size"`
 	MtimeNs int64  `json:"mtime_ns"`
 	Blob    string `json:"blob,omitempty"`
 	Deleted bool   `json:"deleted,omitempty"`
 	Skipped bool   `json:"skipped,omitempty"`
+	Binary  bool   `json:"binary,omitempty"`
 }
 
 // Change is what a command authored in one file.
@@ -79,8 +88,20 @@ type Store struct {
 // pendingPath is where a command's Pending waits. The ".repos" suffix keeps
 // older binaries, which kept one Snapshot there, from reading it.
 func (s Store) pendingPath(id string) string {
-	return filepath.Join(s.Dir, "pending", safeName(id)+".repos.json")
+	return filepath.Join(s.Dir, "pending", safeName(id)+pendingSuffix)
 }
+
+// claimedPath is where Load moves a command's Pending, so that only one hook
+// finds its changes.
+func (s Store) claimedPath(id string) string {
+	return filepath.Join(s.Dir, "pending", safeName(id)+claimedSuffix)
+}
+
+const (
+	pendingSuffix = ".repos.json"
+	claimedSuffix = ".claimed.json"
+)
+
 func (s Store) blobPath(sum string) string { return filepath.Join(s.Dir, "blobs", sum) }
 
 // lastPath keeps a worktree's latest snapshot, whose blobs the next one
@@ -90,7 +111,8 @@ func (s Store) lastPath(root string) string {
 	return filepath.Join(s.Dir, "last", hex.EncodeToString(sum[:8])+".json")
 }
 
-// Take snapshots the worktree's dirty files.
+// Take snapshots the worktree's dirty files. If it runs out of time, it still
+// keeps what it stored as the worktree's latest, so the next one gets further.
 func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 	st, err := repo.ReadState()
 	if err != nil {
@@ -103,8 +125,14 @@ func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 	last := s.readLast(repo.Root)
 	_, busy := repo.InProgress()
 	snap := Snapshot{Head: st.Head, Files: map[string]Entry{}, Busy: busy, Stash: repo.Stash()}
-	for _, path := range dirty {
+	for i, path := range dirty {
 		if ctx.Err() != nil {
+			for _, path := range dirty[i:] {
+				if e, ok := last[path]; ok {
+					snap.Files[path] = e
+				}
+			}
+			s.writeLast(repo.Root, snap.Files)
 			return Snapshot{}, ErrBudget
 		}
 		snap.Files[path] = s.entry(repo.Root, path, last[path])
@@ -114,7 +142,8 @@ func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 }
 
 // entry stats a dirty file and stores its content, reusing the previous
-// snapshot's blob when size and mtime are unchanged.
+// snapshot's blob when size and mtime are unchanged. Binary files are never
+// diffed, so their content isn't stored.
 func (s Store) entry(root, path string, prev Entry) Entry {
 	fi, err := os.Lstat(filepath.Join(root, filepath.FromSlash(path)))
 	if err != nil {
@@ -125,7 +154,12 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 		e.Skipped = true
 		return e
 	}
-	if prev.Blob != "" && prev.Size == e.Size && prev.MtimeNs == e.MtimeNs {
+	unchanged := prev.Size == e.Size && prev.MtimeNs == e.MtimeNs
+	if unchanged && prev.Binary {
+		e.Skipped, e.Binary = true, true
+		return e
+	}
+	if unchanged && prev.Blob != "" {
 		if _, err := os.Stat(s.blobPath(prev.Blob)); err == nil {
 			e.Blob = prev.Blob
 			return e
@@ -133,18 +167,32 @@ func (s Store) entry(root, path string, prev Entry) Entry {
 	}
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
 	if err != nil {
-		e.Skipped = true
 		return e
 	}
-	sum := sha256.Sum256(data)
-	e.Blob = hex.EncodeToString(sum[:])
-	if _, err := os.Stat(s.blobPath(e.Blob)); err != nil {
-		if writeAtomic(s.blobPath(e.Blob), data) != nil {
-			e.Blob, e.Skipped = "", true
-		}
+	if isBinary(data) {
+		e.Skipped, e.Binary = true, true
+		return e
+	}
+	e.Blob = blobName(data)
+	blob := s.blobPath(e.Blob)
+	fi, err = os.Stat(blob)
+	if now := time.Now(); err == nil && now.Sub(fi.ModTime()) > blobGrace/2 {
+		err = os.Chtimes(blob, now, now) // in use again: keep Prune off it until the snapshot is saved
+	}
+	if err != nil {
+		_ = writeAtomic(blob, data) // if it fails, Changes finds the content missing
 	}
 	return e
 }
+
+// blobName is the name of a blob with the given content.
+func blobName(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// isBinary reports whether a file's content is binary: it has a NUL byte.
+func isBinary(data []byte) bool { return bytes.IndexByte(data, 0) >= 0 }
 
 // Pending is what was snapshotted before a command: a Snapshot per worktree,
 // by root.
@@ -160,20 +208,25 @@ func (s Store) Save(id string, p Pending) error {
 	return writeAtomic(s.pendingPath(id), data)
 }
 
-// Load retrieves and removes what was saved for id.
+// Load retrieves what was saved for id, and claims it: another Load for id,
+// from a second copy of the hook, finds nothing. Until Discard, the claimed
+// copy keeps Prune off the blobs it refers to. One it can't use, it removes.
 func (s Store) Load(id string) (Pending, bool) {
-	path := s.pendingPath(id)
-	data, err := os.ReadFile(path)
-	if err != nil {
+	claimed := s.claimedPath(id)
+	if os.Rename(s.pendingPath(id), claimed) != nil {
 		return nil, false
 	}
-	os.Remove(path)
 	var p Pending
-	if json.Unmarshal(data, &p) != nil {
+	if data, err := os.ReadFile(claimed); err != nil || json.Unmarshal(data, &p) != nil {
+		os.Remove(claimed)
 		return nil, false
 	}
 	return p, true
 }
+
+// Discard removes what Load claimed for id, once its command's changes are
+// found. Only the caller whose Load succeeded may call it.
+func (s Store) Discard(id string) { os.Remove(s.claimedPath(id)) }
 
 // Changes diffs the worktree against the snapshot taken before a command and
 // returns the lines the command authored in each file. Files the command
@@ -183,6 +236,8 @@ func (s Store) Load(id string) (Pending, bool) {
 // conflict markers, and a stash entry the command popped. If the command left
 // such an operation stopped without saying which commit it applies, nothing
 // is recorded (ErrUnknownSource): a gap beats crediting someone else's lines.
+// A file whose content from before the command is missing is left out, and the
+// other files' changes come with errMissingBlob; any other error comes alone.
 func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]Change, error) {
 	st, err := repo.ReadState()
 	if err != nil {
@@ -209,6 +264,7 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 	}
 
 	var changes []Change
+	var missing error
 	for _, path := range sortedKeys(candidates) {
 		if ctx.Err() != nil {
 			return nil, ErrBudget
@@ -226,7 +282,7 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 			continue // untouched by the command
 		}
 		data, err := os.ReadFile(full)
-		if err != nil || bytes.IndexByte(data, 0) >= 0 {
+		if err != nil || isBinary(data) {
 			continue // unreadable or binary
 		}
 		after := string(data)
@@ -240,13 +296,16 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 			before = ""
 			if !prev.Deleted {
 				blob, err := os.ReadFile(s.blobPath(prev.Blob))
-				if err != nil {
+				if err != nil || prev.Blob == "" {
+					if prev.Blob != blobName(data) && after != preHead { // else it authored nothing
+						missing = errMissingBlob
+					}
 					continue
 				}
 				before = string(blob)
 			}
 		}
-		if before == after {
+		if before == after || isBinary([]byte(before)) || prev.Deleted && isBinary([]byte(preHead)) {
 			continue
 		}
 		refs := []string{before, preHead}
@@ -269,7 +328,7 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 			changes = append(changes, Change{Path: path, Hunks: hunks})
 		}
 	}
-	return changes, nil
+	return changes, missing
 }
 
 // conflictMarkers returns the lines of content that are git's conflict
@@ -303,43 +362,149 @@ func gitShow(ctx context.Context, root, rev, path string) (string, error) {
 	return string(out), nil
 }
 
+const (
+	// blobGrace is how long a blob is kept that no snapshot refers to. A hook
+	// stores blobs before the snapshot that refers to them, so it has to be
+	// longer than a hook takes.
+	blobGrace = 10 * time.Minute
+	// pruneSettle is how long Prune waits before it deletes blobs: long enough
+	// for hooks already running, which get at most Budget, to finish.
+	pruneSettle = 3 * time.Second
+)
+
 // Prune removes snapshots of commands that never reported back (the agent was
-// interrupted), and the latest snapshots of worktrees, the working sets of
-// sessions and the blobs nothing has used for a while. It is cheap to call
-// often: it does nothing if it ran within the last hour.
-func (s Store) Prune(now time.Time) {
-	marker := filepath.Join(s.Dir, "pruned")
-	if fi, err := os.Stat(marker); err == nil && now.Sub(fi.ModTime()) < time.Hour {
-		return
+// interrupted), the latest snapshots of worktrees and the working sets of
+// sessions that nothing has used for a while, and the blobs no remaining
+// snapshot refers to. A file that changes between commands leaves a blob behind
+// each time, so those go soon.
+//
+// It reads every snapshot and may wait for pruneSettle, so it is for background
+// runs, not for hooks. It does nothing while another run prunes.
+func (s Store) Prune(now time.Time) error {
+	return s.prune(now, func() { time.Sleep(pruneSettle) })
+}
+
+func (s Store) prune(now time.Time, settle func()) error {
+	// Without a lock file, as on a full disk, it prunes all the same: that frees space.
+	if f, err := os.OpenFile(filepath.Join(s.Dir, "prune.lock"), os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		defer f.Close()
+		unlock, ok, err := fslock.TryLock(f)
+		if err == nil && !ok {
+			return nil
+		}
+		if ok {
+			defer unlock()
+		}
 	}
-	_ = writeAtomic(marker, nil)
 	week := now.Add(-7 * 24 * time.Hour)
-	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour), nil)
-	removeOlderThan(filepath.Join(s.Dir, "last"), week, nil)
-	removeOlderThan(filepath.Join(s.Dir, "sessions"), week, nil)
+	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour))
+	removeOlderThan(filepath.Join(s.Dir, "last"), week)
+	removeOlderThan(filepath.Join(s.Dir, "sessions"), week)
 	os.Remove(filepath.Join(s.Dir, "last.json")) // where older binaries kept the one worktree's
-	keep := map[string]bool{}
-	entries, _ := os.ReadDir(filepath.Join(s.Dir, "last"))
+
+	inUse, err := s.blobsInUse()
+	if err != nil {
+		return err
+	}
+	cutoff := now.Add(-blobGrace)
+	isUnused := func(path string) bool {
+		if inUse[filepath.Base(path)] {
+			return false
+		}
+		fi, err := os.Stat(path)
+		return err == nil && fi.ModTime().Before(cutoff)
+	}
+	dir := filepath.Join(s.Dir, "blobs")
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var unused []string
 	for _, de := range entries {
-		var last map[string]Entry
-		if data, err := os.ReadFile(filepath.Join(s.Dir, "last", de.Name())); err == nil && json.Unmarshal(data, &last) == nil {
-			for _, e := range last {
-				keep[e.Blob] = true
+		if path := filepath.Join(dir, de.Name()); isUnused(path) {
+			unused = append(unused, path)
+		}
+	}
+	if len(unused) == 0 {
+		return nil
+	}
+	// A hook running now may use one of these without any file saying so: it
+	// took the name from a snapshot that was replaced since, and hasn't saved its
+	// own. Once it's done, its snapshot refers to the blob.
+	settle()
+	if inUse, err = s.blobsInUse(); err != nil {
+		return err
+	}
+	var failed error // the last one: they likely all fail for the same reason
+	for _, path := range unused {
+		if isUnused(path) { // not if it was stored again since: entry made it look new
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				failed = err
 			}
 		}
 	}
-	removeOlderThan(filepath.Join(s.Dir, "blobs"), week, keep)
+	return failed
 }
 
-func removeOlderThan(dir string, cutoff time.Time, keep map[string]bool) {
+// blobsInUse is the blobs that a worktree's latest snapshot or a command still
+// running refers to. A latest snapshot that can't be read is left out: the next
+// one stores its files again. So is a pending one that doesn't parse, as Load
+// can't use it either. But one that exists and can't be read now may be
+// readable when its command ends, so that is an error.
+func (s Store) blobsInUse() (map[string]bool, error) {
+	inUse := map[string]bool{}
+	add := func(files map[string]Entry) {
+		for _, e := range files {
+			inUse[e.Blob] = true
+		}
+	}
+	dir := filepath.Join(s.Dir, "last")
+	entries, _ := os.ReadDir(dir)
+	for _, de := range entries {
+		var last map[string]Entry
+		if data, err := os.ReadFile(filepath.Join(dir, de.Name())); err == nil && json.Unmarshal(data, &last) == nil {
+			add(last)
+		}
+	}
+	dir = filepath.Join(s.Dir, "pending")
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, de := range entries {
+		data, err := readPending(dir, de.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue // its command ended
+		}
+		if err != nil {
+			return nil, err
+		}
+		var p Pending
+		if json.Unmarshal(data, &p) == nil {
+			for _, snap := range p {
+				add(snap.Files)
+			}
+		}
+	}
+	return inUse, nil
+}
+
+// readPending reads a file listed in dir. A command's Pending that is gone may
+// have been claimed by Load since it was listed, under a name the listing lacks.
+func readPending(dir, name string) ([]byte, error) {
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if base, ok := strings.CutSuffix(name, pendingSuffix); ok && errors.Is(err, os.ErrNotExist) {
+		return os.ReadFile(filepath.Join(dir, base+claimedSuffix))
+	}
+	return data, err
+}
+
+func removeOlderThan(dir string, cutoff time.Time) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	for _, de := range entries {
-		if keep[de.Name()] {
-			continue
-		}
 		if fi, err := de.Info(); err == nil && fi.ModTime().Before(cutoff) {
 			os.Remove(filepath.Join(dir, de.Name()))
 		}

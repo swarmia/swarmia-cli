@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -93,7 +94,14 @@ func (f *fixture) run(command func()) map[string][]string {
 	if !ok {
 		f.t.Fatal("snapshot not found after Save")
 	}
-	changes, err := f.store.Changes(context.Background(), f.repo, loaded[f.repo.Root])
+	return f.authored(loaded[f.repo.Root])
+}
+
+// authored is the non-blank lines a command that started from pre authored, by
+// path.
+func (f *fixture) authored(pre Snapshot) map[string][]string {
+	f.t.Helper()
+	changes, err := f.store.Changes(context.Background(), f.repo, pre)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -201,6 +209,62 @@ func TestTakeReusesBlobsForUnchangedFiles(t *testing.T) {
 	}
 }
 
+// With the hooks installed twice, both copies of a command's end run at once:
+// only one may find its changes, or they're recorded twice.
+func TestLoadClaimsTheSnapshot(t *testing.T) {
+	f := newFixture(t)
+	if err := f.store.Save("cmd", Pending{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.store.Load("cmd"); !ok {
+		t.Fatal("snapshot not found after Save")
+	}
+	if _, ok := f.store.Load("cmd"); ok {
+		t.Error("a second hook loaded the snapshot too")
+	}
+	f.store.Discard("cmd")
+	if left, _ := os.ReadDir(filepath.Join(f.store.Dir, "pending")); len(left) != 0 {
+		t.Errorf("left after Discard: %v", left)
+	}
+
+	// One it can't use isn't left for Discard, which only follows a Load that worked.
+	if err := os.WriteFile(f.store.pendingPath("broken"), []byte(`{"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.store.Load("broken"); ok {
+		t.Error("loaded a snapshot that doesn't parse")
+	}
+	if left, _ := os.ReadDir(filepath.Join(f.store.Dir, "pending")); len(left) != 0 {
+		t.Errorf("left after a failed Load: %v", left)
+	}
+}
+
+// Prune lists the pending snapshots, then reads them: one claimed in between
+// still counts, under its new name.
+func TestPruneFindsSnapshotsClaimedWhileItReads(t *testing.T) {
+	f := newFixture(t)
+	if err := f.store.Save("cmd", Pending{f.repo.Root: {Files: map[string]Entry{"a.go": {Blob: "b"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.store.Dir, "pending")
+	listed := filepath.Base(f.store.pendingPath("cmd"))
+	if _, ok := f.store.Load("cmd"); !ok {
+		t.Fatal("snapshot not found after Save")
+	}
+	data, err := readPending(dir, listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p Pending
+	if err := json.Unmarshal(data, &p); err != nil || p[f.repo.Root].Files["a.go"].Blob != "b" {
+		t.Errorf("read %s, %v; want the claimed snapshot", data, err)
+	}
+	f.store.Discard("cmd")
+	if _, err := readPending(dir, listed); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err = %v once its command ended, want it not to exist", err)
+	}
+}
+
 func TestPruneRemovesStalePendingSnapshots(t *testing.T) {
 	f := newFixture(t)
 	if err := f.store.Save("stale", Pending{}); err != nil {
@@ -213,12 +277,411 @@ func TestPruneRemovesStalePendingSnapshots(t *testing.T) {
 	if err := os.Chtimes(f.store.pendingPath("stale"), old, old); err != nil {
 		t.Fatal(err)
 	}
-	f.store.Prune(time.Now())
+	f.prune(nil)
 	if _, ok := f.store.Load("stale"); ok {
 		t.Error("stale snapshot survived pruning")
 	}
 	if _, ok := f.store.Load("fresh"); !ok {
 		t.Error("fresh snapshot was pruned")
+	}
+}
+
+// blobCount is how many file contents the store holds.
+func (f *fixture) blobCount() int {
+	entries, _ := os.ReadDir(filepath.Join(f.store.Dir, "blobs"))
+	return len(entries)
+}
+
+func (f *fixture) take() Snapshot {
+	f.t.Helper()
+	snap, err := f.store.Take(context.Background(), f.repo)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return snap
+}
+
+// prune prunes the store now, calling settle where it would wait for hooks.
+func (f *fixture) prune(settle func()) {
+	f.t.Helper()
+	if settle == nil {
+		settle = func() {}
+	}
+	if err := f.store.prune(time.Now(), settle); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// age makes everything in the store look older than blobs nothing needs are kept.
+func (f *fixture) age() {
+	f.t.Helper()
+	at := time.Now().Add(-blobGrace - time.Minute)
+	err := filepath.WalkDir(f.store.Dir, func(path string, de os.DirEntry, err error) error {
+		if err != nil || de.IsDir() {
+			return err
+		}
+		return os.Chtimes(path, at, at)
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// Binary files are never diffed, so their content isn't stored, and an
+// unchanged one isn't read again.
+func TestBinaryFilesAreNotStored(t *testing.T) {
+	f := newFixture(t)
+	f.write("dev.db", "text first\n\x00\x01") // the NUL isn't at the start
+	first := f.take().Files["dev.db"]
+	if !first.Binary || !first.Skipped || first.Blob != "" {
+		t.Errorf("entry = %+v, want it skipped as binary", first)
+	}
+	if n := f.blobCount(); n != 0 {
+		t.Errorf("stored %d blobs for a binary file", n)
+	}
+
+	// Text of the same size and mtime would be stored if the file was read.
+	path := filepath.Join(f.repo.Root, "dev.db")
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write("dev.db", strings.Repeat("x", int(fi.Size())))
+	if err := os.Chtimes(path, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if again := f.take().Files["dev.db"]; again != first {
+		t.Errorf("entry = %+v, want %+v without reading the file again", again, first)
+	}
+
+	later := fi.ModTime().Add(time.Second)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if e := f.take().Files["dev.db"]; e.Binary || e.Skipped || e.Blob == "" {
+		t.Errorf("entry = %+v, want a file that became text stored", e)
+	}
+}
+
+// What a binary file held isn't known after the command, so text in its place
+// (here the same text in another encoding) isn't credited to the command.
+func TestBinaryFileTurnedIntoTextAuthorsNothing(t *testing.T) {
+	f := newFixture(t)
+	f.write("dirty.txt", "h\x00i\x00\n\x00")
+	f.commit(map[string]string{"committed.txt": "h\x00i\x00\n\x00"})
+	f.write("dirty.txt", "h\x00o\x00\n\x00")
+	check(t, f.run(func() {
+		f.write("dirty.txt", "ho\n")
+		f.write("committed.txt", "hi\n")
+	}), nil)
+
+	if err := os.Remove(filepath.Join(f.repo.Root, "committed.txt")); err != nil {
+		t.Fatal(err)
+	}
+	check(t, f.run(func() { f.write("committed.txt", "hi\n") }), nil)
+
+	// What it held is known again once it is text, though still binary in HEAD.
+	check(t, f.run(func() { f.write("committed.txt", "hi\nnew\n") }), map[string][]string{
+		"committed.txt": {"new"},
+	})
+}
+
+// A command that only rewrote a file with the same content, or restored it from
+// HEAD, authored nothing in it, even if its content from before is missing.
+func TestMissingContentOfFilesTheCommandAuthoredNothingIn(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"restored.go": "package a\n"})
+	f.write("restored.go", "package b\n")
+	f.write("same.go", "package a\n\nvar B = 1\n")
+	pre := f.take()
+	if err := os.RemoveAll(filepath.Join(f.store.Dir, "blobs")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond) // distinct mtimes on coarse filesystems
+	f.write("restored.go", "package a\n")
+	f.write("same.go", "package a\n\nvar B = 1\n")
+	check(t, f.authored(pre), nil)
+}
+
+// A file whose content can't be stored, on a full disk say, is tried again at
+// the next snapshot. Until then what a command authors in it is unknown.
+func TestContentThatCannotBeStored(t *testing.T) {
+	f := newFixture(t)
+	blobs := filepath.Join(f.store.Dir, "blobs")
+	if err := os.MkdirAll(f.store.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blobs, nil, 0o600); err != nil { // not a directory
+		t.Fatal(err)
+	}
+	f.write("a.go", "package a\n")
+	f.write("untouched.go", "package a\n")
+	pre := f.take()
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	f.write("new.go", "package a\n")
+	changes, err := f.store.Changes(context.Background(), f.repo, pre)
+	if !errors.Is(err, errMissingBlob) {
+		t.Errorf("err = %v, want %v", err, errMissingBlob)
+	}
+	if len(changes) != 1 || changes[0].Path != "new.go" {
+		t.Errorf("changes = %+v, want new.go's alone", changes)
+	}
+
+	if err := os.Remove(blobs); err != nil {
+		t.Fatal(err)
+	}
+	check(t, f.run(func() { f.write("untouched.go", "package a\n\nvar B = 1\n") }), map[string][]string{
+		"untouched.go": {"var B = 1"},
+	})
+}
+
+// What a command authors in a file that couldn't be read before it is unknown.
+func TestFileUnreadableBeforeTheCommand(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n")
+	full := filepath.Join(f.repo.Root, "a.go")
+	if err := os.Chmod(full, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(full); err == nil {
+		t.Skip("permissions don't apply here (root, or Windows)")
+	}
+	pre := f.take()
+	if err := os.Chmod(full, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	if changes, err := f.store.Changes(context.Background(), f.repo, pre); !errors.Is(err, errMissingBlob) || len(changes) != 0 {
+		t.Errorf("changes = %+v, err = %v, want none and %v", changes, err, errMissingBlob)
+	}
+}
+
+// A file that changes between commands leaves a blob behind each time. Those
+// go once they're older than any hook that may still be about to use them.
+func TestPruneRemovesBlobsNoSnapshotRefersTo(t *testing.T) {
+	f := newFixture(t)
+	f.write("dev.log", "one\n")
+	f.take()
+	f.write("dev.log", "one\ntwo\n")
+	latest := f.take().Files["dev.log"]
+
+	f.prune(nil)
+	if n := f.blobCount(); n != 2 {
+		t.Fatalf("%d blobs after pruning fresh ones, want both kept", n)
+	}
+	f.age()
+	f.prune(nil)
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs left, want only the latest snapshot's", n)
+	}
+	if _, err := os.Stat(f.store.blobPath(latest.Blob)); err != nil {
+		t.Errorf("the latest snapshot's blob was pruned: %v", err)
+	}
+}
+
+// A command may run for longer than blobs are kept, while other commands'
+// snapshots move on. What it started from must still be there when it ends.
+func TestPruneKeepsBlobsOfARunningCommand(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n\nfunc Human() {}\n")
+	if err := f.store.Save("slow", Pending{f.repo.Root: f.take()}); err != nil {
+		t.Fatal(err)
+	}
+	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
+	f.take() // another command's: the worktree's latest no longer has the first content
+	f.age()
+	f.prune(nil)
+
+	pre, ok := f.store.Load("slow")
+	if !ok {
+		t.Fatal("the running command's snapshot was pruned")
+	}
+	f.prune(nil) // and again while the hook finds its changes
+	check(t, f.authored(pre[f.repo.Root]), map[string][]string{"a.go": {"func Slow() {}"}})
+
+	f.store.Discard("slow")
+	f.prune(nil)
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs once the command is done, want only the latest snapshot's", n)
+	}
+}
+
+// A hook may have taken an old blob's name from the latest snapshot and not
+// have saved its own yet, when another hook replaces the latest one. Nothing
+// says the blob is in use until the first hook is done, which Prune waits for.
+func TestPruneWaitsForRunningHooks(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n\nfunc Human() {}\n")
+	f.take()
+	f.age()
+	pre := f.take() // the first hook's
+	f.write("a.go", "package a\n\nfunc Human() {}\n\nfunc Slow() {}\n")
+	f.take() // another hook's
+	f.prune(func() {
+		if err := f.store.Save("slow", Pending{f.repo.Root: pre}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	check(t, f.authored(pre), map[string][]string{"a.go": {"func Slow() {}"}})
+}
+
+// A blob whose content a file gets back while Prune waits stays too.
+func TestPruneKeepsBlobsUsedAgainWhileItWaits(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n")
+	old := f.take().Files["a.go"]
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	f.take()
+	f.age()
+	f.prune(func() {
+		f.write("a.go", "package a\n")
+		f.store.entry(f.repo.Root, "a.go", Entry{}) // a hook that hasn't saved anything yet
+	})
+	if _, err := os.Stat(f.store.blobPath(old.Blob)); err != nil {
+		t.Errorf("a blob in use again was pruned: %v", err)
+	}
+}
+
+// Prune only waits when there is something to delete.
+func TestPruneDoesNotWaitForNothing(t *testing.T) {
+	f := newFixture(t)
+	f.prune(func() { t.Error("waited with no store") })
+	f.write("a.go", "package a\n")
+	f.take()
+	f.age()
+	f.prune(func() { t.Error("waited with every blob in use") })
+}
+
+// Background runs that end together don't all scan and delete the same blobs.
+func TestPruneSkipsWhileAnotherRunPrunes(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.go", "package a\n")
+	f.take()
+	f.write("a.go", "package a\n\nfunc A() {}\n")
+	f.take()
+	f.age()
+	f.prune(func() {
+		f.prune(func() { t.Error("a second run pruned at the same time") })
+	})
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs, want only the latest snapshot's", n)
+	}
+}
+
+// Files that don't parse, such as one a killed hook left half-written, don't
+// stop pruning. A pending snapshot that can't be read may be readable when its
+// command ends, so then no blob is deleted.
+func TestPruneWithUnreadableSnapshots(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.txt", "1\n")
+	f.take()
+	f.write("a.txt", "2\n")
+	f.take()
+	if err := f.store.Save("cmd", Pending{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"last", "pending"} {
+		if err := os.WriteFile(filepath.Join(f.store.Dir, dir, ".tmp-1"), []byte(`{"a.txt":{"si`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory in its place can't be read as a file, even by root.
+	unreadable := f.store.pendingPath("unreadable")
+	if err := os.Mkdir(unreadable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.age()
+	if err := f.store.prune(time.Now(), func() {}); err == nil {
+		t.Error("no error for a pending snapshot that can't be read")
+	}
+	if n := f.blobCount(); n != 2 {
+		t.Errorf("%d blobs, want none deleted", n)
+	}
+	if err := os.Remove(unreadable); err != nil {
+		t.Fatal(err)
+	}
+	f.prune(nil)
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs, want files that don't parse ignored", n)
+	}
+}
+
+func TestPruneReportsBlobsItCannotDelete(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.txt", "1\n")
+	f.take()
+	f.write("a.txt", "2\n")
+	f.take()
+	// A directory with a file in it can't be deleted as a file, even by root.
+	blobs := filepath.Join(f.store.Dir, "blobs")
+	if err := os.MkdirAll(filepath.Join(blobs, "0", "file"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.age()
+	at := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(blobs, "0"), at, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.prune(time.Now(), func() {}); err == nil {
+		t.Error("no error for a blob that can't be deleted")
+	}
+	if n := f.blobCount(); n != 2 {
+		t.Errorf("%d blobs, want the other unused one deleted", n)
+	}
+
+	if err := os.RemoveAll(blobs); err != nil {
+		t.Fatal(err)
+	}
+	f.prune(nil) // nothing was stored yet: no error
+	if err := os.WriteFile(blobs, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.prune(time.Now(), func() {}); err == nil {
+		t.Error("no error for blobs that can't be listed")
+	}
+}
+
+// expiring is a context that runs out of time once expired says so.
+type expiring struct {
+	context.Context
+	expired func() bool
+}
+
+func (c expiring) Err() error {
+	if c.expired() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// A snapshot that runs out of time leaves the next one less to do: what it
+// stored, and what was stored before for the files it didn't get to, is kept.
+func TestSnapshotOverBudgetKeepsWhatItStored(t *testing.T) {
+	f := newFixture(t)
+	takeUntil := func(blobs int) {
+		t.Helper()
+		ctx := expiring{context.Background(), func() bool { return f.blobCount() >= blobs }}
+		if _, err := f.store.Take(ctx, f.repo); !errors.Is(err, ErrBudget) {
+			t.Fatalf("err = %v, want %v", err, ErrBudget)
+		}
+		f.age()
+		f.prune(nil)
+	}
+	f.write("a.txt", "a\n")
+	f.write("b.txt", "b\n")
+	takeUntil(1)
+	if n := f.blobCount(); n != 1 {
+		t.Errorf("%d blobs, want a.txt's kept", n)
+	}
+	f.take()
+	f.write("a.txt", "new\n")
+	takeUntil(3)
+	if n := f.blobCount(); n != 2 {
+		t.Errorf("%d blobs, want a.txt's new one and b.txt's kept", n)
+	}
+	last := f.store.readLast(f.repo.Root)
+	if last["a.txt"].Blob != blobName([]byte("new\n")) || last["b.txt"].Blob != blobName([]byte("b\n")) {
+		t.Errorf("latest snapshot = %+v", last)
 	}
 }
 

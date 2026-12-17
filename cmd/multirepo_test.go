@@ -18,6 +18,7 @@ import (
 	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
+	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/payload"
 )
 
@@ -480,6 +481,68 @@ func TestBackgroundRunLogsFailedDelivery(t *testing.T) {
 	if out := runReportFor(t, false); !strings.HasPrefix(out, "1 error(s) logged in the last 7 days, the latest deliver_failed at ") ||
 		!strings.Contains(out, errlog.Path(state)) {
 		t.Errorf("report =\n%s\nwant a note about the error", out)
+	}
+}
+
+// A process run prunes the snapshots, even when the rest of it fails, as it
+// would on a full disk, or finds another run in progress. Hooks don't: the
+// agent waits for them.
+func TestProcessPrunesSnapshots(t *testing.T) {
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A pending snapshot, as Prune would wait for hooks before deleting a blob.
+	abandoned := filepath.Join(state, snapshotsDir, "pending", "abandoned")
+	abandon := func() {
+		writeFile(t, abandoned, "{}")
+		old := time.Now().Add(-8 * 24 * time.Hour)
+		if err := os.Chtimes(abandoned, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	abandon()
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "t",
+		"tool_input": map[string]any{"command": "make"}})
+	if _, err := os.Stat(abandoned); err != nil {
+		t.Errorf("a hook pruned: %v", err)
+	}
+
+	// The run holding the lock may be report or send, which don't prune.
+	lock, err := os.OpenFile(filepath.Join(state, "process.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, ok, err := fslock.TryLock(lock)
+	if err != nil || !ok {
+		t.Fatalf("locking: %v, %v", ok, err)
+	}
+	processBackground = true
+	t.Cleanup(func() {
+		processBackground = false
+		errlog.Setup("", "", "")
+		debug.SetCrashOutput(nil, debug.CrashOptions{})
+	})
+	err = processCmd.RunE(processCmd, nil)
+	processBackground = false
+	unlock()
+	lock.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(abandoned); err == nil {
+		t.Error("a run that found another in progress kept the abandoned snapshot")
+	}
+
+	abandon()
+	writeFile(t, filepath.Join(state, "sessions"), "") // not a directory, so the run fails
+	if err := processCmd.RunE(processCmd, nil); err == nil {
+		t.Error("process succeeded, want it to fail")
+	}
+	if _, err := os.Stat(abandoned); err == nil {
+		t.Error("abandoned snapshot kept")
 	}
 }
 

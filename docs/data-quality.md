@@ -70,7 +70,9 @@ session.
 Each snapshot gets at most 500 ms. Large changes (a codemod over hundreds of
 files, a big checkout) can exceed it. A command that leaves a rebase stopped
 without naming the commit it applies (a `break`) is not recorded on purpose
-(`snapshot: git-operation`).
+(`snapshot: git-operation`). If the copy of a file from before the command is
+missing or couldn't be made, that file's changes are left out (`snapshot:
+failed`).
 
 ### Other recording gaps
 
@@ -78,6 +80,7 @@ without naming the commit it applies (a `break`) is not recorded on purpose
   credited to the command: the snapshot can't tell them apart.
 - **Files over 1 MB and binary files** are skipped. That's intended for
   lockfiles and bundles, but it also skips large hand-written files.
+  A file that was binary before a command and is text after it is skipped too.
 - **Events the hooks never see:** a command that resets the agent's settings
   file to a version without the hooks isn't logged, nor is anything after it
   until the hooks are back. Sessions on other machines or in the cloud aren't

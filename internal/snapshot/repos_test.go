@@ -197,7 +197,7 @@ func TestPruneKeepsEveryWorktreesBlobs(t *testing.T) {
 	os.Chtimes(f.store.workingSetPath("old-session"), week, week)
 	os.WriteFile(filepath.Join(f.store.Dir, "last.json"), []byte("{}"), 0o600) // an older binary's
 
-	f.store.Prune(time.Now())
+	f.prune(nil)
 	for _, blob := range blobs {
 		if _, err := os.Stat(blob); err != nil {
 			t.Errorf("blob in use pruned: %v", err)

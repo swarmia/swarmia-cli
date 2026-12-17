@@ -159,7 +159,7 @@ func runLogHook(stdin io.Reader) error {
 			rec.Git = &events.Git{Root: repo.Root, Head: st.Head, Branch: st.Branch}
 		}
 	}
-	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), "snapshots")}
+	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), snapshotsDir)}
 	if ev.Cwd == "" {
 		ev.Cwd = dir // Claude Code's project directory, or where Codex runs hooks
 	}
@@ -171,15 +171,14 @@ func runLogHook(stdin io.Reader) error {
 		return fmt.Errorf("encoding record: %w", err)
 	}
 	line = append(line, '\n')
-	if err := appendLine(path, line); err != nil {
-		return err
-	}
+	err = appendLine(path, line)
+	// Even if that failed: on a full disk, the background run is what frees space.
 	if shouldProcess(ev, path) {
 		// Waiting at session end, so a periodic run already in progress can't
 		// leave the session's last events unsent.
 		startBackgroundProcess(path, ev.Name == "SessionEnd")
 	}
-	return nil
+	return err
 }
 
 // appendLine appends a single pre-serialized line under an exclusive file lock,
@@ -333,7 +332,6 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 	defer cancel()
 	switch ev.Name {
 	case "PreToolUse":
-		store.Prune(time.Now())
 		if snapshot.ReadOnly(ev.Tool.Command) {
 			rec.Snapshot = events.SnapshotReadOnly // so the command's end has nothing to diff
 			return
@@ -349,8 +347,9 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 	case "PostToolUse", "PostToolUseFailure":
 		pre, ok := store.Load(ev.Tool.UseID)
 		if !ok {
-			return // read-only, or its start already says what went wrong
+			return // read-only, its start already says what went wrong, or another copy of this hook has it
 		}
+		defer store.Discard(ev.Tool.UseID) // only by the hook that claimed it
 		changes, err := store.After(ctx, pre)
 		rec.Snapshot, rec.Snapshotted = snapshotMarker(err), slices.Sorted(maps.Keys(pre))
 		own := ""

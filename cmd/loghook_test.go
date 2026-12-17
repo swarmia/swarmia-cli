@@ -17,6 +17,7 @@ import (
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/report"
+	"github.com/swarmia/swarmia-cli/internal/snapshot"
 )
 
 // fslock.Lock must exclude a second opener of the same file until released; that
@@ -424,6 +425,62 @@ func TestLogHookRecordsShellCommandChanges(t *testing.T) {
 	if !reflect.DeepEqual(recs[1].Changes, want) {
 		t.Errorf("changes = %+v, want %+v", recs[1].Changes, want)
 	}
+	if left, _ := os.ReadDir(filepath.Join(filepath.Dir(path), snapshotsDir, "pending")); len(left) != 0 {
+		t.Errorf("the finished command's snapshot is still there: %v", left)
+	}
+}
+
+// If a file's content from before the command is gone, its changes are unknown:
+// the record says so, and keeps what the command authored in other files.
+func TestLogHookMarksMissingSnapshotContent(t *testing.T) {
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	writeFile(t, filepath.Join(repo, "dirty.go"), "package app\n\nfunc Human() {}\n")
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := shellCommand(t, repo, "make", func() {
+		if err := os.RemoveAll(filepath.Join(state, snapshotsDir, "blobs")); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(repo, "dirty.go"), "package app\n\nfunc Human() {}\n\nfunc Agent() {}\n")
+		writeFile(t, filepath.Join(repo, "new.go"), "package app\n")
+	})
+	if rec.Snapshot != events.SnapshotFailed {
+		t.Errorf("snapshot marker = %q, want %q", rec.Snapshot, events.SnapshotFailed)
+	}
+	want := []events.FileChange{{Path: "new.go", Hunks: [][]string{{"+package app"}}}}
+	if !reflect.DeepEqual(rec.Changes, want) {
+		t.Errorf("changes = %+v, want %+v", rec.Changes, want)
+	}
+	if out := runReportFor(t, false); !strings.Contains(out, "1 shell command(s) may have edits that weren't recorded") {
+		t.Errorf("report doesn't mention the command:\n%s", out)
+	}
+}
+
+// With the hooks installed twice, the copy of a command's end that finds its
+// snapshot claimed by the other leaves it be: the other still needs it.
+func TestLogHookLeavesAClaimedSnapshot(t *testing.T) {
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(name string) map[string]any {
+		return map[string]any{"hook_event_name": name, "tool_name": "Bash", "tool_use_id": "t",
+			"cwd": repo, "tool_input": map[string]any{"command": "make"}}
+	}
+	hook(t, event("PreToolUse"))
+	store := snapshot.Store{Dir: filepath.Join(state, snapshotsDir)}
+	if _, ok := store.Load("t"); !ok { // the other copy, still finding the changes
+		t.Fatal("no snapshot after PreToolUse")
+	}
+	hook(t, event("PostToolUse"))
+	if left, _ := os.ReadDir(filepath.Join(state, snapshotsDir, "pending")); len(left) != 1 {
+		t.Errorf("pending = %v, want the claimed snapshot", left)
+	}
 }
 
 // Read-only commands aren't snapshotted: a file changed meanwhile (by the
@@ -455,6 +512,27 @@ func TestLogHookSkipsReadOnlyShellCommands(t *testing.T) {
 	}
 	if recs[0].Snapshot != events.SnapshotReadOnly || recs[1].Snapshot != "" {
 		t.Errorf("snapshot markers = %q, %q; want %q, none", recs[0].Snapshot, recs[1].Snapshot, events.SnapshotReadOnly)
+	}
+}
+
+// A full disk keeps the event from being logged, but the background run, which
+// frees space, must start all the same.
+func TestLogHookStartsBackgroundProcessWhenLoggingFails(t *testing.T) {
+	t.Setenv("CLAUDE_PROJECT_DIR", initRepo(t))
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	if err := os.Mkdir(path, 0o700); err != nil { // can't be written as a file
+		t.Fatal(err)
+	}
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	started := 0
+	start := startBackgroundProcess
+	startBackgroundProcess = func(string, bool) { started++ }
+	t.Cleanup(func() { startBackgroundProcess = start })
+	if err := runLogHook(strings.NewReader(`{"hook_event_name":"SessionEnd","session_id":"s"}`)); err == nil {
+		t.Error("no error for an event that wasn't logged")
+	}
+	if started != 1 {
+		t.Errorf("started %d background runs, want 1", started)
 	}
 }
 
