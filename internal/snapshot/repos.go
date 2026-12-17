@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 )
@@ -20,13 +21,26 @@ const MaxRepos = 8
 const maxWorkingSet = 32
 
 // Before snapshots each worktree, in parallel. A worktree that fails is left
-// out of the result, and its error joined into the returned one.
+// out of the result, and its error joined into the returned one. So is one
+// where recent snapshots got nowhere (see slowFor), which it skips, with an
+// error that is ErrBudget.
 func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error) {
 	snaps := make([]Snapshot, len(repos))
 	errs := make([]error, len(repos))
+	now, full := time.Now(), fullBudget(ctx)
 	var wg sync.WaitGroup
 	for i, repo := range repos {
-		wg.Go(func() { snaps[i], errs[i] = s.Take(ctx, repo) })
+		wg.Go(func() {
+			// First: an index the agent refreshes while git status runs then
+			// ends the count (our own git status never writes it).
+			index := indexStamp(repo)
+			if s.isSlow(repo.Root, index, now) {
+				errs[i] = errSkipped
+				return
+			}
+			snaps[i], errs[i] = s.Take(ctx, repo)
+			s.countSlow(repo.Root, index, now, full, errs[i])
+		})
 	}
 	wg.Wait()
 	p := Pending{}
@@ -41,7 +55,8 @@ func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error
 // After finds what a command authored in each worktree snapshotted before it,
 // in parallel, by root. A worktree that fails (one removed since, say) is
 // left out, or has only the changes that could be found (see Changes), and its
-// error is joined into the returned one.
+// error is joined into the returned one. Each worktree's git status counts
+// towards Before skipping it (see slowFor), as it does in Before.
 func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, error) {
 	roots := make([]string, 0, len(pre))
 	for root := range pre {
@@ -49,6 +64,7 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 	}
 	changes := make([][]Change, len(roots))
 	errs := make([]error, len(roots))
+	start, full := time.Now(), fullBudget(ctx)
 	var wg sync.WaitGroup
 	for i, root := range roots {
 		wg.Go(func() {
@@ -60,7 +76,12 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 				errs[i] = err
 				return
 			}
+			index := indexStamp(repo)
 			changes[i], errs[i] = s.Changes(ctx, repo, pre[root])
+			// Never skipped: it was snapshotted before. A worktree whose Before
+			// got nowhere isn't in pre, so a command counts against it once at
+			// most.
+			s.countSlow(root, index, start, full, errs[i])
 		})
 	}
 	wg.Wait()
@@ -71,6 +92,15 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 		}
 	}
 	return out, errors.Join(errs...)
+}
+
+// fullBudget reports whether ctx leaves the snapshots nearly all of Budget.
+// Only then does one that gets nowhere say its worktree is slow: the hook may
+// have spent the rest finding the worktrees (many paths on a slow mount, say),
+// or the machine paused (see countSlow).
+func fullBudget(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Until(deadline) >= Budget*9/10
 }
 
 func (s Store) workingSetPath(session string) string {

@@ -77,7 +77,7 @@ as a budget:
 | Hook | Typical cost |
 |---|---|
 | Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file, a read of `.git/HEAD` and of a few environment variables, with no `git` process |
-| Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side |
+| Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side, or ~7 ms while a worktree is skipped because its snapshots got nowhere in that time (see below) |
 | Session end, and a turn end at most every 15 minutes | starts the background run and returns immediately |
 
 - Anything heavier — folding the log, matching edits to commits, delivery,
@@ -380,7 +380,14 @@ Commands that can only read (`grep`, `cat`, `sed -n 1,80p`, `git log`,
 `gh pr view`, …, recognized conservatively: no redirections to files, command
 substitution or unknown programs) aren't snapshotted. Each snapshot gets at
 most 500 ms; past that the command's edits go unrecorded, its record is marked
-`snapshot: over-budget`, and `report` counts such commands per session.
+`snapshot: over-budget`, and `report` counts such commands per session. A
+snapshot that runs out of time keeps the file contents it stored, so the next
+one gets further. When two in a row get nowhere (`git status` doesn't finish,
+or no file is read), later commands skip that worktree for 10 minutes, or
+until its index changes, and are marked `over-budget` too. A stale index is
+the usual cause: after files are copied or touched, `git status` re-reads all
+of them until a command that may write the index, such as your own `git
+status`, refreshes it.
 
 The log file is `--file`, else `$SWARMIA_LOG_FILE`, else the state directory's
 `events.jsonl`. Appends are serialized with a file lock. User-scope hooks run
