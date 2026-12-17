@@ -505,8 +505,8 @@ func TestShellCommandSkipsSlowWorktree(t *testing.T) {
 	cancel()
 	store := snapshot.Store{Dir: filepath.Join(state, snapshotsDir)}
 	for range 2 {
-		if _, err := store.Take(done, slowLib); !errors.Is(err, snapshot.ErrBudget) {
-			t.Fatalf("Take = %v, want ErrBudget", err)
+		if _, err := store.Before(done, []gitrepo.Repo{slowLib}); !errors.Is(err, snapshot.ErrBudget) {
+			t.Fatalf("Before = %v, want ErrBudget", err)
 		}
 	}
 

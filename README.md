@@ -77,7 +77,7 @@ as a budget:
 | Hook | Typical cost |
 |---|---|
 | Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file, a read of `.git/HEAD` and of a few environment variables, with no `git` process |
-| Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side. A worktree where two snapshots in a row get nowhere in that time is skipped for 10 minutes or until its index changes: ~7 ms per command instead of 500 |
+| Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side, or ~7 ms while a worktree is skipped because its snapshots got nowhere in that time (see below) |
 | Session end, and a turn end at most every 15 minutes | starts the background run and returns immediately |
 
 - Anything heavier — folding the log, matching edits to commits, delivery,

@@ -2,7 +2,6 @@ package snapshot
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -23,16 +22,13 @@ func expiresAfter(n int) context.Context {
 	}}
 }
 
-// before runs Before on one worktree.
-func (f *fixture) before(repo gitrepo.Repo) (Pending, error) {
-	f.t.Helper()
-	return f.store.Before(context.Background(), []gitrepo.Repo{repo})
-}
+// outOfTime is a context that has run out of time before git status starts.
+func outOfTime() context.Context { return expiresAfter(0) }
 
-// wantSkipped fails unless Before skips the worktree.
+// wantSkipped fails unless Before skips the worktree, as over budget.
 func (f *fixture) wantSkipped(repo gitrepo.Repo) {
 	f.t.Helper()
-	pre, err := f.before(repo)
+	pre, err := f.store.Before(context.Background(), []gitrepo.Repo{repo})
 	if len(pre) != 0 || !errors.Is(err, errSkipped) || !errors.Is(err, ErrBudget) {
 		f.t.Fatalf("Before = %v, %v; want it skipped, with ErrBudget", pre, err)
 	}
@@ -41,28 +37,25 @@ func (f *fixture) wantSkipped(repo gitrepo.Repo) {
 // wantSnapshotted fails unless Before snapshots the worktree.
 func (f *fixture) wantSnapshotted(repo gitrepo.Repo) {
 	f.t.Helper()
-	pre, err := f.before(repo)
+	pre, err := f.store.Before(context.Background(), []gitrepo.Repo{repo})
 	if err != nil || len(pre) != 1 {
 		f.t.Fatalf("Before = %v, %v; want it snapshotted", pre, err)
 	}
 }
 
-// statusOverBudget runs a snapshot whose git status runs out of time.
-func (f *fixture) statusOverBudget(repo gitrepo.Repo) {
+// beforeOverBudget runs Before on the worktree with ctx, which runs out of time.
+func (f *fixture) beforeOverBudget(ctx context.Context, repo gitrepo.Repo) {
 	f.t.Helper()
-	done, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := f.store.Take(done, repo); !errors.Is(err, ErrBudget) {
-		f.t.Fatalf("Take = %v, want ErrBudget", err)
+	if _, err := f.store.Before(ctx, []gitrepo.Repo{repo}); !errors.Is(err, ErrBudget) || errors.Is(err, errSkipped) {
+		f.t.Fatalf("Before = %v, want ErrBudget, not skipped", err)
 	}
 }
 
-// slowDown runs as many snapshots in a row that get nowhere as it takes for
-// Before to skip the worktree.
-func (f *fixture) slowDown(repo gitrepo.Repo) {
+// stall runs n snapshots of the worktree whose git status runs out of time.
+func (f *fixture) stall(repo gitrepo.Repo, n int) {
 	f.t.Helper()
-	for range slowStrikes {
-		f.statusOverBudget(repo)
+	for range n {
+		f.beforeOverBudget(outOfTime(), repo)
 	}
 }
 
@@ -74,13 +67,9 @@ func TestWorktreeIsSkippedUntilItsIndexChanges(t *testing.T) {
 	f := newFixture(t)
 	f.commit(map[string]string{"a.go": "package a\n"})
 	f.write("a.go", "package a\n\nfunc A() {}\n")
-	for range slowStrikes - 1 {
-		f.statusOverBudget(f.repo)
-	}
-	if _, err := f.store.Take(context.Background(), f.repo); err != nil {
-		t.Fatalf("Take after fewer than slowStrikes: %v", err)
-	}
-	f.slowDown(f.repo)
+	f.stall(f.repo, slowStrikes-1)
+	f.wantSnapshotted(f.repo)
+	f.stall(f.repo, slowStrikes)
 	f.wantSkipped(f.repo)
 	f.wantSkipped(f.repo) // a skip doesn't end it
 
@@ -92,18 +81,16 @@ func TestWorktreeIsSkippedUntilItsIndexChanges(t *testing.T) {
 // a change to the index, starts the count again.
 func TestOnlySnapshotsInARowCount(t *testing.T) {
 	for name, between := range map[string]func(f *fixture){
-		"snapshot":     func(f *fixture) { f.take() },
+		"snapshot":     func(f *fixture) { f.wantSnapshotted(f.repo) },
 		"index change": func(f *fixture) { f.git(f.repo.Root, "add", "a.go") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
 			f.commit(map[string]string{"a.go": "package a\n"})
 			f.write("a.go", "package a\n\nfunc A() {}\n")
-			f.statusOverBudget(f.repo)
+			f.stall(f.repo, 1)
 			between(f)
-			for range slowStrikes - 1 {
-				f.statusOverBudget(f.repo)
-			}
+			f.stall(f.repo, slowStrikes-1)
 			f.wantSnapshotted(f.repo)
 		})
 	}
@@ -113,11 +100,12 @@ func TestOnlySnapshotsInARowCount(t *testing.T) {
 func TestWorktreeIsSkippedForAWhile(t *testing.T) {
 	f := newFixture(t)
 	f.commit(map[string]string{"a.go": "package a\n"})
-	f.slowDown(f.repo)
+	f.stall(f.repo, slowStrikes)
 	sl, ok := f.store.readSlow(f.repo.Root)
 	if !ok || sl.Strikes != slowStrikes {
 		t.Fatalf("slow = %+v, %v; want %d strikes", sl, ok, slowStrikes)
 	}
+	index := indexStamp(f.repo)
 	for _, tc := range []struct {
 		at   time.Time
 		want bool
@@ -127,7 +115,7 @@ func TestWorktreeIsSkippedForAWhile(t *testing.T) {
 		{sl.At.Add(slowFor), false},
 		{sl.At.Add(-time.Second), false}, // the clock went back: don't trust the count
 	} {
-		if got := f.store.isSlow(f.repo, tc.at); got != tc.want {
+		if got := f.store.isSlow(f.repo.Root, index, tc.at); got != tc.want {
 			t.Errorf("isSlow %v after the last strike = %v, want %v", tc.at.Sub(sl.At), got, tc.want)
 		}
 	}
@@ -145,26 +133,26 @@ func TestWorktreeIsSkippedForAWhile(t *testing.T) {
 // doesn't count against the worktree, and ends the count. A binary file
 // counts as read: the next one doesn't read it.
 func TestSnapshotsThatReadFilesAreNotSkipped(t *testing.T) {
-	for _, first := range []string{"a\n", "a\x00"} {
-		f := newFixture(t)
-		f.write("a.txt", first)
-		f.write("b.txt", "b\n")
-		f.write("c.txt", "c\n")
-		f.statusOverBudget(f.repo)
-		// After git status, a.txt; then after a.txt again, b.txt.
-		for n, file := range []string{"a.txt", "b.txt"} {
-			if _, err := f.store.Take(expiresAfter(n+2), f.repo); !errors.Is(err, ErrBudget) {
-				t.Fatalf("Take = %v, want ErrBudget", err)
+	for name, first := range map[string]string{"text": "a\n", "binary": "a\x00"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("a.txt", first)
+			f.write("b.txt", "b\n")
+			f.write("c.txt", "c\n")
+			f.stall(f.repo, 1)
+			// After git status, a.txt; then after a.txt again, b.txt.
+			for n, file := range []string{"a.txt", "b.txt"} {
+				f.beforeOverBudget(expiresAfter(n+2), f.repo)
+				if e := f.store.readLast(f.repo.Root)[file]; e.Blob == "" && !e.Binary {
+					t.Fatalf("%s = %+v, want it read before the budget ran out", file, e)
+				}
+				if sl, ok := f.store.readSlow(f.repo.Root); ok {
+					t.Fatalf("after reading %s: %+v, want the count ended", file, sl)
+				}
 			}
-			if e := f.store.readLast(f.repo.Root)[file]; e.Blob == "" && !e.Binary {
-				t.Fatalf("%s = %+v, want it read before the budget ran out", file, e)
-			}
-			if sl, ok := f.store.readSlow(f.repo.Root); ok {
-				t.Fatalf("after reading %s: %+v, want the count ended", file, sl)
-			}
-		}
-		f.statusOverBudget(f.repo)
-		f.wantSnapshotted(f.repo)
+			f.stall(f.repo, 1)
+			f.wantSnapshotted(f.repo)
+		})
 	}
 }
 
@@ -183,9 +171,7 @@ func TestSnapshotsThatReadNoFileAreSkipped(t *testing.T) {
 
 	// After git status and a.txt, unchanged since the last snapshot.
 	for range slowStrikes {
-		if _, err := f.store.Take(expiresAfter(2), f.repo); !errors.Is(err, ErrBudget) {
-			t.Fatalf("Take = %v, want ErrBudget", err)
-		}
+		f.beforeOverBudget(expiresAfter(2), f.repo)
 	}
 	if fi, err := os.Stat(f.store.lastPath(f.repo.Root)); err != nil || !fi.ModTime().After(last.ModTime()) {
 		t.Fatalf("the latest snapshot wasn't saved, so git status ran out of time instead: %v", err)
@@ -199,28 +185,24 @@ func TestSnapshotsThatReadNoFileAreSkipped(t *testing.T) {
 func TestChangesOverBudget(t *testing.T) {
 	f := newFixture(t)
 	f.commit(map[string]string{"a.go": "package a\n"})
-	pre := f.take()
+	pre := Pending{f.repo.Root: f.take()}
 	f.write("a.go", "package a\n\nfunc A() {}\n")
-	done, cancel := context.WithCancel(context.Background())
-	cancel()
-	statusOverBudget := func() {
+	afterOverBudget := func(ctx context.Context) {
 		t.Helper()
-		if _, err := f.store.Changes(done, f.repo, pre); !errors.Is(err, ErrBudget) {
-			t.Fatalf("Changes = %v, want ErrBudget", err)
+		if _, err := f.store.After(ctx, pre); !errors.Is(err, ErrBudget) {
+			t.Fatalf("After = %v, want ErrBudget", err)
 		}
 	}
 
-	statusOverBudget()
-	if _, err := f.store.Changes(expiresAfter(1), f.repo, pre); !errors.Is(err, ErrBudget) {
-		t.Fatalf("Changes = %v, want ErrBudget", err)
-	}
+	afterOverBudget(outOfTime())
+	afterOverBudget(expiresAfter(1))
 	for range slowStrikes - 1 {
-		statusOverBudget()
+		afterOverBudget(outOfTime())
 	}
 	f.wantSnapshotted(f.repo)
 
 	for range slowStrikes {
-		statusOverBudget()
+		afterOverBudget(outOfTime())
 	}
 	f.wantSkipped(f.repo)
 }
@@ -239,7 +221,7 @@ func TestWorktreesAreSkippedOneByOne(t *testing.T) {
 	if linked.GitDir == f.repo.GitDir {
 		t.Fatal("the linked worktree shares the main one's git directory")
 	}
-	f.slowDown(linked)
+	f.stall(linked, slowStrikes)
 	f.wantSnapshotted(f.repo)
 	f.wantSkipped(linked)
 
@@ -258,13 +240,7 @@ func (f *fixture) ageSlow(d time.Duration) {
 		f.t.Fatal("no strikes")
 	}
 	sl.At = sl.At.Add(-d)
-	data, err := json.Marshal(sl)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	if err := writeAtomic(f.store.slowPath(f.repo.Root), data); err != nil {
-		f.t.Fatal(err)
-	}
+	f.store.writeSlow(f.repo.Root, sl)
 }
 
 // Strikes slowFor apart aren't in a row, whether or not Prune removed the
@@ -273,19 +249,15 @@ func (f *fixture) ageSlow(d time.Duration) {
 func TestStrikesFarApartDontCount(t *testing.T) {
 	f := newFixture(t)
 	f.commit(map[string]string{"a.go": "package a\n"})
-	f.statusOverBudget(f.repo)
+	f.stall(f.repo, 1)
 	f.ageSlow(slowFor)
-	for range slowStrikes - 1 {
-		f.statusOverBudget(f.repo)
-	}
+	f.stall(f.repo, slowStrikes-1)
 	f.wantSnapshotted(f.repo)
 
-	f.slowDown(f.repo)
+	f.stall(f.repo, slowStrikes)
 	f.wantSkipped(f.repo)
 	f.ageSlow(slowFor) // the skip ends, and the next snapshot gets nowhere again
-	for range slowStrikes - 1 {
-		f.statusOverBudget(f.repo)
-	}
+	f.stall(f.repo, slowStrikes-1)
 	f.wantSnapshotted(f.repo)
 }
 
@@ -298,7 +270,7 @@ func TestIndexRewriteKeepingSizeAndMtimeEndsTheSkip(t *testing.T) {
 	}
 	f := newFixture(t)
 	f.commit(map[string]string{"a.go": "package a\n"})
-	f.slowDown(f.repo)
+	f.stall(f.repo, slowStrikes)
 	f.wantSkipped(f.repo)
 
 	index := filepath.Join(f.repo.GitDir, "index")
@@ -310,14 +282,10 @@ func TestIndexRewriteKeepingSizeAndMtimeEndsTheSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lock := index + ".lock"
-	if err := os.WriteFile(lock, data, 0o644); err != nil {
+	if err := writeAtomic(index, data); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(lock, before.ModTime(), before.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(lock, index); err != nil {
+	if err := os.Chtimes(index, before.ModTime(), before.ModTime()); err != nil {
 		t.Fatal(err)
 	}
 	if after, err := os.Stat(index); err != nil || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {

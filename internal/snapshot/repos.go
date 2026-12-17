@@ -30,11 +30,15 @@ func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error
 	now := time.Now()
 	var wg sync.WaitGroup
 	for i, repo := range repos {
-		if s.isSlow(repo, now) {
-			errs[i] = errSkipped
-			continue
-		}
-		wg.Go(func() { snaps[i], errs[i] = s.Take(ctx, repo) })
+		wg.Go(func() {
+			index := indexStamp(repo) // before git status may refresh it
+			if s.isSlow(repo.Root, index, now) {
+				errs[i] = errSkipped
+				return
+			}
+			snaps[i], errs[i] = s.Take(ctx, repo)
+			s.countSlow(repo.Root, index, errs[i])
+		})
 	}
 	wg.Wait()
 	p := Pending{}
@@ -49,7 +53,8 @@ func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error
 // After finds what a command authored in each worktree snapshotted before it,
 // in parallel, by root. A worktree that fails (one removed since, say) is
 // left out, or has only the changes that could be found (see Changes), and its
-// error is joined into the returned one.
+// error is joined into the returned one. Each worktree's git status counts
+// towards Before skipping it (see slowFor), as it does in Before.
 func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, error) {
 	roots := make([]string, 0, len(pre))
 	for root := range pre {
@@ -68,7 +73,9 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 				errs[i] = err
 				return
 			}
+			index := indexStamp(repo)
 			changes[i], errs[i] = s.Changes(ctx, repo, pre[root])
+			s.countSlow(root, index, errs[i]) // never skipped: it was snapshotted before
 		})
 	}
 	wg.Wait()

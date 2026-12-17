@@ -71,11 +71,11 @@ Each snapshot gets at most 500 ms. Large changes (a codemod over hundreds of
 files, a big checkout) can exceed it. In a worktree where two snapshots in a
 row get nowhere in that time (`git status` doesn't finish, as with a stale
 index or a repository on a slow mount), commands skip the snapshot for up to
-10 minutes, or until the worktree's index changes. A command that leaves a rebase stopped
-without naming the commit it applies (a `break`) is not recorded on purpose
-(`snapshot: git-operation`). If the copy of a file from before the command is
-missing or couldn't be made, that file's changes are left out (`snapshot:
-failed`).
+10 minutes, or until the worktree's index changes. A command that leaves a
+rebase stopped without naming the commit it applies (a `break`) is not
+recorded on purpose (`snapshot: git-operation`). If the copy of a file from
+before the command is missing or couldn't be made, that file's changes are
+left out (`snapshot: failed`).
 
 ### Other recording gaps
 

@@ -118,19 +118,18 @@ func rootKey(root string) string {
 }
 
 // Take snapshots the worktree's dirty files. If it runs out of time, it still
-// keeps what it stored as the worktree's latest, so the next one gets further.
-// If it got nowhere, it counts that against the worktree (see slowFor).
+// keeps what it stored as the worktree's latest, so the next one gets further;
+// errStalled says it got nowhere.
 func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
-	index := indexStamp(repo)
 	st, err := repo.ReadState()
 	if err != nil {
 		return Snapshot{}, err
 	}
 	dirty, err := dirtyPaths(ctx, repo.Root)
+	if errors.Is(err, ErrBudget) {
+		return Snapshot{}, errStalled
+	}
 	if err != nil {
-		if errors.Is(err, ErrBudget) {
-			s.markSlow(repo.Root, index)
-		}
 		return Snapshot{}, err
 	}
 	last := s.readLast(repo.Root)
@@ -145,10 +144,8 @@ func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 				}
 			}
 			s.writeLast(repo.Root, snap.Files)
-			if read {
-				s.clearSlow(repo.Root)
-			} else {
-				s.markSlow(repo.Root, index) // the next one would stop at the same file
+			if !read {
+				return Snapshot{}, errStalled // the next one would stop at the same file
 			}
 			return Snapshot{}, ErrBudget
 		}
@@ -157,7 +154,6 @@ func (s Store) Take(ctx context.Context, repo gitrepo.Repo) (Snapshot, error) {
 		read = read || fresh
 	}
 	s.writeLast(repo.Root, snap.Files)
-	s.clearSlow(repo.Root)
 	return snap, nil
 }
 
@@ -259,10 +255,8 @@ func (s Store) Discard(id string) { os.Remove(s.claimedPath(id)) }
 // is recorded (ErrUnknownSource): a gap beats crediting someone else's lines.
 // A file whose content from before the command is missing is left out, and the
 // other files' changes come with errMissingBlob; any other error comes alone.
-// If git status runs out of time, it counts that against the worktree (see
-// slowFor).
+// If git status runs out of time, the error is errStalled.
 func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]Change, error) {
-	index := indexStamp(repo)
 	st, err := repo.ReadState()
 	if err != nil {
 		return nil, err
@@ -276,13 +270,12 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 		sources = append(sources, pre.Stash, pre.Stash+"^3") // popped or dropped; ^3 holds untracked files
 	}
 	dirty, err := dirtyPaths(ctx, repo.Root)
+	if errors.Is(err, ErrBudget) {
+		return nil, errStalled
+	}
 	if err != nil {
-		if errors.Is(err, ErrBudget) {
-			s.markSlow(repo.Root, index)
-		}
 		return nil, err
 	}
-	s.clearSlow(repo.Root)
 	candidates := map[string]bool{}
 	for path := range pre.Files {
 		candidates[path] = true
@@ -564,16 +557,20 @@ func dirtyPaths(ctx context.Context, root string) ([]string, error) {
 }
 
 // slowFor is how long Before skips a worktree after slowStrikes snapshots in a
-// row there ran out of time without getting anywhere, each within slowFor of
-// the one before: git status didn't finish, or no file was read. The next would likely stop at the same point, adding the
-// whole Budget to every command for nothing. One such snapshot isn't enough: a
-// cold file cache or a busy machine can slow a single git status down. A
+// row there ran out of time without getting anywhere (errStalled), each within
+// slowFor of the one before. The next would likely stop at the same point,
+// adding the whole Budget to every command for nothing. One such snapshot isn't
+// enough: a cold file cache or a busy machine can slow a single git status down. A
 // change to the worktree's index ends the skip sooner: the agent's own git
 // status refreshes a stale index, the usual cause, and git add or a checkout
 // change what status has to look at.
 const slowFor = 10 * time.Minute
 
 const slowStrikes = 2
+
+// errStalled is the error of a snapshot that ran out of time without getting
+// anywhere: git status didn't finish, or no file was read.
+var errStalled = fmt.Errorf("got nowhere: %w", ErrBudget)
 
 // errSkipped is Before's error for a worktree it skipped (see slowFor).
 var errSkipped = fmt.Errorf("skipped: recent snapshots there got nowhere: %w", ErrBudget)
@@ -609,22 +606,23 @@ func (s Store) slowPath(root string) string {
 	return filepath.Join(s.Dir, "slow", rootKey(root)+".json")
 }
 
-// markSlow counts a snapshot of the worktree at root that got nowhere, with its
-// index as it was before that snapshot started. One with another index, or
-// slowFor after the last, starts the count again.
-func (s Store) markSlow(root string, index stamp) {
-	sl := slow{At: time.Now(), Index: index, Strikes: 1}
-	if prev, ok := s.readSlow(root); ok && prev.Index == index && recent(prev.At, sl.At) {
-		sl.Strikes = prev.Strikes + 1
-	}
-	if data, err := json.Marshal(sl); err == nil {
-		_ = writeAtomic(s.slowPath(root), data)
+// countSlow keeps count of the snapshots in a row of the worktree at root that
+// got nowhere, from a snapshot's error and its index as it was before the
+// snapshot started. One that got nowhere with another index than the last, or
+// slowFor after it, starts the count again. Its git status finishing in time
+// ends the count. Other errors (git status failed, or didn't run) leave it.
+func (s Store) countSlow(root string, index stamp, err error) {
+	switch {
+	case errors.Is(err, errStalled):
+		sl := slow{At: time.Now(), Index: index, Strikes: 1}
+		if prev, ok := s.readSlow(root); ok && prev.Index == index && recent(prev.At, sl.At) {
+			sl.Strikes = prev.Strikes + 1
+		}
+		s.writeSlow(root, sl)
+	case err == nil, errors.Is(err, ErrBudget), errors.Is(err, errMissingBlob):
+		os.Remove(s.slowPath(root))
 	}
 }
-
-// clearSlow ends the count for the worktree at root: its git status finished
-// in time.
-func (s Store) clearSlow(root string) { os.Remove(s.slowPath(root)) }
 
 func (s Store) readSlow(root string) (slow, bool) {
 	var sl slow
@@ -635,12 +633,18 @@ func (s Store) readSlow(root string) (slow, bool) {
 	return sl, true
 }
 
-// isSlow reports whether Before should skip the worktree at now: the latest
-// slowStrikes snapshots there got nowhere, the last less than slowFor ago, and
-// its index hasn't changed since.
-func (s Store) isSlow(repo gitrepo.Repo, now time.Time) bool {
-	sl, ok := s.readSlow(repo.Root)
-	return ok && sl.Strikes >= slowStrikes && recent(sl.At, now) && indexStamp(repo) == sl.Index
+func (s Store) writeSlow(root string, sl slow) {
+	if data, err := json.Marshal(sl); err == nil {
+		_ = writeAtomic(s.slowPath(root), data)
+	}
+}
+
+// isSlow reports whether Before should skip the worktree at root at now: the
+// latest slowStrikes snapshots there got nowhere, the last less than slowFor
+// ago, and its index is as it was then.
+func (s Store) isSlow(root string, index stamp, now time.Time) bool {
+	sl, ok := s.readSlow(root)
+	return ok && sl.Strikes >= slowStrikes && recent(sl.At, now) && index == sl.Index
 }
 
 // recent reports whether now is less than slowFor after at. A clock that went
