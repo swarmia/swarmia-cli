@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -70,8 +71,14 @@ type Session struct {
 	// not all of them: snapshotting the worktree around them ran out of time
 	// (or was skipped, as recent snapshots there had) or failed, or the
 	// command left a git operation stopped on an unknown commit.
-	ShellUnrecorded int          `json:"shell_unrecorded,omitempty"`
-	Attribution     *Attribution `json:"attribution,omitempty"`
+	ShellUnrecorded int `json:"shell_unrecorded,omitempty"`
+	// ShellUnrecordedOpen holds the tool use ids of commands counted in
+	// ShellUnrecorded at their start whose end isn't folded yet, so an end
+	// that went unrecorded too, in another worktree, doesn't count them again
+	// (see countUnrecorded). Older binaries drop it, which can only count such
+	// a command twice.
+	ShellUnrecordedOpen []string     `json:"shell_unrecorded_open,omitempty"`
+	Attribution         *Attribution `json:"attribution,omitempty"`
 	// AgentWrapper is the app the agent runs in.
 	// The first one seen wins, as for Model.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`
@@ -525,10 +532,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if s.Root == "" {
 				s.Root = root
 			}
-			switch rec.Snapshot {
-			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
-				s.ShellUnrecorded++
-			}
+			s.countUnrecorded(ev, rec.Snapshot)
 			// The model the session started with: the first one an event reports
 			// (Claude Code's SessionStart, any of Codex's events). A resumed
 			// session's SessionStart reports the model it's resumed with.
@@ -614,6 +618,35 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		sessions[id] = s
 	}
 	return failed
+}
+
+// maxShellUnrecordedOpen caps Session.ShellUnrecordedOpen. A command whose
+// end never comes (the agent was killed) stays in it until newer ones push it
+// out.
+const maxShellUnrecordedOpen = 32
+
+// countUnrecorded counts a shell command in ShellUnrecorded if one of its
+// records says its changes went unrecorded (marker), once: both its start and
+// its end can say so, about different worktrees (see snapshot.Scope).
+func (s *Session) countUnrecorded(ev agent.Event, marker string) {
+	id := ev.Tool.UseID
+	open := id != "" && slices.Contains(s.ShellUnrecordedOpen, id)
+	switch marker {
+	case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
+		if open {
+			break
+		}
+		s.ShellUnrecorded++
+		if ev.Name == "PreToolUse" && id != "" {
+			s.ShellUnrecordedOpen = append(s.ShellUnrecordedOpen, id)
+			if n := len(s.ShellUnrecordedOpen); n > maxShellUnrecordedOpen {
+				s.ShellUnrecordedOpen = slices.Delete(s.ShellUnrecordedOpen, 0, n-maxShellUnrecordedOpen)
+			}
+		}
+	}
+	if open && (ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure") {
+		s.ShellUnrecordedOpen = slices.DeleteFunc(s.ShellUnrecordedOpen, func(o string) bool { return o == id })
+	}
 }
 
 func recordKey(rec events.Record) string {

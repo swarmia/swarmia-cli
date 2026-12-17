@@ -568,6 +568,43 @@ func TestSlowScopeDoesntCountAgainstTheWorktree(t *testing.T) {
 	}
 }
 
+// A command that goes unrecorded both at its start, in a skipped worktree, and
+// at its end, in the one it was snapshotted in, is one command for report.
+func TestReportCountsAShellCommandUnrecordedTwiceOnce(t *testing.T) {
+	parent := tempDir(t)
+	app, lib := newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "lib"))
+	projectIn(t, app)
+	state, err := repoStateDir(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowLib, err := gitrepo.Find(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	store := snapshot.Store{Dir: filepath.Join(state, snapshotsDir)}
+	for range 2 {
+		if _, err := store.Before(done, []gitrepo.Repo{slowLib}); !errors.Is(err, snapshot.ErrBudget) {
+			t.Fatalf("Before = %v, want ErrBudget", err)
+		}
+	}
+
+	// A rebase stopped without naming its commit: app's changes go unrecorded.
+	rec := shellCommand(t, app, "make -C ../lib", func() {
+		if err := os.Mkdir(filepath.Join(app, ".git", "rebase-merge"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if rec.Snapshot != events.SnapshotGitOperation {
+		t.Fatalf("PostToolUse: snapshot = %q, want %q", rec.Snapshot, events.SnapshotGitOperation)
+	}
+	if out := runReportFor(t, false); !strings.Contains(out, "1 shell command(s) may have edits that weren't recorded") {
+		t.Errorf("report doesn't count the command once:\n%s", out)
+	}
+}
+
 // Read-only commands aren't snapshotted: a file changed meanwhile (by the
 // developer) isn't recorded as the command's.
 func TestLogHookSkipsReadOnlyShellCommands(t *testing.T) {
