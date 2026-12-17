@@ -558,12 +558,13 @@ func dirtyPaths(ctx context.Context, root string) ([]string, error) {
 
 // slowFor is how long Before skips a worktree after slowStrikes snapshots in a
 // row there ran out of time without getting anywhere (errStalled), each within
-// slowFor of the one before. The next would likely stop at the same point,
-// adding the whole Budget to every command for nothing. One such snapshot isn't
-// enough: a cold file cache or a busy machine can slow a single git status down. A
-// change to the worktree's index ends the skip sooner: the agent's own git
-// status refreshes a stale index, the usual cause, and git add or a checkout
-// change what status has to look at.
+// slowFor of the one before and none alongside another (see countSlow). The
+// next would likely stop at the same point, adding the whole Budget to every
+// command for nothing. One such snapshot isn't enough: a cold file cache or a
+// busy machine can slow a single git status down. A change to the worktree's
+// index ends the skip sooner: the agent's own git status refreshes a stale
+// index, the usual cause, and git add or a checkout change what status has to
+// look at.
 const slowFor = 10 * time.Minute
 
 const slowStrikes = 2
@@ -607,15 +608,20 @@ func (s Store) slowPath(root string) string {
 }
 
 // countSlow keeps count of the snapshots in a row of the worktree at root that
-// got nowhere, from a snapshot's error and its index as it was before the
-// snapshot started. One that got nowhere with another index than the last, or
-// slowFor after it, starts the count again. Its git status finishing in time
-// ends the count. Other errors (git status failed, or didn't run) leave it.
-func (s Store) countSlow(root string, index stamp, err error) {
+// got nowhere, from a snapshot's error, when it started, and its index as it
+// was then. One that got nowhere with another index than the last, or slowFor
+// after it, starts the count again. One that started before the last was
+// counted ran alongside it (parallel tool calls), slowed down by the same
+// moment, so it doesn't count. Its git status finishing in time ends the
+// count. Other errors (git status failed, or didn't run) leave it.
+func (s Store) countSlow(root string, index stamp, start time.Time, err error) {
 	switch {
 	case errors.Is(err, errStalled):
 		sl := slow{At: time.Now(), Index: index, Strikes: 1}
 		if prev, ok := s.readSlow(root); ok && prev.Index == index && recent(prev.At, sl.At) {
+			if prev.At.After(start) {
+				return
+			}
 			sl.Strikes = prev.Strikes + 1
 		}
 		s.writeSlow(root, sl)

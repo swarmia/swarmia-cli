@@ -31,13 +31,15 @@ func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error
 	var wg sync.WaitGroup
 	for i, repo := range repos {
 		wg.Go(func() {
-			index := indexStamp(repo) // before git status may refresh it
+			// First: an index the agent refreshes while git status runs then
+			// ends the count (our own git status never writes it).
+			index := indexStamp(repo)
 			if s.isSlow(repo.Root, index, now) {
 				errs[i] = errSkipped
 				return
 			}
 			snaps[i], errs[i] = s.Take(ctx, repo)
-			s.countSlow(repo.Root, index, errs[i])
+			s.countSlow(repo.Root, index, now, errs[i])
 		})
 	}
 	wg.Wait()
@@ -62,6 +64,7 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 	}
 	changes := make([][]Change, len(roots))
 	errs := make([]error, len(roots))
+	start := time.Now()
 	var wg sync.WaitGroup
 	for i, root := range roots {
 		wg.Go(func() {
@@ -75,7 +78,7 @@ func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, err
 			}
 			index := indexStamp(repo)
 			changes[i], errs[i] = s.Changes(ctx, repo, pre[root])
-			s.countSlow(root, index, errs[i]) // never skipped: it was snapshotted before
+			s.countSlow(root, index, start, errs[i]) // never skipped: it was snapshotted before
 		})
 	}
 	wg.Wait()

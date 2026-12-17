@@ -163,17 +163,16 @@ func TestSnapshotsThatReadNoFileAreSkipped(t *testing.T) {
 	f.write("a.txt", "a\n")
 	f.take()
 	f.write("b.txt", "b\n")
-	last, err := os.Stat(f.store.lastPath(f.repo.Root))
-	if err != nil {
+	last := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(f.store.lastPath(f.repo.Root), last, last); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(10 * time.Millisecond) // distinct mtimes on coarse filesystems
 
 	// After git status and a.txt, unchanged since the last snapshot.
 	for range slowStrikes {
 		f.beforeOverBudget(expiresAfter(2), f.repo)
 	}
-	if fi, err := os.Stat(f.store.lastPath(f.repo.Root)); err != nil || !fi.ModTime().After(last.ModTime()) {
+	if fi, err := os.Stat(f.store.lastPath(f.repo.Root)); err != nil || !fi.ModTime().After(last) {
 		t.Fatalf("the latest snapshot wasn't saved, so git status ran out of time instead: %v", err)
 	}
 	f.wantSkipped(f.repo)
@@ -230,6 +229,23 @@ func TestWorktreesAreSkippedOneByOne(t *testing.T) {
 	f.wantSkipped(linked)
 	f.git(linked.Root, "reset", "-q") // rewrites the linked worktree's index
 	f.wantSnapshotted(linked)
+}
+
+// Snapshots that ran alongside each other (parallel tool calls) were slowed
+// down by the same moment: they count once.
+func TestSnapshotsAlongsideEachOtherCountOnce(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	start := time.Now()
+	f.stall(f.repo, 1)
+	f.store.countSlow(f.repo.Root, indexStamp(f.repo), start, errStalled) // started before the first was counted
+	if sl, ok := f.store.readSlow(f.repo.Root); !ok || sl.Strikes != 1 {
+		t.Fatalf("slow = %+v, %v; want 1 strike", sl, ok)
+	}
+	f.wantSnapshotted(f.repo)
+
+	f.stall(f.repo, slowStrikes) // one after another
+	f.wantSkipped(f.repo)
 }
 
 // ageSlow moves the worktree's latest strike back by d.
