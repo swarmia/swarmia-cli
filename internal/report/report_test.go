@@ -499,10 +499,15 @@ func TestFoldCountsAShellCommandOnce(t *testing.T) {
 		t.Errorf("ShellUnrecorded = %d, recent %q; want 3, each command", s.ShellUnrecorded, s.ShellUnrecordedRecent)
 	}
 
-	// The session's end clears them: a resumed session's commands have new ids.
-	Fold(sessions, []events.Record{at(shellRecord("SessionEnd", "", ""), 5)}, "")
-	if s := sessions["s"]; s.ShellUnrecorded != 3 || s.ShellUnrecordedRecent != nil {
-		t.Errorf("after the end: ShellUnrecorded = %d, recent %q; want 3, none", s.ShellUnrecorded, s.ShellUnrecordedRecent)
+	// A command's end logged after the session's (quit while its hook ran)
+	// isn't counted again.
+	Fold(sessions, []events.Record{
+		at(shellRecord("PreToolUse", "toolu_4", events.SnapshotOverBudget), 5),
+		at(shellRecord("SessionEnd", "", ""), 6),
+	}, "")
+	Fold(sessions, []events.Record{at(shellRecord("PostToolUse", "toolu_4", events.SnapshotFailed), 7)}, "")
+	if s := sessions["s"]; s.ShellUnrecorded != 4 {
+		t.Errorf("end after the session's: ShellUnrecorded = %d, want 4", s.ShellUnrecorded)
 	}
 
 	// The latest are kept up to the cap, newest last.

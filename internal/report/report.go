@@ -74,8 +74,9 @@ type Session struct {
 	ShellUnrecorded int `json:"shell_unrecorded,omitempty"`
 	// ShellUnrecordedRecent holds the tool use ids of the latest commands
 	// counted in ShellUnrecorded, so each counts once (see countUnrecorded).
-	// It's cleared when the session ends. Older binaries drop it, which can
-	// only count a command twice.
+	// It's kept when the session ends, as a command's end can be logged after
+	// the session's. Older binaries drop it, which can only count a command
+	// twice.
 	ShellUnrecordedRecent []string     `json:"shell_unrecorded_recent,omitempty"`
 	Attribution           *Attribution `json:"attribution,omitempty"`
 	// AgentWrapper is the app the agent runs in.
@@ -564,7 +565,6 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				}
 			case "SessionEnd":
 				s.Ended = true
-				s.ShellUnrecordedRecent = nil // a resumed session's commands have new ids
 			case "PostToolUse", "PostToolUseFailure":
 				edits := ag.Edits(rec.Event, loc.locate)
 				tool := Tool{At: at, Name: ev.Tool.Name, File: ev.Tool.File, Command: ev.Tool.Command,
