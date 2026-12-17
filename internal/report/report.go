@@ -630,22 +630,21 @@ const maxShellUnrecordedOpen = 32
 // its end can say so, about different worktrees (see snapshot.Scope).
 func (s *Session) countUnrecorded(ev agent.Event, marker string) {
 	id := ev.Tool.UseID
-	open := id != "" && slices.Contains(s.ShellUnrecordedOpen, id)
+	if i := slices.Index(s.ShellUnrecordedOpen, id); i >= 0 { // counted already
+		if ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
+			s.ShellUnrecordedOpen = slices.Delete(s.ShellUnrecordedOpen, i, i+1)
+		}
+		return
+	}
 	switch marker {
 	case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
-		if open {
-			break
-		}
 		s.ShellUnrecorded++
 		if ev.Name == "PreToolUse" && id != "" {
 			s.ShellUnrecordedOpen = append(s.ShellUnrecordedOpen, id)
-			if n := len(s.ShellUnrecordedOpen); n > maxShellUnrecordedOpen {
-				s.ShellUnrecordedOpen = slices.Delete(s.ShellUnrecordedOpen, 0, n-maxShellUnrecordedOpen)
+			if len(s.ShellUnrecordedOpen) > maxShellUnrecordedOpen {
+				s.ShellUnrecordedOpen = s.ShellUnrecordedOpen[1:]
 			}
 		}
-	}
-	if open && (ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure") {
-		s.ShellUnrecordedOpen = slices.DeleteFunc(s.ShellUnrecordedOpen, func(o string) bool { return o == id })
 	}
 }
 

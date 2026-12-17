@@ -453,18 +453,21 @@ func TestBuildAttributesCodexPatch(t *testing.T) {
 	}
 }
 
+// shellRecord is a record of a shell command's start or end (event), marked
+// with why its changes weren't looked for, if they weren't.
+func shellRecord(event, id, marker string) events.Record {
+	return events.Record{LoggedAt: t0.Format(time.RFC3339), Snapshot: marker,
+		Event: json.RawMessage(`{"hook_event_name":"` + event + `","session_id":"s","tool_name":"Bash","tool_use_id":"` + id + `"}`)}
+}
+
 // Shell commands whose snapshot ran out of time or failed are counted, so a
 // gap in a session's shell edits shows; read-only ones aren't gaps.
 func TestFoldCountsUnrecordedShellCommands(t *testing.T) {
-	rec := func(event, marker string) events.Record {
-		return events.Record{LoggedAt: t0.Format(time.RFC3339), Snapshot: marker,
-			Event: json.RawMessage(`{"hook_event_name":"` + event + `","session_id":"s","tool_name":"Bash","tool_use_id":"toolu_` + marker + `"}`)}
-	}
 	sessions := map[string]*Session{}
 	Fold(sessions, []events.Record{
-		rec("PreToolUse", events.SnapshotReadOnly),
-		rec("PreToolUse", events.SnapshotOverBudget),
-		rec("PostToolUse", events.SnapshotFailed),
+		shellRecord("PreToolUse", "toolu_1", events.SnapshotReadOnly),
+		shellRecord("PreToolUse", "toolu_2", events.SnapshotOverBudget),
+		shellRecord("PostToolUse", "toolu_3", events.SnapshotFailed),
 	}, "")
 	if got := sessions["s"].ShellUnrecorded; got != 2 {
 		t.Errorf("ShellUnrecorded = %d, want 2", got)
@@ -472,31 +475,22 @@ func TestFoldCountsUnrecordedShellCommands(t *testing.T) {
 }
 
 // A command whose start and end both went unrecorded, in different worktrees
-// (see snapshot.Scope), counts once, also when its end is folded in a later
-// run. One whose end never comes counts all the same.
+// (see snapshot.Scope), counts once; one whose end never comes counts all the
+// same. (Ends folded in a later run: see
+// TestProcessCountsAShellCommandOnceAcrossRuns.)
 func TestFoldCountsAShellCommandOnce(t *testing.T) {
-	rec := func(event, id, marker string) events.Record {
-		return events.Record{LoggedAt: t0.Format(time.RFC3339), Snapshot: marker,
-			Event: json.RawMessage(`{"hook_event_name":"` + event + `","session_id":"s","tool_name":"Bash","tool_use_id":"` + id + `"}`)}
-	}
-	pre, post := rec("PreToolUse", "toolu_1", events.SnapshotOverBudget), rec("PostToolUse", "toolu_1", events.SnapshotGitOperation)
-	lost := rec("PreToolUse", "toolu_2", events.SnapshotFailed)
-
 	sessions := map[string]*Session{}
-	Fold(sessions, []events.Record{pre, post, lost}, "")
-	if got := sessions["s"].ShellUnrecorded; got != 2 {
-		t.Errorf("in one run: ShellUnrecorded = %d, want 2", got)
-	}
-
-	sessions = map[string]*Session{}
-	Fold(sessions, []events.Record{pre, lost}, "")
-	Fold(sessions, []events.Record{post}, "")
+	Fold(sessions, []events.Record{
+		shellRecord("PreToolUse", "toolu_1", events.SnapshotOverBudget),
+		shellRecord("PostToolUse", "toolu_1", events.SnapshotGitOperation),
+		shellRecord("PreToolUse", "toolu_2", events.SnapshotFailed),
+	}, "")
 	if s := sessions["s"]; s.ShellUnrecorded != 2 || !reflect.DeepEqual(s.ShellUnrecordedOpen, []string{"toolu_2"}) {
-		t.Errorf("in two runs: ShellUnrecorded = %d, open %q; want 2, toolu_2", s.ShellUnrecorded, s.ShellUnrecordedOpen)
+		t.Errorf("ShellUnrecorded = %d, open %q; want 2, toolu_2", s.ShellUnrecorded, s.ShellUnrecordedOpen)
 	}
 
 	// An end that was recorded closes the command too.
-	Fold(sessions, []events.Record{rec("PostToolUseFailure", "toolu_2", "")}, "")
+	Fold(sessions, []events.Record{shellRecord("PostToolUseFailure", "toolu_2", "")}, "")
 	if s := sessions["s"]; s.ShellUnrecorded != 2 || len(s.ShellUnrecordedOpen) != 0 {
 		t.Errorf("after a recorded end: ShellUnrecorded = %d, open %q; want 2, none", s.ShellUnrecorded, s.ShellUnrecordedOpen)
 	}
@@ -504,14 +498,17 @@ func TestFoldCountsAShellCommandOnce(t *testing.T) {
 	// Commands whose end never comes are kept up to the cap, newest last.
 	sessions = map[string]*Session{}
 	var starts []events.Record
+	var want []string
 	for i := range maxShellUnrecordedOpen + 3 {
-		starts = append(starts, rec("PreToolUse", fmt.Sprintf("toolu_%d", i), events.SnapshotOverBudget))
+		id := fmt.Sprintf("toolu_%d", i)
+		starts = append(starts, shellRecord("PreToolUse", id, events.SnapshotOverBudget))
+		if i >= 3 {
+			want = append(want, id)
+		}
 	}
 	Fold(sessions, starts, "")
-	s := sessions["s"]
-	if n := len(s.ShellUnrecordedOpen); s.ShellUnrecorded != maxShellUnrecordedOpen+3 || n != maxShellUnrecordedOpen ||
-		s.ShellUnrecordedOpen[0] != "toolu_3" || s.ShellUnrecordedOpen[n-1] != fmt.Sprintf("toolu_%d", maxShellUnrecordedOpen+2) {
-		t.Errorf("ShellUnrecorded = %d, open %q; want %d, toolu_3 on", s.ShellUnrecorded, s.ShellUnrecordedOpen, maxShellUnrecordedOpen+3)
+	if s := sessions["s"]; s.ShellUnrecorded != len(starts) || !reflect.DeepEqual(s.ShellUnrecordedOpen, want) {
+		t.Errorf("ShellUnrecorded = %d, open %q; want %d, %q", s.ShellUnrecorded, s.ShellUnrecordedOpen, len(starts), want)
 	}
 }
 
