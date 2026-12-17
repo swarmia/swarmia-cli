@@ -208,6 +208,25 @@ func TestTakeReusesBlobsForUnchangedFiles(t *testing.T) {
 	}
 }
 
+// With the hooks installed twice, both copies of a command's end run at once:
+// only one may find its changes, or they're recorded twice.
+func TestLoadClaimsTheSnapshot(t *testing.T) {
+	f := newFixture(t)
+	if err := f.store.Save("cmd", Pending{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.store.Load("cmd"); !ok {
+		t.Fatal("snapshot not found after Save")
+	}
+	if _, ok := f.store.Load("cmd"); ok {
+		t.Error("a second hook loaded the snapshot too")
+	}
+	f.store.Discard("cmd")
+	if left, _ := os.ReadDir(filepath.Join(f.store.Dir, "pending")); len(left) != 0 {
+		t.Errorf("left after Discard: %v", left)
+	}
+}
+
 func TestPruneRemovesStalePendingSnapshots(t *testing.T) {
 	f := newFixture(t)
 	if err := f.store.Save("stale", Pending{}); err != nil {

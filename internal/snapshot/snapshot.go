@@ -89,6 +89,12 @@ type Store struct {
 func (s Store) pendingPath(id string) string {
 	return filepath.Join(s.Dir, "pending", safeName(id)+".repos.json")
 }
+
+// claimedPath is where Load moves a command's Pending, so that only one hook
+// finds its changes.
+func (s Store) claimedPath(id string) string {
+	return filepath.Join(s.Dir, "pending", safeName(id)+".claimed.json")
+}
 func (s Store) blobPath(sum string) string { return filepath.Join(s.Dir, "blobs", sum) }
 
 // lastPath keeps a worktree's latest snapshot, whose blobs the next one
@@ -195,10 +201,15 @@ func (s Store) Save(id string, p Pending) error {
 	return writeAtomic(s.pendingPath(id), data)
 }
 
-// Load retrieves what was saved for id. Until Discard, that keeps Prune off the
-// blobs it refers to.
+// Load retrieves what was saved for id, and claims it: another Load for id,
+// from a second copy of the hook, finds nothing. Until Discard, the claimed
+// copy keeps Prune off the blobs it refers to.
 func (s Store) Load(id string) (Pending, bool) {
-	data, err := os.ReadFile(s.pendingPath(id))
+	claimed := s.claimedPath(id)
+	if os.Rename(s.pendingPath(id), claimed) != nil {
+		return nil, false
+	}
+	data, err := os.ReadFile(claimed)
 	if err != nil {
 		return nil, false
 	}
@@ -209,8 +220,8 @@ func (s Store) Load(id string) (Pending, bool) {
 	return p, true
 }
 
-// Discard removes what was saved for id, once its command's changes are found.
-func (s Store) Discard(id string) { os.Remove(s.pendingPath(id)) }
+// Discard removes what Load claimed for id, once its command's changes are found.
+func (s Store) Discard(id string) { os.Remove(s.claimedPath(id)) }
 
 // Changes diffs the worktree against the snapshot taken before a command and
 // returns the lines the command authored in each file. Files the command
