@@ -116,10 +116,13 @@ type UnrecordedCommand struct {
 // Delivery is the outcome of the last delivery attempt that reached the
 // server for a session's part. Hash identifies the payload, so an unchanged
 // part isn't sent again; Rejected holds the server's reason if it refused it.
+// CLIVersions are the versions that have sent this payload: a rejected part is
+// retried once by each other version.
 type Delivery struct {
-	Hash     string    `json:"hash"`
-	SentAt   time.Time `json:"sent_at"`
-	Rejected string    `json:"rejected,omitempty"`
+	Hash        string    `json:"hash"`
+	SentAt      time.Time `json:"sent_at"`
+	Rejected    string    `json:"rejected,omitempty"`
+	CLIVersions []string  `json:"cli_versions,omitempty"`
 }
 
 // Turn is one prompt and the agent's work on it: from the prompt's

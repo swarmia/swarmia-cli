@@ -189,6 +189,39 @@ func TestRejectedSessionsAreNotRetriedUntilChanged(t *testing.T) {
 	if out, _ := Deliver([]*report.Session{bad, good}, o); out.Sent != 0 {
 		t.Errorf("rejected session retried unchanged: %+v", out)
 	}
+
+	// Another version retries only the rejected one, once, even when the two
+	// versions take turns.
+	older, newer := o, o
+	newer.CLIVersion = "newer"
+	if out, _ := Deliver([]*report.Session{bad, good}, newer); out.Sent != 1 || out.Rejected != 1 {
+		t.Errorf("newer version: %+v, want only the rejected session retried", out)
+	}
+	for _, opts := range []Options{newer, older, newer} {
+		if out, _ := Deliver([]*report.Session{bad, good}, opts); out.Sent != 0 {
+			t.Errorf("%s retried the rejected session again: %+v", opts.CLIVersion, out)
+		}
+	}
+}
+
+func TestUpgradeAloneDoesNotResend(t *testing.T) {
+	srv := newServer(t)
+	a := sess("a", true)
+	o := srv.opts(t, now)
+	o.CLIVersion, o.Context.CLIVersion = "1.0.0", "1.0.0"
+	Deliver([]*report.Session{a}, o)
+
+	o.CLIVersion, o.Context.CLIVersion = "1.1.0", "1.1.0"
+	if out, _ := Deliver([]*report.Session{a}, o); out.Sent != 0 {
+		t.Errorf("unchanged session resent after an upgrade: %+v", out)
+	}
+	a.Turns = append(a.Turns, report.Turn{At: now, Text: "more"})
+	if out, _ := Deliver([]*report.Session{a}, o); out.Sent != 1 {
+		t.Fatalf("changed session not sent: %+v", out)
+	}
+	if got := srv.requests[1].Sessions[0].CLIVersion; got != "1.1.0" {
+		t.Errorf("cli_version = %q, want 1.1.0", got)
+	}
 }
 
 // If the server does return per-session results, a session it left out is

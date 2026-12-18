@@ -61,8 +61,10 @@ short snippet inline).
   and replaces the previous one wholesale.
 - **The same session is sent many times.** It is resent whenever its payload
   changes: the session continued, a commit containing its lines was pushed, a
-  commit was rebased/amended and re-attributed, or the CLI was upgraded (the
-  `cli_version` / `matcher_version` change). Expect a session to arrive a
+  commit was rebased/amended and re-attributed, or a new matcher re-attributed
+  it (`matcher_version` changes). A new `cli_version` alone doesn't count as a
+  change, so an upgrade doesn't resend every stored session. Expect a session
+  to arrive a
   handful of times over hours or days; most sessions are first sent when they
   end and again when their commits are pushed. While a session is running it is
   resent at most every 15 minutes.
@@ -356,7 +358,7 @@ Client behaviour:
 
 - `accepted`: marked sent; resent only when the payload changes.
 - `rejected`: marked rejected with the reason; **not retried until the payload
-  changes** (e.g. after an `origin` remote is added, `repository unknown` goes
+  changes or a CLI version that hasn't tried it yet runs** (e.g. after an `origin` remote is added, `repository unknown` goes
   away on the next change).
 - **Left out of `results`:** treated as not sent and retried on the next run.
 
@@ -384,14 +386,12 @@ compares versions itself. There are two levels:
   version: background runs send nothing, without asking again, for 30 days,
   while `swarmia-cli send` asks again each time. It shows the message in the
   same places. Sessions aren't marked as sent, so once the developer upgrades,
-  they're all sent (their payloads changed with `cli_version`). The request
+  the sessions this version held back are sent. The request
   that got the `426` carried sessions; the server should discard them.
 
 Messages are shown to developers as plain text: the client drops control
 characters and keeps the first 300 characters. Name the version and say how
-to upgrade. Clients from before this section treat `426` as an unexpected
-error (exponential backoff) and ignore `upgrade`; to stop those, reject their
-sessions with an `error` instead: they're resent after an upgrade too.
+to upgrade.
 
 ### Errors — the whole request
 
