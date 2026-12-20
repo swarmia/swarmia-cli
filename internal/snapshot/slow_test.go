@@ -96,7 +96,7 @@ func TestOnlySnapshotsInARowCount(t *testing.T) {
 	}
 }
 
-// The worktree is skipped for slowFor at most.
+// The worktree is skipped for firstSkip at first.
 func TestWorktreeIsSkippedForAWhile(t *testing.T) {
 	f := newFixture(t)
 	f.commit(map[string]string{"a.go": "package a\n"})
@@ -111,8 +111,8 @@ func TestWorktreeIsSkippedForAWhile(t *testing.T) {
 		want bool
 	}{
 		{sl.At, true},
-		{sl.At.Add(slowFor - time.Nanosecond), true},
-		{sl.At.Add(slowFor), false},
+		{sl.At.Add(firstSkip - time.Nanosecond), true},
+		{sl.At.Add(firstSkip), false},
 		{sl.At.Add(-time.Second), false}, // the clock went back: don't trust the count
 	} {
 		if got := f.store.isSlow(f.repo.Root, index, tc.at); got != tc.want {
@@ -121,6 +121,12 @@ func TestWorktreeIsSkippedForAWhile(t *testing.T) {
 	}
 
 	f.age()
+	f.ageSlow(maxSkip + slowWithin - time.Minute)
+	f.prune(nil)
+	if _, err := os.Stat(f.store.slowPath(f.repo.Root)); err != nil {
+		t.Errorf("Prune removed a count still in a row: %v", err)
+	}
+	f.ageSlow(time.Minute)
 	f.prune(nil)
 	if _, err := os.Stat(f.store.slowPath(f.repo.Root)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("Prune left the expired count: %v", err)
@@ -310,7 +316,7 @@ func TestOnlySkipped(t *testing.T) {
 	}
 }
 
-// ageSlow moves the worktree's latest strike back by d.
+// ageSlow moves the worktree's latest strike, and its file's mtime, back by d.
 func (f *fixture) ageSlow(d time.Duration) {
 	f.t.Helper()
 	sl, ok := f.store.readSlow(f.repo.Root)
@@ -319,22 +325,50 @@ func (f *fixture) ageSlow(d time.Duration) {
 	}
 	sl.At = sl.At.Add(-d)
 	f.store.writeSlow(f.repo.Root, sl)
+	if err := os.Chtimes(f.store.slowPath(f.repo.Root), sl.At, sl.At); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
-// Strikes slowFor apart aren't in a row, whether or not Prune removed the
-// older one: two cold caches hours apart don't make a worktree slow, and once
-// a skip ends, it takes slowStrikes more to start another.
+// Strikes slowWithin apart aren't in a row, whether or not Prune removed the
+// older one: two cold caches hours apart don't make a worktree slow. Nor is
+// one slowWithin after a skip ended: it takes slowStrikes more to start
+// another.
 func TestStrikesFarApartDontCount(t *testing.T) {
 	f := newFixture(t)
 	f.commit(map[string]string{"a.go": "package a\n"})
 	f.stall(f.repo, 1)
-	f.ageSlow(slowFor)
+	f.ageSlow(slowWithin)
 	f.stall(f.repo, slowStrikes-1)
 	f.wantSnapshotted(f.repo)
 
 	f.stall(f.repo, slowStrikes)
 	f.wantSkipped(f.repo)
-	f.ageSlow(slowFor) // the skip ends, and the next snapshot gets nowhere again
+	f.ageSlow(firstSkip + slowWithin)
+	f.stall(f.repo, slowStrikes-1)
+	f.wantSnapshotted(f.repo)
+}
+
+// A snapshot that gets nowhere right after a skip starts another, twice as
+// long, up to maxSkip: a burst of load costs a minute, and a worktree that
+// stays slow one snapshot every maxSkip. One that gets somewhere ends it all.
+func TestSkipsGrowWhileTheWorktreeStaysSlow(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	f.stall(f.repo, slowStrikes)
+	index, skip := indexStamp(f.repo), firstSkip
+	for _, want := range []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, maxSkip, maxSkip} {
+		f.ageSlow(skip) // the skip ends, and the next snapshot gets nowhere again
+		f.stall(f.repo, 1)
+		sl, _ := f.store.readSlow(f.repo.Root)
+		if !f.store.isSlow(f.repo.Root, index, sl.At.Add(want-time.Nanosecond)) || f.store.isSlow(f.repo.Root, index, sl.At.Add(want)) {
+			t.Fatalf("after %d strikes: not skipped for %v", sl.Strikes, want)
+		}
+		skip = want
+	}
+
+	f.ageSlow(skip)
+	f.wantSnapshotted(f.repo)
 	f.stall(f.repo, slowStrikes-1)
 	f.wantSnapshotted(f.repo)
 }

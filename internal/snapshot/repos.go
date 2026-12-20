@@ -22,7 +22,7 @@ const maxWorkingSet = 32
 
 // Before snapshots each worktree, in parallel. A worktree that fails is left
 // out of the result, and its error joined into the returned one. So is one
-// where recent snapshots got nowhere (see slowFor), which it skips, with an
+// where recent snapshots got nowhere (see slowStrikes), which it skips, with an
 // error that is ErrBudget.
 func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error) {
 	snaps := make([]Snapshot, len(repos))
@@ -56,7 +56,7 @@ func (s Store) Before(ctx context.Context, repos []gitrepo.Repo) (Pending, error
 // in parallel, by root. A worktree that fails (one removed since, say) is
 // left out, or has only the changes that could be found (see Changes), and its
 // error is joined into the returned one. Each worktree's git status counts
-// towards Before skipping it (see slowFor), as it does in Before.
+// towards Before skipping it (see slowStrikes), as it does in Before.
 func (s Store) After(ctx context.Context, pre Pending) (map[string][]Change, error) {
 	roots := make([]string, 0, len(pre))
 	for root := range pre {

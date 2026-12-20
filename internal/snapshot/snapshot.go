@@ -422,8 +422,8 @@ func (s Store) prune(now time.Time, settle func()) error {
 	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour))
 	removeOlderThan(filepath.Join(s.Dir, "last"), week)
 	removeOlderThan(filepath.Join(s.Dir, "sessions"), week)
-	removeOlderThan(filepath.Join(s.Dir, "slow"), now.Add(-slowFor))
-	os.Remove(filepath.Join(s.Dir, "last.json")) // where older binaries kept the one worktree's
+	removeOlderThan(filepath.Join(s.Dir, "slow"), now.Add(-maxSkip-slowWithin)) // past any inARow
+	os.Remove(filepath.Join(s.Dir, "last.json"))                                // where older binaries kept the one worktree's
 
 	inUse, err := s.blobsInUse()
 	if err != nil {
@@ -556,28 +556,51 @@ func dirtyPaths(ctx context.Context, root string) ([]string, error) {
 	return paths, nil
 }
 
-// slowFor is how long Before skips a worktree after slowStrikes snapshots in a
-// row there ran out of time without getting anywhere (errStalled), each within
-// slowFor of the one before and none alongside another (see countSlow). The
-// next would likely stop at the same point, adding the whole Budget to every
-// command for nothing. One such snapshot isn't enough: a cold file cache or a
-// busy machine can slow a single git status down. A change to the worktree's
-// index ends the skip sooner: the agent's own git status refreshes a stale
-// index, the usual cause, and git add or a checkout change what status has to
-// look at.
-const slowFor = 10 * time.Minute
+// Before skips a worktree once slowStrikes snapshots in a row there ran out of
+// time without getting anywhere (errStalled): each within slowWithin of the
+// one before, or of the end of the skip it started, and none alongside another
+// (see countSlow). The next would likely stop at the same point, adding the
+// whole Budget to every command for nothing. One such snapshot isn't enough: a
+// cold file cache or a busy machine can slow a single git status down.
+//
+// The first skip lasts firstSkip. One that gets nowhere right after a skip
+// starts another, twice as long, up to maxSkip (see skipFor): a burst of load
+// costs a minute, and a worktree that stays slow one snapshot every maxSkip. A
+// change to the worktree's index ends a skip sooner: the agent's own git
+// status refreshes a stale index, the usual cause, and git add or a checkout
+// change what status has to look at.
+const (
+	slowStrikes = 2
+	slowWithin  = 10 * time.Minute
+	firstSkip   = time.Minute
+	maxSkip     = 10 * time.Minute
+)
 
-const slowStrikes = 2
+// skipFor is how long Before skips a worktree after strikes snapshots in a row
+// there got nowhere: not at all before slowStrikes, then firstSkip, doubling
+// with each strike after it, up to maxSkip.
+func skipFor(strikes int) time.Duration {
+	if strikes < slowStrikes {
+		return 0
+	}
+	d := firstSkip
+	for range strikes - slowStrikes {
+		if d *= 2; d >= maxSkip {
+			return maxSkip
+		}
+	}
+	return d
+}
 
 // errStalled is the error of a snapshot that ran out of time without getting
 // anywhere: git status didn't finish, or no file was read.
 var errStalled = fmt.Errorf("got nowhere: %w", ErrBudget)
 
-// errSkipped is Before's error for a worktree it skipped (see slowFor).
+// errSkipped is Before's error for a worktree it skipped (see slowStrikes).
 var errSkipped = fmt.Errorf("skipped: recent snapshots there got nowhere: %w", ErrBudget)
 
 // OnlySkipped reports whether err, from Before, is only worktrees it skipped
-// (see slowFor), not ones it ran out of time or failed in.
+// (see slowStrikes), not ones it ran out of time or failed in.
 func OnlySkipped(err error) bool {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok { // errors.Join never holds none
 		for _, e := range joined.Unwrap() {
@@ -627,9 +650,10 @@ func (s Store) slowPath(root string) string {
 // nowhere without the full Budget doesn't count. Nor does one that started
 // before the last was counted: it ran alongside it (parallel tool calls),
 // slowed down by the same moment. One that got nowhere with another index
-// than the last, or slowFor after it, starts the count again. Its git status
-// finishing in time ends the count, whatever time it had. Other errors (git
-// status failed, or didn't run) leave it.
+// than the last, or not in a row with it (see inARow), starts the count again.
+// One that got somewhere ends the count, whatever time it had: its git status
+// finished, and in Take it read a file too. Other errors (git status failed,
+// or didn't run) leave it.
 func (s Store) countSlow(root string, index stamp, start time.Time, full bool, err error) {
 	switch {
 	case errors.Is(err, errStalled):
@@ -637,7 +661,7 @@ func (s Store) countSlow(root string, index stamp, start time.Time, full bool, e
 			return
 		}
 		sl := slow{At: time.Now(), Index: index, Strikes: 1}
-		if prev, ok := s.readSlow(root); ok && prev.Index == index && recent(prev.At, sl.At) {
+		if prev, ok := s.readSlow(root); ok && prev.Index == index && inARow(prev, sl.At) {
 			if prev.At.After(start) {
 				return
 			}
@@ -665,18 +689,20 @@ func (s Store) writeSlow(root string, sl slow) {
 }
 
 // isSlow reports whether Before should skip the worktree at root at now: the
-// latest slowStrikes snapshots there got nowhere, the last less than slowFor
-// ago, and its index is as it was then.
+// latest snapshots there got nowhere, the last less than skipFor them ago, and
+// its index is as it was then. A clock that went back ends the skip.
 func (s Store) isSlow(root string, index stamp, now time.Time) bool {
 	sl, ok := s.readSlow(root)
-	return ok && sl.Strikes >= slowStrikes && recent(sl.At, now) && index == sl.Index
+	since := now.Sub(sl.At)
+	return ok && since >= 0 && since < skipFor(sl.Strikes) && index == sl.Index
 }
 
-// recent reports whether now is less than slowFor after at. A clock that went
-// back makes nothing recent.
-func recent(at, now time.Time) bool {
-	since := now.Sub(at)
-	return since >= 0 && since < slowFor
+// inARow reports whether a snapshot that got nowhere at now follows sl's
+// strikes: less than slowWithin after the last, or after the end of the skip
+// they started. A clock that went back starts the count again.
+func inARow(sl slow, now time.Time) bool {
+	since := now.Sub(sl.At)
+	return since >= 0 && since < skipFor(sl.Strikes)+slowWithin
 }
 
 func (s Store) readLast(root string) map[string]Entry {
