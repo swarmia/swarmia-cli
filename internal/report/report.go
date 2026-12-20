@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -73,8 +74,13 @@ type Session struct {
 	ShellUnrecorded int `json:"shell_unrecorded,omitempty"`
 	// ShellSkipped counts those of them that went unrecorded only in
 	// worktrees skipped because earlier snapshots there ran out of time.
-	ShellSkipped int          `json:"shell_skipped,omitempty"`
-	Attribution  *Attribution `json:"attribution,omitempty"`
+	ShellSkipped int `json:"shell_skipped,omitempty"`
+	// ShellUnrecordedRecent holds the latest commands counted in
+	// ShellUnrecorded, so each counts once (see countUnrecorded). It's kept
+	// when the session ends, as a command's end can be logged after the
+	// session's. Older binaries drop it, which can only count a command twice.
+	ShellUnrecordedRecent []UnrecordedCommand `json:"shell_unrecorded_recent,omitempty"`
+	Attribution           *Attribution        `json:"attribution,omitempty"`
 	// AgentWrapper is the app the agent runs in.
 	// The first one seen wins, as for Model.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`
@@ -98,6 +104,13 @@ type Session struct {
 	// Partial is set when the session's earlier file couldn't be parsed and
 	// was set aside, so the session lacks what that file held. It isn't sent.
 	Partial bool `json:"partial,omitempty"`
+}
+
+// UnrecordedCommand is a shell command counted in ShellUnrecorded: its tool
+// use id, and whether it's counted in ShellSkipped too.
+type UnrecordedCommand struct {
+	ID      string `json:"id"`
+	Skipped bool   `json:"skipped,omitempty"`
 }
 
 // Delivery is the outcome of the last delivery attempt that reached the
@@ -528,13 +541,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if s.Root == "" {
 				s.Root = root
 			}
-			switch rec.Snapshot {
-			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
-				s.ShellUnrecorded++
-			case events.SnapshotSkipped:
-				s.ShellUnrecorded++
-				s.ShellSkipped++
-			}
+			s.countUnrecorded(ev.Tool.UseID, rec.Snapshot)
 			// The model the session started with: the first one an event reports
 			// (Claude Code's SessionStart, any of Codex's events). A resumed
 			// session's SessionStart reports the model it's resumed with.
@@ -620,6 +627,46 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		sessions[id] = s
 	}
 	return failed
+}
+
+// maxShellUnrecordedRecent caps Session.ShellUnrecordedRecent: commands
+// counted longer ago are taken to have ended.
+const maxShellUnrecordedRecent = 32
+
+// countUnrecorded counts a shell command (by its tool use id) in
+// ShellUnrecorded, and in ShellSkipped, if one of its records says its changes
+// went unrecorded (marker), once: both its start and its end can say so, about
+// different worktrees (see snapshot.Scope), and with the hooks installed
+// twice, each copy logs its own start. A command counted as skipped leaves
+// ShellSkipped when another record says it went unrecorded elsewhere too.
+func (s *Session) countUnrecorded(id, marker string) {
+	skipped := false
+	switch marker {
+	case events.SnapshotSkipped:
+		skipped = true
+	case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
+	default:
+		return
+	}
+	if id != "" {
+		if i := slices.IndexFunc(s.ShellUnrecordedRecent, func(c UnrecordedCommand) bool { return c.ID == id }); i >= 0 {
+			if c := &s.ShellUnrecordedRecent[i]; c.Skipped && !skipped {
+				c.Skipped = false
+				s.ShellSkipped--
+			}
+			return
+		}
+	}
+	s.ShellUnrecorded++
+	if skipped {
+		s.ShellSkipped++
+	}
+	if id != "" {
+		s.ShellUnrecordedRecent = append(s.ShellUnrecordedRecent, UnrecordedCommand{ID: id, Skipped: skipped})
+		if len(s.ShellUnrecordedRecent) > maxShellUnrecordedRecent {
+			s.ShellUnrecordedRecent = s.ShellUnrecordedRecent[1:]
+		}
+	}
 }
 
 func recordKey(rec events.Record) string {
