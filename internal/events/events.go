@@ -47,9 +47,10 @@ type Record struct {
 	// record of the hook event that ended it (see internal/snapshot).
 	Changes []FileChange `json:"changes,omitempty"`
 	// Snapshot, on a shell command's records, says why its changes weren't
-	// looked for: SnapshotReadOnly, or SnapshotOverBudget / SnapshotFailed /
-	// SnapshotGitOperation when they went unrecorded, all of them or those in
-	// some worktree or file. Older binaries ignore it, losing only that.
+	// looked for: SnapshotReadOnly, or SnapshotOverBudget / SnapshotSkipped /
+	// SnapshotFailed / SnapshotGitOperation when they went unrecorded, all of
+	// them or those in some worktree or file. Older binaries ignore it, losing
+	// only that.
 	Snapshot string `json:"snapshot,omitempty"`
 	// Snapshotted, on a shell command's records, lists the worktree roots it
 	// was snapshotted in (see snapshot.Scope): its changes anywhere else went
@@ -64,7 +65,11 @@ type Record struct {
 const (
 	SnapshotReadOnly   = "read-only"
 	SnapshotOverBudget = "over-budget"
-	SnapshotFailed     = "failed"
+	// SnapshotSkipped: every worktree it went unrecorded in was skipped,
+	// because recent snapshots there got nowhere in time (see
+	// snapshot.Before). Older binaries don't count it as unrecorded.
+	SnapshotSkipped = "skipped"
+	SnapshotFailed  = "failed"
 	// SnapshotGitOperation: the command left a rebase or the like stopped
 	// without naming the commit it applies (see snapshot.ErrUnknownSource).
 	SnapshotGitOperation = "git-operation"

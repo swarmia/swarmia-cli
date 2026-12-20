@@ -68,11 +68,14 @@ case: a slow `pnpm add` that edits `package.json`.
 session.
 
 Each snapshot gets at most 500 ms. Large changes (a codemod over hundreds of
-files, a big checkout) can exceed it. A command that leaves a rebase stopped
-without naming the commit it applies (a `break`) is not recorded on purpose
-(`snapshot: git-operation`). If the copy of a file from before the command is
-missing or couldn't be made, that file's changes are left out (`snapshot:
-failed`).
+files, a big checkout) can exceed it. In a worktree where two snapshots in a
+row get nowhere in that time (`git status` doesn't finish, as with a stale
+index or a repository on a slow mount, or no file is read), commands skip the
+snapshot for a minute at first, doubling up to 10 minutes while it stays slow,
+or until the worktree's index changes (`snapshot: skipped`). A command that leaves a rebase stopped without naming
+the commit it applies (a `break`) is not recorded on purpose (`snapshot:
+git-operation`). If the copy of a file from before the command is missing or
+couldn't be made, that file's changes are left out (`snapshot: failed`).
 
 ### Other recording gaps
 

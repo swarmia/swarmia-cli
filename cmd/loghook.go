@@ -328,6 +328,9 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 	if !ev.Tool.Shell || ev.Tool.UseID == "" {
 		return
 	}
+	// Finding which worktrees to snapshot comes out of the same Budget, so the
+	// agent waits no longer; a snapshot left short of it doesn't count against
+	// its worktree (see snapshot.Before).
 	ctx, cancel := context.WithTimeout(context.Background(), snapshot.Budget)
 	defer cancel()
 	switch ev.Name {
@@ -336,11 +339,11 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 			rec.Snapshot = events.SnapshotReadOnly // so the command's end has nothing to diff
 			return
 		}
-		repos := snapshot.Scope(ev.Tool.Command, ev.Cwd, store.WorkingSet(ev.SessionID))
+		repos := scope(ev.Tool.Command, ev.Cwd, store.WorkingSet(ev.SessionID))
 		pre, err := store.Before(ctx, repos)
 		if len(pre) > 0 {
-			if serr := store.Save(ev.Tool.UseID, pre); err == nil {
-				err = serr
+			if serr := store.Save(ev.Tool.UseID, pre); serr != nil {
+				err, pre = serr, nil // nothing kept for the command's end, in any worktree
 			}
 		}
 		rec.Snapshot, rec.Snapshotted = snapshotMarker(err), slices.Sorted(maps.Keys(pre))
@@ -374,10 +377,15 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 	}
 }
 
+// scope is snapshot.Scope; tests slow it down.
+var scope = snapshot.Scope
+
 func snapshotMarker(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case snapshot.OnlySkipped(err):
+		return events.SnapshotSkipped
 	case errors.Is(err, snapshot.ErrBudget):
 		return events.SnapshotOverBudget
 	case errors.Is(err, snapshot.ErrUnknownSource):

@@ -67,10 +67,14 @@ type Session struct {
 	// project's worktree alone (see upgrade).
 	AILinesByPath map[string]int `json:"ai_lines_by_path,omitempty"`
 	// ShellUnrecorded counts shell commands whose changes weren't recorded, or
-	// not all of them: snapshotting the worktree around them ran out of time or failed, or the
-	// command left a git operation stopped on an unknown commit.
-	ShellUnrecorded int          `json:"shell_unrecorded,omitempty"`
-	Attribution     *Attribution `json:"attribution,omitempty"`
+	// not all of them: snapshotting the worktree around them ran out of time,
+	// was skipped (see ShellSkipped) or failed, or the command left a git
+	// operation stopped on an unknown commit.
+	ShellUnrecorded int `json:"shell_unrecorded,omitempty"`
+	// ShellSkipped counts those of them that went unrecorded only in
+	// worktrees skipped because earlier snapshots there ran out of time.
+	ShellSkipped int          `json:"shell_skipped,omitempty"`
+	Attribution  *Attribution `json:"attribution,omitempty"`
 	// AgentWrapper is the app the agent runs in.
 	// The first one seen wins, as for Model.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`
@@ -527,6 +531,9 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			switch rec.Snapshot {
 			case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
 				s.ShellUnrecorded++
+			case events.SnapshotSkipped:
+				s.ShellUnrecorded++
+				s.ShellSkipped++
 			}
 			// The model the session started with: the first one an event reports
 			// (Claude Code's SessionStart, any of Codex's events). A resumed

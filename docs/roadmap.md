@@ -233,6 +233,15 @@ Tool *outputs* (Read/Bash/Grep results) are never sent.
       `snapshot: read-only | over-budget | failed`; sessions count the latter
       two (`shell_unrecorded`) and `report` shows them. Watch these in
       dogfooding before doing more.
+    - ✅ **Skip a worktree whose snapshots get nowhere** (2026-12-17): after
+      two in a row run out of time before `git status` finishes or any file
+      is read, `Before` skips that worktree for a minute (doubling up to 10
+      while it stays slow) or until its index changes, marking commands
+      `skipped`. A stale index (150k
+      files, every mtime changed) cost 509 ms per command and recorded
+      nothing until refreshed; now ~7 ms after the first two. Snapshots
+      that read files don't count: they keep what they read and converge
+      (20k untracked files: 19 commands over budget, then ~390 ms).
     - **Next, if dogfooding shows it matters:** use git's own caches when
       the developer has them on — with `core.untrackedCache`, run status
       with `--untracked-files=normal` (60 → 25 ms in the monorepo; `all`

@@ -465,9 +465,10 @@ func TestFoldCountsUnrecordedShellCommands(t *testing.T) {
 		rec("PreToolUse", events.SnapshotReadOnly),
 		rec("PreToolUse", events.SnapshotOverBudget),
 		rec("PostToolUse", events.SnapshotFailed),
+		rec("PreToolUse", events.SnapshotSkipped),
 	}, "")
-	if got := sessions["s"].ShellUnrecorded; got != 2 {
-		t.Errorf("ShellUnrecorded = %d, want 2", got)
+	if s := sessions["s"]; s.ShellUnrecorded != 3 || s.ShellSkipped != 1 {
+		t.Errorf("ShellUnrecorded = %d, ShellSkipped = %d; want 3, 1", s.ShellUnrecorded, s.ShellSkipped)
 	}
 }
 
