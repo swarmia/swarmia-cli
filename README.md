@@ -384,10 +384,10 @@ most 500 ms; past that the command's edits go unrecorded, its record is marked
 snapshot that runs out of time keeps the file contents it stored, so the next
 one gets further. When two in a row get nowhere (`git status` doesn't finish,
 or no file is read), later commands skip that worktree for 10 minutes, or
-until its index changes, and are marked `over-budget` too. A stale index is
-the usual cause: after files are copied or touched, `git status` re-reads all
-of them until a command that may write the index, such as your own `git
-status`, refreshes it.
+until its index changes, and are marked `snapshot: skipped`, which `report`
+counts too. A stale index is the usual cause: after files are copied or
+touched, `git status` re-reads all of them until a command that may write the
+index, such as your own `git status`, refreshes it.
 
 The log file is `--file`, else `$SWARMIA_LOG_FILE`, else the state directory's
 `events.jsonl`. Appends are serialized with a file lock. User-scope hooks run

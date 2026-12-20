@@ -576,6 +576,20 @@ var errStalled = fmt.Errorf("got nowhere: %w", ErrBudget)
 // errSkipped is Before's error for a worktree it skipped (see slowFor).
 var errSkipped = fmt.Errorf("skipped: recent snapshots there got nowhere: %w", ErrBudget)
 
+// OnlySkipped reports whether err, from Before, is only worktrees it skipped
+// (see slowFor), not ones it ran out of time or failed in.
+func OnlySkipped(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok { // errors.Join never holds none
+		for _, e := range joined.Unwrap() {
+			if !OnlySkipped(e) {
+				return false
+			}
+		}
+		return true
+	}
+	return err == errSkipped
+}
+
 // slow counts the snapshots in a row of a worktree that got nowhere with its
 // index as it is: when the latest was, and the index's stamp from before it
 // started.

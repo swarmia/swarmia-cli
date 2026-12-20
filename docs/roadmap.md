@@ -236,7 +236,7 @@ Tool *outputs* (Read/Bash/Grep results) are never sent.
     - ✅ **Skip a worktree whose snapshots get nowhere** (2026-12-17): after
       two in a row run out of time before `git status` finishes or any file
       is read, `Before` skips that worktree for 10 minutes or until its
-      index changes, marking commands `over-budget`. A stale index (150k
+      index changes, marking commands `skipped`. A stale index (150k
       files, every mtime changed) cost 509 ms per command and recorded
       nothing until refreshed; now ~7 ms after the first two. Snapshots
       that read files don't count: they keep what they read and converge

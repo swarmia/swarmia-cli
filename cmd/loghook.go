@@ -384,6 +384,8 @@ func snapshotMarker(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case snapshot.OnlySkipped(err):
+		return events.SnapshotSkipped
 	case errors.Is(err, snapshot.ErrBudget):
 		return events.SnapshotOverBudget
 	case errors.Is(err, snapshot.ErrUnknownSource):

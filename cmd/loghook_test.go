@@ -488,7 +488,7 @@ func TestLogHookLeavesAClaimedSnapshot(t *testing.T) {
 
 // A worktree whose snapshots got nowhere in time is skipped by later commands,
 // which are still snapshotted in the others, until its index changes. Each
-// skip is marked over-budget, so report counts it.
+// skip is marked skipped, so report counts it, as one of the unrecorded.
 func TestShellCommandSkipsSlowWorktree(t *testing.T) {
 	parent := tempDir(t)
 	app, lib := newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "lib"))
@@ -528,11 +528,11 @@ func TestShellCommandSkipsSlowWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pre := recs[len(recs)-2]; pre.Snapshot != events.SnapshotOverBudget || !reflect.DeepEqual(pre.Snapshotted, []string{app}) {
-		t.Errorf("PreToolUse: snapshot = %q, snapshotted = %q; want %q, app only", pre.Snapshot, pre.Snapshotted, events.SnapshotOverBudget)
+	if pre := recs[len(recs)-2]; pre.Snapshot != events.SnapshotSkipped || !reflect.DeepEqual(pre.Snapshotted, []string{app}) {
+		t.Errorf("PreToolUse: snapshot = %q, snapshotted = %q; want %q, app only", pre.Snapshot, pre.Snapshotted, events.SnapshotSkipped)
 	}
-	if out := runReportFor(t, false); !strings.Contains(out, "1 shell command(s) may have edits that weren't recorded") {
-		t.Errorf("report doesn't count the command:\n%s", out)
+	if out := runReportFor(t, false); !strings.Contains(out, "1 shell command(s) may have edits that weren't recorded") || !strings.Contains(out, "1 of them skipped the snapshot") {
+		t.Errorf("report doesn't count the command as skipped:\n%s", out)
 	}
 
 	git(t, lib, "add", "a.go")

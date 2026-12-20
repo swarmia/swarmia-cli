@@ -285,6 +285,31 @@ func TestSnapshotsLeftShortOfTimeDontCount(t *testing.T) {
 	f.wantSnapshotted(f.repo)
 }
 
+// A command is marked as skipped only if every worktree it went unrecorded in
+// was skipped, not when another ran out of time or failed.
+func TestOnlySkipped(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	dir := filepath.Join(t.TempDir(), "linked")
+	f.git(f.repo.Root, "worktree", "add", "-q", "-b", "linked", dir)
+	linked, err := gitrepo.Find(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.stall(linked, slowStrikes)
+	if _, err := f.store.Before(context.Background(), []gitrepo.Repo{f.repo, linked}); !OnlySkipped(err) {
+		t.Errorf("Before = %v, want only skipped", err)
+	}
+	if _, err := f.store.Before(outOfTime(), []gitrepo.Repo{f.repo, linked}); OnlySkipped(err) || !errors.Is(err, ErrBudget) {
+		t.Errorf("Before = %v, want one out of time", err)
+	}
+	for _, err := range []error{nil, ErrBudget, errStalled, errors.New("failed"), errors.Join(errSkipped, errors.New("failed"))} {
+		if OnlySkipped(err) {
+			t.Errorf("OnlySkipped(%v) = true", err)
+		}
+	}
+}
+
 // ageSlow moves the worktree's latest strike back by d.
 func (f *fixture) ageSlow(d time.Duration) {
 	f.t.Helper()
