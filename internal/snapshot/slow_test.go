@@ -316,6 +316,31 @@ func TestOnlySkipped(t *testing.T) {
 	}
 }
 
+// After still runs during a skip, for commands snapshotted before it: one
+// that gets nowhere then leaves the skip as it is, and only one tried after
+// the skip ended makes the next longer. One that gets somewhere ends it.
+func TestStallsDuringASkipDontLengthenIt(t *testing.T) {
+	f := newFixture(t)
+	f.commit(map[string]string{"a.go": "package a\n"})
+	pre := Pending{f.repo.Root: f.take()}
+	f.stall(f.repo, slowStrikes)
+	before, _ := f.store.readSlow(f.repo.Root)
+	for range 2 {
+		if _, err := f.store.After(outOfTime(), pre); !errors.Is(err, ErrBudget) {
+			t.Fatalf("After = %v, want ErrBudget", err)
+		}
+	}
+	if sl, _ := f.store.readSlow(f.repo.Root); sl != before {
+		t.Fatalf("slow = %+v, want %+v, as before the stalls", sl, before)
+	}
+	f.wantSkipped(f.repo)
+
+	if _, err := f.store.After(context.Background(), pre); err != nil {
+		t.Fatal(err)
+	}
+	f.wantSnapshotted(f.repo)
+}
+
 // ageSlow moves the worktree's latest strike, and its file's mtime, back by d.
 func (f *fixture) ageSlow(d time.Duration) {
 	f.t.Helper()

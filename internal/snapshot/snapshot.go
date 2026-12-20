@@ -649,11 +649,13 @@ func (s Store) slowPath(root string) string {
 // then, and whether it had the full Budget (see fullBudget). One that got
 // nowhere without the full Budget doesn't count. Nor does one that started
 // before the last was counted: it ran alongside it (parallel tool calls),
-// slowed down by the same moment. One that got nowhere with another index
-// than the last, or not in a row with it (see inARow), starts the count again.
-// One that got somewhere ends the count, whatever time it had: its git status
-// finished, and in Take it read a file too. Other errors (git status failed,
-// or didn't run) leave it.
+// slowed down by the same moment. Nor does one during a skip (After, of a
+// command snapshotted before it): only one tried after a skip ended makes the
+// next longer. One that got nowhere with another index than the last, or not
+// in a row with it (see inARow), starts the count again. One that got
+// somewhere ends the count, whatever time it had: its git status finished,
+// and in Take it read a file too. Other errors (git status failed, or didn't
+// run) leave it.
 func (s Store) countSlow(root string, index stamp, start time.Time, full bool, err error) {
 	switch {
 	case errors.Is(err, errStalled):
@@ -662,7 +664,7 @@ func (s Store) countSlow(root string, index stamp, start time.Time, full bool, e
 		}
 		sl := slow{At: time.Now(), Index: index, Strikes: 1}
 		if prev, ok := s.readSlow(root); ok && prev.Index == index && inARow(prev, sl.At) {
-			if prev.At.After(start) {
+			if prev.At.After(start) || sl.At.Sub(prev.At) < skipFor(prev.Strikes) {
 				return
 			}
 			sl.Strikes = prev.Strikes + 1
