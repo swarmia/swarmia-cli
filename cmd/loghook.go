@@ -342,8 +342,8 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 		repos := scope(ev.Tool.Command, ev.Cwd, store.WorkingSet(ev.SessionID))
 		pre, err := store.Before(ctx, repos)
 		if len(pre) > 0 {
-			if serr := store.Save(ev.Tool.UseID, pre); err == nil {
-				err = serr
+			if serr := store.Save(ev.Tool.UseID, pre); serr != nil {
+				err, pre = serr, nil // nothing kept for the command's end, in any worktree
 			}
 		}
 		rec.Snapshot, rec.Snapshotted = snapshotMarker(err), slices.Sorted(maps.Keys(pre))

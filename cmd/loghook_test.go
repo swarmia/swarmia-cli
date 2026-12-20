@@ -542,6 +542,48 @@ func TestShellCommandSkipsSlowWorktree(t *testing.T) {
 	}
 }
 
+// If saving the snapshots fails, the command goes unrecorded in every worktree:
+// its start says it failed, not that one was skipped, and lists none as
+// snapshotted.
+func TestShellCommandSaveFailing(t *testing.T) {
+	parent := tempDir(t)
+	app, lib := newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "lib"))
+	projectIn(t, app)
+	state, err := repoStateDir(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowLib, err := gitrepo.Find(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	store := snapshot.Store{Dir: filepath.Join(state, snapshotsDir)}
+	for range 2 {
+		if _, err := store.Before(done, []gitrepo.Repo{slowLib}); !errors.Is(err, snapshot.ErrBudget) {
+			t.Fatalf("Before = %v, want ErrBudget", err)
+		}
+	}
+	writeFile(t, filepath.Join(state, snapshotsDir, "pending"), "") // where Save puts its directory
+
+	rec := shellCommand(t, app, "make -C ../lib", func() { writeFile(t, filepath.Join(app, "a.go"), "package app\n") })
+	if len(changed(rec)) != 0 {
+		t.Errorf("changes = %q, want none", changed(rec))
+	}
+	path, err := eventsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pre := recs[len(recs)-2]; pre.Snapshot != events.SnapshotFailed || len(pre.Snapshotted) != 0 {
+		t.Errorf("PreToolUse: snapshot = %q, snapshotted = %q; want %q and none", pre.Snapshot, pre.Snapshotted, events.SnapshotFailed)
+	}
+}
+
 // Finding which worktrees a command may write in comes out of the snapshot's
 // time, so the agent waits no longer. A slow lookup (many paths on a slow
 // mount, say) leaves the command unrecorded, but doesn't count against the
