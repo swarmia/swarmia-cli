@@ -423,7 +423,7 @@ func Build(recs []events.Record, opts Options) ([]*Session, error) {
 	sessions := map[string]*Session{}
 	Fold(sessions, recs, opts.FallbackRoot)
 	list := sortedSessions(sessions)
-	UpdateUsage(list)
+	UpdateUsage(list, time.Now())
 	if err := Attribute(list, opts, time.Now()); err != nil {
 		return nil, err
 	}
@@ -986,7 +986,7 @@ func repoKeyOf(root string) string {
 // replies of turns whose Stop didn't carry them (Copilot's). It is cheap for
 // transcripts that haven't grown (a stat per file). Errors only mean the
 // counts lag; they are retried on the next run.
-func UpdateUsage(sessions []*Session) {
+func UpdateUsage(sessions []*Session, now time.Time) {
 	for _, s := range sessions {
 		if s.TranscriptPath == "" {
 			continue
@@ -1016,7 +1016,53 @@ func UpdateUsage(sessions []*Session) {
 				t.ReplyKey = ""
 			}
 		}
+		// A reply read before its Stop was folded is taken by the next run.
+		s.Usage.DropReplies(now.Add(-replyRetention))
 	}
+}
+
+// replyRetention is how long a reply no turn has taken is kept.
+const replyRetention = time.Hour
+
+// Copilot writes a turn's end to its events a few hundred milliseconds after
+// its Stop hook runs, and a headless session only when it shuts down, after
+// its SessionEnd hook: the run that hook starts can read the events first. So
+// a run waits up to replyWait, reading again every replyPoll, for the replies
+// of turns that ended within replyRecent.
+var (
+	replyWait   = 3 * time.Second
+	replyPoll   = 250 * time.Millisecond
+	replyRecent = 10 * time.Second
+)
+
+// awaitReplies reads usage again until no turn that ended lately waits for its
+// reply, or replyWait runs out.
+func awaitReplies(sessions []*Session, now time.Time) {
+	deadline := time.Now().Add(replyWait)
+	for {
+		var waiting []*Session
+		for _, s := range sessions {
+			if s.awaitsReply(now) {
+				waiting = append(waiting, s)
+			}
+		}
+		if len(waiting) == 0 || !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(replyPoll)
+		UpdateUsage(waiting, now)
+	}
+}
+
+// awaitsReply reports whether one of the session's turns ended lately and
+// its reply isn't in the transcript yet.
+func (s *Session) awaitsReply(now time.Time) bool {
+	for _, t := range s.Turns {
+		if t.ReplyKey != "" && now.Sub(usage.ReplyKeyTime(t.ReplyKey)) < replyRecent {
+			return true
+		}
+	}
+	return false
 }
 
 // ownCommits keeps the commits that are the user's: authored with their

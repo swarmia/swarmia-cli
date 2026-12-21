@@ -102,24 +102,29 @@ func TestCopilotReplies(t *testing.T) {
 	}
 }
 
-// Replies no turn takes, such as ones whose Stop wasn't logged, are dropped,
-// oldest first.
-func TestCopilotRepliesBounded(t *testing.T) {
+// However many turns end between two reads, every reply is kept for its turn;
+// only ones no turn took are dropped, once they're old.
+func TestCopilotRepliesKeptUntilDropped(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.jsonl")
+	start := time.Date(2026, 11, 15, 19, 0, 0, 0, time.UTC)
 	var lines []string
-	for i := range maxCopilotReplies + 3 {
+	for i := range 100 {
 		lines = append(lines, fmt.Sprintf(`{"type":"assistant.message","data":{"content":"reply %d"}}`, i),
-			fmt.Sprintf(`{"type":"hook.start","data":{"hookType":"agentStop","input":{"timestamp":%d}}}`, 1000+i))
+			fmt.Sprintf(`{"type":"hook.start","data":{"hookType":"agentStop","input":{"timestamp":%d}}}`, start.Add(time.Duration(i)*time.Minute).UnixMilli()))
 	}
 	write(t, path, lines...)
 	var tr Tracker
 	if err := tr.Update(CopilotEvents, path, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := tr.TakeReply(replyKey(1002)); ok {
-		t.Error("kept an old reply past the bound")
+	if reply, ok := tr.TakeReply(ReplyKey(start)); !ok || reply != "reply 0" {
+		t.Errorf("first of 100 turns = %q, %v", reply, ok)
 	}
-	if reply, ok := tr.TakeReply(replyKey(1003)); !ok || reply != "reply 3" {
-		t.Errorf("oldest kept = %q, %v", reply, ok)
+	tr.DropReplies(start.Add(50 * time.Minute))
+	if _, ok := tr.TakeReply(ReplyKey(start.Add(49 * time.Minute))); ok {
+		t.Error("kept an old reply no turn took")
+	}
+	if reply, ok := tr.TakeReply(ReplyKey(start.Add(50 * time.Minute))); !ok || reply != "reply 50" {
+		t.Errorf("dropped a recent reply: %q, %v", reply, ok)
 	}
 }

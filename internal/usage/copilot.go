@@ -2,10 +2,7 @@ package usage
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,10 +62,6 @@ var (
 	copilotTurnStopMarker = []byte(`"agentStop"`)
 )
 
-// maxCopilotReplies bounds the replies kept for turns that haven't taken them,
-// such as ones whose Stop wasn't logged.
-const maxCopilotReplies = 32
-
 // copilotState is the main agent's reply so far in the current turn, and the
 // replies of ended turns that their session's turns haven't taken yet, by
 // ReplyKey; "" for a turn that ended without one.
@@ -113,9 +106,6 @@ func (st *fileState) copilotTurnLine(line []byte) {
 		}
 		st.Replies[replyKey(l.Data.Input.Timestamp)] = st.Reply
 		st.Reply = "" // a stop hook can make the agent go on, into a new reply
-		for len(st.Replies) > maxCopilotReplies {
-			delete(st.Replies, slices.MinFunc(slices.Collect(maps.Keys(st.Replies)), compareReplyKeys))
-		}
 	}
 }
 
@@ -125,8 +115,12 @@ func ReplyKey(stopped time.Time) string { return replyKey(stopped.UnixMilli()) }
 
 func replyKey(ms int64) string { return strconv.FormatInt(ms, 10) }
 
-func compareReplyKeys(a, b string) int {
-	x, _ := strconv.ParseInt(a, 10, 64)
-	y, _ := strconv.ParseInt(b, 10, 64)
-	return cmp.Compare(x, y)
+// ReplyKeyTime is when the turn that key identifies ended; zero if key isn't
+// one.
+func ReplyKeyTime(key string) time.Time {
+	ms, err := strconv.ParseInt(key, 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
 }

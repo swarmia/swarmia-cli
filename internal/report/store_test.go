@@ -1347,3 +1347,42 @@ func TestListLeavesUndecodableNewerFormats(t *testing.T) {
 		t.Errorf("files = %v, want sess-1.json alone", left)
 	}
 }
+
+// A run that reads Copilot's events before they have the turn's end, as the
+// one its SessionEnd hook starts can, waits a little for it.
+func TestProcessAwaitsCopilotReply(t *testing.T) {
+	replyPoll = 10 * time.Millisecond
+	t.Cleanup(func() { replyPoll = 250 * time.Millisecond })
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	transcript := filepath.Join(t.TempDir(), "events.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"type":"user.message","data":{"content":"fix it"}}`+"\n"+
+		`{"type":"assistant.message","data":{"content":"Fixed."}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stopped := t0.Add(time.Minute)
+	record := func(at time.Time, payload string) events.Record {
+		return events.Record{LoggedAt: at.Format(time.RFC3339), Agent: "copilot", Event: json.RawMessage(payload)}
+	}
+	writeLog(t, logPath, []events.Record{
+		record(t0, `{"hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"`+t0.Format(time.RFC3339Nano)+`","prompt":"fix it"}`),
+		record(stopped, `{"hook_event_name":"Stop","session_id":"s","timestamp":"`+stopped.Format(time.RFC3339Nano)+`","transcript_path":"`+transcript+`"}`),
+		record(stopped, `{"hook_event_name":"SessionEnd","session_id":"s","timestamp":"`+stopped.Format(time.RFC3339Nano)+`"}`),
+	})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			return
+		}
+		fmt.Fprintf(f, `{"type":"hook.start","data":{"hookType":"agentStop","input":{"sessionId":"s","timestamp":%d}}}`+"\n", stopped.UnixMilli())
+		f.Close()
+	}()
+	res, err := Process(ProcessOptions{StateDir: state, LogPath: logPath, Now: stopped.Add(time.Second)})
+	if err != nil || len(res.Sessions) != 1 || len(res.Sessions[0].Turns) != 1 {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+	if turn := res.Sessions[0].Turns[0]; turn.Response != "Fixed." || turn.ReplyKey != "" {
+		t.Errorf("turn = %+v", turn)
+	}
+}

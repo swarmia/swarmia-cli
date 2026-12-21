@@ -313,7 +313,8 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 
 	sessions = sortedSessions(byID)
 	sessions, res.Pruned = st.Prune(sessions, opts.Now)
-	UpdateUsage(sessions)
+	UpdateUsage(sessions, opts.Now)
+	awaitReplies(sessions, opts.Now)
 	if err := Attribute(sessions, opts.Options, opts.Now); err != nil {
 		return res, err
 	}

@@ -213,7 +213,6 @@ func (t *Tracker) Totals() []Totals {
 	return out
 }
 
-// Skills returns the skills the developer invoked, in order.
 // TakeReply returns the reply of the Copilot turn that ended at key (see
 // ReplyKey), "" if it ended without one, and forgets it. ok is false if the
 // turn's end isn't in its events yet.
@@ -230,6 +229,22 @@ func (t *Tracker) TakeReply(key string) (reply string, ok bool) {
 	return "", false
 }
 
+// DropReplies forgets the replies of turns that ended before the given time
+// and that no turn took: ones whose Stop wasn't logged.
+func (t *Tracker) DropReplies(before time.Time) {
+	for _, st := range t.Files {
+		if st == nil {
+			continue
+		}
+		for key := range st.Replies {
+			if ReplyKeyTime(key).Before(before) {
+				delete(st.Replies, key)
+			}
+		}
+	}
+}
+
+// Skills returns the skills the developer invoked, in order.
 func (t *Tracker) Skills() []Skill {
 	var out []Skill
 	for _, st := range t.Files {
