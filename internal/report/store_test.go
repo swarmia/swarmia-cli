@@ -135,7 +135,7 @@ func TestProcessWritesOnlyChangedSessions(t *testing.T) {
 	checkUnchanged()
 
 	opts.AfterAttribute = func(sessions []*Session) error {
-		sessions[0].Delivery = &Delivery{Hash: "accepted", SentAt: t0}
+		sessions[0].Delivery = &Delivery{Hash: "rejected", SentAt: t0, Rejected: "no", CLIVersions: []string{"1.0.0", "1.1.0"}}
 		return nil
 	}
 	process()
@@ -144,8 +144,9 @@ func TestProcessWritesOnlyChangedSessions(t *testing.T) {
 	if err != nil || len(sessions) != 1 {
 		t.Fatalf("stored sessions: %v, %v", sessions, err)
 	}
-	if got := sessions[0].Delivery; got == nil || got.Hash != "accepted" {
-		t.Errorf("stored delivery = %+v, want accepted", got)
+	if got := sessions[0].Delivery; got == nil || got.Hash != "rejected" || got.Rejected != "no" ||
+		!slices.Equal(got.CLIVersions, []string{"1.0.0", "1.1.0"}) {
+		t.Errorf("stored delivery = %+v, want it as saved", got)
 	}
 }
 

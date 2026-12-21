@@ -7,7 +7,9 @@
 // Each session is sent as its complete current payload; the server keeps the
 // latest version per session. A session is sent again only when its payload
 // changes (more activity, a commit pushed), at most every MinResendInterval
-// unless it has just ended, or when `send --all` asks for every session.
+// unless it has just ended, or when `send --all` asks for every session. A
+// new CLI version alone doesn't count as a change, except for a session the
+// server rejected: each version tries that once.
 // Failures back off; nothing is lost, since the sessions stay in the local
 // store until retention.
 //
@@ -257,7 +259,7 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 				out.Unanswered++
 				continue
 			}
-			d := &report.Delivery{Hash: p.hash, SentAt: opts.Now}
+			d := &report.Delivery{Hash: p.hash, SentAt: opts.Now, CLIVersions: []string{opts.CLIVersion}}
 			if r.Status == "accepted" {
 				out.Accepted++
 			} else {
@@ -266,6 +268,11 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 					d.Rejected = r.Status
 				}
 				out.Rejected++
+				if old := p.session.Delivery; old != nil && old.Hash == p.hash && old.Rejected != "" {
+					d.CLIVersions = append(slices.DeleteFunc(slices.Clone(old.CLIVersions), func(v string) bool {
+						return v == opts.CLIVersion
+					}), opts.CLIVersion)
+				}
 			}
 			p.session.Delivery = d
 		}
@@ -295,9 +302,9 @@ func (p pending) sentAt() time.Time {
 	return p.session.Delivery.SentAt
 }
 
-// dueSessions picks the sessions to send: new ones, and changed ones that have
-// ended or weren't sent within MinResendInterval (any changed one when forced,
-// every one with All).
+// dueSessions picks the sessions to send: new ones, rejected ones this CLI
+// version hasn't tried, and changed ones that have ended or weren't sent within
+// MinResendInterval (any changed one when forced, every one with All).
 func dueSessions(sessions []*report.Session, opts Options) ([]pending, error) {
 	var due []pending
 	for _, s := range sessions {
@@ -305,12 +312,12 @@ func dueSessions(sessions []*report.Session, opts Options) ([]pending, error) {
 			continue
 		}
 		var p payload.Payload
-		var data []byte
+		var content []byte
 		var ok bool
 		var err error
 		if !s.Try(report.FailedPayload, func() {
 			if p, ok = buildPayload(s, opts.Context); ok {
-				data, err = json.Marshal(p)
+				content, err = contentJSON(p)
 			}
 		}) {
 			continue
@@ -321,16 +328,16 @@ func dueSessions(sessions []*report.Session, opts Options) ([]pending, error) {
 		if err != nil {
 			return nil, err
 		}
-		hash := hashOf(data)
+		hash := hashOf(content)
 		if s.Delivery != nil && !opts.All {
-			if s.Delivery.Hash == hash {
+			if s.Delivery.Hash == hash && (s.Delivery.Rejected == "" || slices.Contains(s.Delivery.CLIVersions, opts.CLIVersion)) {
 				continue // unchanged since last delivered
 			}
 			if !opts.Force && !s.Ended && opts.Now.Sub(s.Delivery.SentAt) < MinResendInterval {
 				continue // changed, but sent recently and still going
 			}
 		}
-		due = append(due, pending{s, p, hash, len(data)})
+		due = append(due, pending{s, p, hash, len(content) + len(p.CLIVersion)})
 	}
 	return due, nil
 }
@@ -488,6 +495,13 @@ func saveState(dir string, st state) {
 	if os.WriteFile(tmp, data, 0o600) == nil {
 		os.Rename(tmp, path)
 	}
+}
+
+// contentJSON is p as JSON without the CLI version, so that an upgrade alone
+// doesn't change a session's hash and resend it.
+func contentJSON(p payload.Payload) ([]byte, error) {
+	p.CLIVersion = ""
+	return json.Marshal(p)
 }
 
 func hashOf(data []byte) string {
