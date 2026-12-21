@@ -10,11 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"github.com/swarmia/swarmia-cli/internal/attribution"
 	"github.com/swarmia/swarmia-cli/internal/codex"
+	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 	"github.com/swarmia/swarmia-cli/internal/usage"
 )
 
@@ -38,6 +40,9 @@ type Agent struct {
 	// directory without saying where the project is: their project is the
 	// enclosing repository.
 	hooksAtRepoRoot bool
+	// localAtRepoRoot is set for agents that keep the local-scope file at the
+	// repository root (see LocalHooksDir), and still read one in the session's directory.
+	localAtRepoRoot bool
 	// reportsFailures is set for agents that send failed tool calls as
 	// PostToolUseFailure, so a PostToolUse is a success. Other agents send both
 	// as PostToolUse.
@@ -58,6 +63,7 @@ var ClaudeCode = &Agent{
 	ConfigDir:       ".claude",
 	hooksFiles:      map[Scope]string{ScopeProject: "settings.json", ScopeLocal: "settings.local.json", ScopeUser: "settings.json"},
 	userDir:         claudeConfigDir,
+	localAtRepoRoot: true,
 	Transcript:      usage.ClaudeTranscript,
 	reportsFailures: true,
 	injectedPrompt:  claudeInjectedPrompt,
@@ -333,9 +339,17 @@ func (e *NoScopeError) Error() string {
 	return fmt.Sprintf("no %s scope (%s has no %s hooks file)", e.Scope, e.Agent.Title, kind)
 }
 
-// HooksFile is the file that configures the agent's hooks in a scope, for the
-// project in dir. It fails for a scope the agent doesn't have.
+// HooksFile is the file that configures the agent's hooks in a scope, for
+// sessions started in dir. It fails for a scope the agent doesn't have.
 func (a *Agent) HooksFile(dir string, scope Scope) (string, error) {
+	if scope == ScopeLocal && a.localAtRepoRoot {
+		repo, _ := gitrepo.Find(dir)
+		dir = LocalHooksDir(dir, repo)
+	}
+	return a.hooksFileIn(dir, scope)
+}
+
+func (a *Agent) hooksFileIn(dir string, scope Scope) (string, error) {
 	name, ok := a.hooksFiles[scope]
 	if !ok {
 		return "", &NoScopeError{a, scope}
@@ -353,20 +367,69 @@ func (a *Agent) HooksFile(dir string, scope Scope) (string, error) {
 // ProjectHooksFiles are the files where the project a hook runs in may
 // configure the agent's hooks: its project and local scope. projectDir is the
 // directory the agent passes to hooks (Claude Code's project directory), else
-// where the hook runs; repoRoot is the enclosing repository's root, if any.
-func (a *Agent) ProjectHooksFiles(projectDir, repoRoot string) []string {
+// where the hook runs; repo is the enclosing repository, if any.
+func (a *Agent) ProjectHooksFiles(projectDir string, repo gitrepo.Repo) []string {
 	dir := projectDir
 	if a.hooksAtRepoRoot {
-		if repoRoot == "" {
+		if repo.Root == "" {
 			return nil
 		}
-		dir = repoRoot
+		dir = repo.Root
 	}
 	var files []string
-	for _, scope := range []Scope{ScopeProject, ScopeLocal} {
-		if path, err := a.HooksFile(dir, scope); err == nil {
-			files = append(files, path)
+	if path, err := a.hooksFileIn(dir, ScopeProject); err == nil {
+		files = append(files, path)
+	}
+	return append(files, a.localHooksFiles(dir, repo)...)
+}
+
+// LocalHooksFiles are the local-scope files the agent reads for sessions
+// started in dir, the one HooksFile names first.
+func (a *Agent) LocalHooksFiles(dir string) []string {
+	repo, _ := gitrepo.Find(dir)
+	return a.localHooksFiles(dir, repo)
+}
+
+func (a *Agent) localHooksFiles(dir string, repo gitrepo.Repo) []string {
+	inDir, err := a.hooksFileIn(dir, ScopeLocal)
+	if err != nil {
+		return nil
+	}
+	if !a.localAtRepoRoot {
+		return []string{inDir}
+	}
+	root := LocalHooksDir(dir, repo)
+	if root == dir || root == canonicalDir(dir) {
+		return []string{inDir}
+	}
+	atRoot, _ := a.hooksFileIn(root, ScopeLocal)
+	return []string{atRoot, inDir}
+}
+
+// LocalHooksDir is where Claude Code v2.1.211+ keeps .claude/settings.local.json for sessions started
+// in dir: repo's root, the main checkout's in a worktree, or dir in the exceptions its docs list.
+func LocalHooksDir(dir string, repo gitrepo.Repo) string {
+	if runtime.GOOS == "windows" || repo.Root == "" {
+		return dir
+	}
+	root := repo.Root
+	if repo.CommonDir != repo.GitDir && filepath.Base(repo.CommonDir) == ".git" {
+		root = filepath.Dir(repo.CommonDir)
+	}
+	if home, err := os.UserHomeDir(); err == nil && canonicalDir(home) == root {
+		return dir
+	}
+	for _, p := range []string{root, filepath.Join(root, ".git"), filepath.Join(root, ".claude")} {
+		if !ownedByUser(p) {
+			return dir
 		}
 	}
-	return files
+	return root
+}
+
+func canonicalDir(dir string) string {
+	if c, err := gitrepo.Canonical(dir); err == nil {
+		return c
+	}
+	return filepath.Clean(dir)
 }

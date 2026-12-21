@@ -225,8 +225,10 @@ Things to know:
   the repository's npm devDependency (`pnpm exec swarmia-cli install --scope
   local`) or launcher (`.swarmia/swarmia-cli install --scope local`), at that
   launcher, so upgrading doesn't break them.
-- **`local`** settings live in one checkout: new git worktrees don't get them,
-  so run `install --scope local --dir <worktree>` there too.
+- **`local`** hooks go where Claude Code (v2.1.211 and later) keeps its local
+  settings: at the repository root, and in a git worktree at the main
+  checkout's root, so one install covers every worktree and subdirectory.
+  Older Claude Code versions read the file only in the directory they start in.
 - **`user`** scope captures every repository you open a coding agent in,
   personal projects included. That stays local unless a token applies there —
   but a token in your *user* config applies everywhere, and Swarmia only drops

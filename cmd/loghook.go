@@ -112,7 +112,7 @@ func runLogHook(stdin io.Reader) error {
 	}
 	dir := projectDir()
 	repo, repoErr := gitrepo.Find(dir)
-	if logSkipIfProjectHooks && projectHasLogHook(ag, dir, repo.Root) {
+	if logSkipIfProjectHooks && projectHasLogHook(ag, dir, repo) {
 		return nil // the project's own hook logs this event
 	}
 	payload, err := io.ReadAll(stdin)
@@ -221,12 +221,12 @@ func appendLine(path string, line []byte) error {
 // projectHasLogHook reports whether the project's own hooks for the agent
 // already run swarmia-cli log-hook, without our user-scope flag. A hook that
 // runs swarmia-cli from $PATH counts only if it's there.
-func projectHasLogHook(ag *agent.Agent, projectDir, repoRoot string) bool {
+func projectHasLogHook(ag *agent.Agent, projectDir string, repo gitrepo.Repo) bool {
 	onPath := sync.OnceValue(func() bool {
 		_, err := exec.LookPath(binaryName)
 		return err == nil || errors.Is(err, exec.ErrDot)
 	})
-	for _, path := range ag.ProjectHooksFiles(projectDir, repoRoot) {
+	for _, path := range ag.ProjectHooksFiles(projectDir, repo) {
 		for _, cmd := range logHookCommands(path) {
 			if !runsFromPath(cmd) || onPath() {
 				return true
