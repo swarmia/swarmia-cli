@@ -286,6 +286,51 @@ func TestLogHookSkipIfProjectHooks(t *testing.T) {
 	}
 }
 
+// Claude Code reads the local settings at the repository root for a session
+// started below it, and at the main checkout's root in a worktree, so a user-scope
+// hook stands down for hooks there.
+func TestLogHookSkipIfRootLocalHooks(t *testing.T) {
+	logSkipIfProjectHooks = true
+	t.Cleanup(func() { logSkipIfProjectHooks = false })
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+
+	repo := initRepo(t)
+	writeLocalSettings(t, repo, map[string]any{"hooks": map[string]any{
+		"Stop": []any{grp("", "/opt/bin/swarmia-cli log-hook")},
+	}})
+	wt := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+"-wt")
+	git(t, repo, "worktree", "add", "-q", wt, "-b", "feature")
+	t.Cleanup(func() { os.RemoveAll(wt) })
+	for _, dir := range []string{filepath.Join(repo, "pkg"), wt, filepath.Join(wt, "pkg")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CLAUDE_PROJECT_DIR", dir)
+		if err := runLogHook(strings.NewReader(`{"hook_event_name":"Stop"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("%s: logged although the root's local settings run log-hook", dir)
+		}
+	}
+}
+
+// writeLocalSettings writes doc as the .claude/settings.local.json in dir.
+func writeLocalSettings(t *testing.T, dir string, doc map[string]any) {
+	t.Helper()
+	data, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".claude", "settings.local.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A Codex user-scope hook stands down when the enclosing repository's
 // .codex/hooks.json runs log-hook, wherever below the root the session runs.
 func TestLogHookSkipIfCodexProjectHooks(t *testing.T) {

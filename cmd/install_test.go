@@ -589,6 +589,36 @@ func TestInstallLocalScope(t *testing.T) {
 	}
 }
 
+// In a git repository, local scope writes the settings.local.json that Claude
+// Code reads at the repository root, the main checkout's in a worktree, and
+// warns about hooks left in the start directory's.
+func TestInstallLocalScopeAtRepoRoot(t *testing.T) {
+	repo := initRepo(t)
+	wt := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+"-wt")
+	git(t, repo, "worktree", "add", "-q", wt, "-b", "feature")
+	t.Cleanup(func() { os.RemoveAll(wt) })
+	sub := filepath.Join(wt, "pkg")
+	writeSettings(t, sub, map[string]any{})
+	writeLocalSettings(t, sub, map[string]any{"hooks": map[string]any{
+		"Stop": []any{grp("", "/old/swarmia-cli log-hook")},
+	}})
+
+	var out bytes.Buffer
+	if err := runInstall(&out, sub, installOpts{binaryRef: "/opt/bin/swarmia-cli", scope: agent.ScopeLocal}); err != nil {
+		t.Fatal(err)
+	}
+	local, err := readJSONObject(filepath.Join(repo, ".claude", "settings.local.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := commandsFor(t, local, "PreToolUse"); !reflect.DeepEqual(got, []string{"/opt/bin/swarmia-cli log-hook"}) {
+		t.Errorf("root's local PreToolUse = %v", got)
+	}
+	if !strings.Contains(out.String(), "Warning: .claude/settings.local.json already runs swarmia-cli log-hook") {
+		t.Errorf("no warning about the start directory's local hooks:\n%s", out.String())
+	}
+}
+
 // User scope writes Claude Code's user settings, works in a repo without a
 // .claude directory, and marks its hooks to stand down in projects that have
 // their own.

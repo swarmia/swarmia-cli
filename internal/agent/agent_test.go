@@ -2,8 +2,12 @@ package agent
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 )
 
 func TestLookup(t *testing.T) {
@@ -104,19 +108,122 @@ func TestParse(t *testing.T) {
 
 func ptr(n int) *int { return &n }
 
-// Claude Code's project is the directory it passes; Codex's is the enclosing
-// repository, wherever in it the session runs.
+// Claude Code's project is the directory it passes, with its local file at
+// the repository root too; Codex's is the enclosing repository, wherever in it
+// the session runs.
 func TestProjectHooksFiles(t *testing.T) {
-	want := []string{"/r/pkg/.claude/settings.json", "/r/pkg/.claude/settings.local.json"}
-	if got := ClaudeCode.ProjectHooksFiles("/r/pkg", "/r"); !reflect.DeepEqual(got, want) {
-		t.Errorf("Claude Code: %q", got)
+	root := fakeRepo(t)
+	sub := mkdir(t, root, "pkg")
+	repo, err := gitrepo.Find(sub)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := Codex.ProjectHooksFiles("/r/pkg", "/r"); !reflect.DeepEqual(got, []string{"/r/.codex/hooks.json"}) {
+	want := []string{
+		filepath.Join(sub, ".claude", "settings.json"),
+		filepath.Join(root, ".claude", "settings.local.json"),
+		filepath.Join(sub, ".claude", "settings.local.json"),
+	}
+	if got := ClaudeCode.ProjectHooksFiles(sub, repo); !reflect.DeepEqual(got, want) {
+		t.Errorf("Claude Code, in a subdirectory: %q", got)
+	}
+	want = []string{filepath.Join(root, ".claude", "settings.json"), filepath.Join(root, ".claude", "settings.local.json")}
+	if got := ClaudeCode.ProjectHooksFiles(root, repo); !reflect.DeepEqual(got, want) {
+		t.Errorf("Claude Code, at the root: %q", got)
+	}
+	if got := Codex.ProjectHooksFiles(sub, repo); !reflect.DeepEqual(got, []string{filepath.Join(root, ".codex", "hooks.json")}) {
 		t.Errorf("Codex: %q", got)
 	}
-	if got := Codex.ProjectHooksFiles("/r/pkg", ""); got != nil {
+	if got := Codex.ProjectHooksFiles("/r/pkg", gitrepo.Repo{}); got != nil {
 		t.Errorf("Codex outside a repository: %q", got)
 	}
+}
+
+// Claude Code keeps the local file at the repository root, and in a linked
+// worktree at the main checkout's root, except outside a repository and when
+// that root is the home directory.
+func TestLocalHooksDir(t *testing.T) {
+	main := fakeRepo(t)
+	sub := mkdir(t, main, "pkg")
+	wt := fakeWorktree(t, main, "wt")
+	wtSub := mkdir(t, wt, "pkg")
+	plain := canonical(t, t.TempDir())
+	for _, dir := range []string{main, sub, wt, wtSub} {
+		repo, err := gitrepo.Find(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := LocalHooksDir(dir, repo); got != main {
+			t.Errorf("%s: %s, want %s", dir, got, main)
+		}
+	}
+	if got := LocalHooksDir(plain, gitrepo.Repo{}); got != plain {
+		t.Errorf("outside a repository: %s", got)
+	}
+	if got, want := ClaudeCode.LocalHooksFiles(wtSub), []string{
+		filepath.Join(main, ".claude", "settings.local.json"),
+		filepath.Join(wtSub, ".claude", "settings.local.json"),
+	}; !reflect.DeepEqual(got, want) {
+		t.Errorf("LocalHooksFiles in a worktree: %q", got)
+	}
+	if got, _ := ClaudeCode.HooksFile(wtSub, ScopeLocal); got != filepath.Join(main, ".claude", "settings.local.json") {
+		t.Errorf("HooksFile local in a worktree: %s", got)
+	}
+
+	t.Setenv("HOME", main)
+	repo, _ := gitrepo.Find(sub)
+	if got := LocalHooksDir(sub, repo); got != sub {
+		t.Errorf("repository at home: %s", got)
+	}
+}
+
+func TestOwnedByUser(t *testing.T) {
+	if !ownedByUser(t.TempDir()) || !ownedByUser(filepath.Join(t.TempDir(), "missing")) {
+		t.Error("own directory or missing entry not counted as the user's")
+	}
+	if os.Getuid() != 0 && ownedByUser("/") {
+		t.Error("/ counted as the user's")
+	}
+}
+
+// fakeRepo is a directory with an empty .git directory, which is all
+// gitrepo.Find looks for.
+func fakeRepo(t *testing.T) string {
+	t.Helper()
+	root := canonical(t, t.TempDir())
+	mkdir(t, root, ".git")
+	return root
+}
+
+// fakeWorktree is a linked worktree of main, laid out as git worktree add does.
+func fakeWorktree(t *testing.T, main, name string) string {
+	t.Helper()
+	gitDir := mkdir(t, main, ".git", "worktrees", name)
+	if err := os.WriteFile(filepath.Join(gitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wt := canonical(t, t.TempDir())
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return wt
+}
+
+func mkdir(t *testing.T, parts ...string) string {
+	t.Helper()
+	dir := filepath.Join(parts...)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func canonical(t *testing.T, dir string) string {
+	t.Helper()
+	c, err := gitrepo.Canonical(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 func TestHooksFile(t *testing.T) {

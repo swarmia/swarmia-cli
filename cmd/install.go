@@ -46,8 +46,10 @@ var installCmd = &cobra.Command{
 		"--scope picks the settings file:\n" +
 		"  project  .claude/settings.json, .codex/hooks.json — committed, so hooks for\n" +
 		"           everyone (default)\n" +
-		"  local    .claude/settings.local.json — just you, in this checkout (Claude Code\n" +
-		"           only: Codex has no personal per-project hooks file)\n" +
+		"  local    .claude/settings.local.json — just you, in this repository; at its\n" +
+		"           root, as Claude Code keeps it, and in a worktree at the main\n" +
+		"           checkout's (Claude Code only: Codex has no personal per-project\n" +
+		"           hooks file)\n" +
 		"  user     ~/.claude/settings.json, ~/.codex/hooks.json — just you, in every\n" +
 		"           project and worktree; stands down in projects that have their own\n" +
 		"           swarmia-cli hooks\n\n" +
@@ -260,13 +262,19 @@ func duplicateHooks(ag *agent.Agent, repoDir string, scope agent.Scope) []string
 	if scope == agent.ScopeUser {
 		return nil
 	}
+	target, _ := ag.HooksFile(repoDir, scope)
 	var out []string
 	for _, other := range agent.Scopes {
-		if other == scope {
-			continue
+		var paths []string
+		if other == agent.ScopeLocal {
+			paths = ag.LocalHooksFiles(repoDir)
+		} else if path, err := ag.HooksFile(repoDir, other); err == nil {
+			paths = []string{path}
 		}
-		if path, err := ag.HooksFile(repoDir, other); err == nil && hooksFileRunsLogHook(path) {
-			out = append(out, path)
+		for _, path := range paths {
+			if path != target && hooksFileRunsLogHook(path) {
+				out = append(out, path)
+			}
 		}
 	}
 	return out
