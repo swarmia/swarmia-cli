@@ -380,26 +380,23 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			}
 			continue
 		}
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		json.Unmarshal(rec.Event, &p)
-		leave := rec.Newer() || newer[p.SessionID]
-		if !leave && st.leftInPlace[safeFileName(p.SessionID)] {
+		id := agent.RecordSessionID(rec.Agent, rec.Event)
+		leave := rec.Newer() || newer[id]
+		if !leave && st.leftInPlace[safeFileName(id)] {
 			if at, err := time.Parse(time.RFC3339, rec.LoggedAt); err == nil && now.Sub(at) > Retention {
 				expired++
 				continue // its session would have been pruned by now
 			}
 			leave = true
 		}
-		all = append(all, logLine{line, p.SessionID, leave})
-		own[p.SessionID] = append(own[p.SessionID], line)
+		all = append(all, logLine{line, id, leave})
+		own[id] = append(own[id], line)
 		if leave {
 			continue
 		}
 		recs = append(recs, rec)
-		if p.SessionID != "" {
-			touched[p.SessionID] = true
+		if id != "" {
+			touched[id] = true
 		}
 	}
 	if len(recs) == 0 && expired == 0 {

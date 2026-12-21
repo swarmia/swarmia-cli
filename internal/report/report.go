@@ -476,14 +476,11 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					var p struct {
-						SessionID string `json:"session_id"`
+					id := agent.RecordSessionID(rec.Agent, rec.Event)
+					if !failed[id] {
+						errlog.Panic(FailedFold, id, r, debug.Stack())
 					}
-					_ = json.Unmarshal(rec.Event, &p)
-					if !failed[p.SessionID] {
-						errlog.Panic(FailedFold, p.SessionID, r, debug.Stack())
-					}
-					failed[p.SessionID] = true
+					failed[id] = true
 				}
 			}()
 			ag := agent.OfRecord(rec.Agent)
@@ -493,6 +490,9 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			ev, ok := ag.Parse(rec.Event)
 			if !ok || ev.SessionID == "" {
 				return
+			}
+			if ev.Response == "" {
+				ev.Response = rec.Response // read from the transcript (see agent.TurnResponse)
 			}
 			if ev.Name == "UserPromptSubmit" && agent.IsSuggestionPrompt(ag.Name, ev.TranscriptPath, ev.Prompt) {
 				return // raw log from an older hook
@@ -647,7 +647,7 @@ func (s *Session) countUnrecorded(id, marker string) {
 	switch marker {
 	case events.SnapshotSkipped:
 		skipped = true
-	case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
+	case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation, events.SnapshotBackground:
 	default:
 		return
 	}

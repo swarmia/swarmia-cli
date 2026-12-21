@@ -62,6 +62,10 @@ started, so the snapshot after it sees none of its changes. The next command's
 snapshot treats them as already there, so they're never credited. Typical
 case: a slow `pnpm add` that edits `package.json`.
 
+For Copilot, `report` counts these commands as unchecked. Polling a background
+shell for completion doesn't trigger another diff: it could credit intervening
+human edits to the agent.
+
 ### Commands over the time budget, or that fail closed, go unrecorded
 
 **Skews:** both counts down. **Visible:** `report` counts these commands per

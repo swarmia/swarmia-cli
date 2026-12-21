@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -96,7 +97,7 @@ func init() {
 	logHookCmd.Flags().StringVar(&logFile, "file", "", "path to the JSONL log file (overrides $SWARMIA_LOG_FILE and the default)")
 	logHookCmd.Flags().BoolVar(&logSkipIfProjectHooks, strings.TrimPrefix(skipIfProjectHooksFlag, "--"), false,
 		"do nothing if the project's own agent settings run swarmia-cli log-hook (set by user-scope installs)")
-	logHookCmd.Flags().StringVar(&logAgent, "agent", agent.ClaudeCode.Name, "the agent sending the payloads: claude-code or codex")
+	logHookCmd.Flags().StringVar(&logAgent, "agent", agent.ClaudeCode.Name, "the agent sending the payloads: claude-code, codex or copilot")
 	logHookCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		fmt.Fprintf(os.Stderr, "swarmia-cli log-hook: %v\n", err)
 		logHookFailure(func() { errlog.Error("log_hook_flags", "", err) })
@@ -112,9 +113,6 @@ func runLogHook(stdin io.Reader) error {
 	}
 	dir := projectDir()
 	repo, repoErr := gitrepo.Find(dir)
-	if logSkipIfProjectHooks && projectHasLogHook(ag, dir, repo.Root) {
-		return nil // the project's own hook logs this event
-	}
 	payload, err := io.ReadAll(stdin)
 	if err != nil {
 		return fmt.Errorf("reading stdin: %w", err)
@@ -123,6 +121,13 @@ func runLogHook(stdin io.Reader) error {
 	if len(payload) == 0 {
 		// Nothing to log; don't write a blank line.
 		return nil
+	}
+	if ag == agent.ClaudeCode && agent.IsCopilotPayload(payload) {
+		ag = agent.Copilot
+	}
+	ev, _ := ag.Parse(payload)
+	if logSkipIfProjectHooks && ag != agent.Copilot && projectHasLogHook(ag, dir, repo.Root, ev) {
+		return nil // the project's own hook logs this event
 	}
 
 	// Preserve the payload verbatim when it is valid JSON. If it isn't (defensive
@@ -139,13 +144,26 @@ func runLogHook(stdin io.Reader) error {
 		event = encoded
 	}
 
-	ev, _ := ag.Parse(payload)
 	if ev.Name == "UserPromptSubmit" && agent.IsSuggestionPrompt(ag.Name, ev.TranscriptPath, ev.Prompt) {
 		return nil
 	}
 	path, err := eventsPath(logFile)
 	if err != nil {
 		return fmt.Errorf("resolving log file: %w", err)
+	}
+	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), snapshotsDir)}
+	var receipt *os.File
+	var receiptErr error
+	if ag == agent.Copilot {
+		var release func()
+		var recorded bool
+		receipt, release, recorded, receiptErr = claimCopilotEvent(store.Dir, filepath.Base(path), payload)
+		if recorded {
+			return nil
+		}
+		if release != nil {
+			defer release()
+		}
 	}
 	rec := events.Record{
 		LoggedAt:     time.Now().UTC().Format(time.RFC3339),
@@ -159,12 +177,14 @@ func runLogHook(stdin io.Reader) error {
 			rec.Git = &events.Git{Root: repo.Root, Head: st.Head, Branch: st.Branch}
 		}
 	}
-	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), snapshotsDir)}
 	if ev.Cwd == "" {
 		ev.Cwd = dir // Claude Code's project directory, or where Codex runs hooks
 	}
 	touchWorkingSet(store, ev)
 	snapshotShellCommand(store, ev, &rec)
+	if ev.Name == "Stop" && ev.Response == "" {
+		rec.Response = ag.TurnResponse(ev.TranscriptPath)
+	}
 	rec.Format = events.FormatOf(rec)
 	line, err := json.Marshal(rec)
 	if err != nil {
@@ -172,13 +192,18 @@ func runLogHook(stdin io.Reader) error {
 	}
 	line = append(line, '\n')
 	err = appendLine(path, line)
+	if err == nil && receipt != nil {
+		if _, werr := receipt.WriteString("1"); werr != nil {
+			receiptErr = fmt.Errorf("marking Copilot event recorded: %w", werr)
+		}
+	}
 	// Even if that failed: on a full disk, the background run is what frees space.
 	if shouldProcess(ev, path) {
 		// Waiting at session end, so a periodic run already in progress can't
 		// leave the session's last events unsent.
 		startBackgroundProcess(path, ev.Name == "SessionEnd")
 	}
-	return err
+	return errors.Join(err, receiptErr)
 }
 
 // appendLine appends a single pre-serialized line under an exclusive file lock,
@@ -219,16 +244,21 @@ func appendLine(path string, line []byte) error {
 }
 
 // projectHasLogHook reports whether the project's own hooks for the agent
-// already run swarmia-cli log-hook, without our user-scope flag. A hook that
-// runs swarmia-cli from $PATH counts only if it's there.
-func projectHasLogHook(ag *agent.Agent, projectDir, repoRoot string) bool {
+// already run swarmia-cli log-hook for ev, without our user-scope flag. A hook
+// that runs swarmia-cli from $PATH counts only if it's there, and one that
+// runs it from the repository only if it's there.
+func projectHasLogHook(ag *agent.Agent, projectDir, repoRoot string, ev agent.Event) bool {
 	onPath := sync.OnceValue(func() bool {
 		_, err := exec.LookPath(binaryName)
 		return err == nil || errors.Is(err, exec.ErrDot)
 	})
 	for _, path := range ag.ProjectHooksFiles(projectDir, repoRoot) {
-		for _, cmd := range logHookCommands(path) {
-			if !runsFromPath(cmd) || onPath() {
+		for _, cmd := range eventLogHookCommands(path, ev) {
+			if runsFromPath(cmd) {
+				if onPath() {
+					return true
+				}
+			} else if hookCommandAvailable(cmd) {
 				return true
 			}
 		}
@@ -245,6 +275,67 @@ func runsFromPath(command string) bool {
 		}
 	}
 	return false
+}
+
+// eventLogHookCommands are the commands in an agent's settings or hooks file
+// that run swarmia-cli log-hook unconditionally for ev: under its event, with
+// a matcher that takes its tool.
+func eventLogHookCommands(path string, ev agent.Event) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var doc map[string]any
+	if json.Unmarshal(data, &doc) != nil {
+		return nil
+	}
+	hooks, _ := doc["hooks"].(map[string]any)
+	entries, _ := hooks[ev.Name].([]any)
+	var out []string
+	for _, entry := range entries {
+		group, _ := entry.(map[string]any)
+		matcher, _ := group["matcher"].(string)
+		if matcher != "" && matcher != "*" {
+			matches, err := regexp.MatchString(matcher, ev.Tool.Name)
+			if err != nil || ev.Tool.Name != "" && !matches {
+				continue
+			}
+		}
+		for _, hook := range append([]any{group}, asSlice(group, "hooks")...) {
+			if cmd := hookCommand(hook); runsSwarmia(cmd, "log-hook") && !strings.Contains(cmd, skipIfProjectHooksFlag) {
+				out = append(out, cmd)
+			}
+		}
+	}
+	return out
+}
+
+// hookCommandAvailable recognizes the guards generated by install. Arbitrary
+// custom shell commands cannot be evaluated safely, so retain the previous
+// assumption that they run.
+func hookCommandAvailable(command string) bool {
+	if rest, ok := strings.CutPrefix(command, `[ ! -x "${CLAUDE_PROJECT_DIR}/`); ok {
+		if rel, _, found := strings.Cut(rest, `"`); found {
+			return isExecutable(filepath.Join(os.Getenv("CLAUDE_PROJECT_DIR")+"/", rel))
+		}
+	}
+	if rest, ok := strings.CutPrefix(command, `d=$PWD; until [ -x "$d/`); ok {
+		if rel, _, found := strings.Cut(rest, `"`); found {
+			dir, _ := os.Getwd()
+			for dir != "" {
+				if isExecutable(filepath.Join(dir, rel)) {
+					return true
+				}
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					break
+				}
+				dir = parent
+			}
+			return false
+		}
+	}
+	return true
 }
 
 // hooksFileRunsLogHook reports whether an agent's settings or hooks file runs
@@ -280,15 +371,16 @@ func logHookCommandsIn(doc map[string]any) []string {
 }
 
 // allLogHookCommandsIn is every command in a parsed settings or hooks file
-// that runs swarmia-cli log-hook, user-scope ones included.
+// that runs swarmia-cli log-hook, user-scope ones included. Hooks are in
+// matcher groups (Claude Code, Codex) or listed directly (Copilot).
 func allLogHookCommandsIn(doc map[string]any) []string {
 	var out []string
 	hooks, _ := doc["hooks"].(map[string]any)
-	for _, groups := range hooks {
-		gs, _ := groups.([]any)
-		for _, g := range gs {
-			gm, _ := g.(map[string]any)
-			for _, h := range asSlice(gm, "hooks") {
+	for _, entries := range hooks {
+		es, _ := entries.([]any)
+		for _, e := range es {
+			em, _ := e.(map[string]any)
+			for _, h := range append([]any{em}, asSlice(em, "hooks")...) {
 				if cmd := hookCommand(h); runsSwarmia(cmd, "log-hook") {
 					out = append(out, cmd)
 				}
@@ -324,8 +416,18 @@ func touchWorkingSet(store snapshot.Store, ev agent.Event) {
 // are in their payloads already, so only shell calls need this, and not
 // read-only ones. Errors just mean changes go unrecorded in that worktree —
 // logging the event matters more — and rec.Snapshot says so.
+//
+// When a shell outlives its tool call, discard its snapshot: a later diff
+// would include unrelated work.
 func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Record) {
 	if !ev.Tool.Shell || ev.Tool.UseID == "" {
+		return
+	}
+	if ev.Tool.Running {
+		if _, ok := store.Load(ev.Tool.UseID); ok {
+			store.Discard(ev.Tool.UseID)
+			rec.Snapshot = events.SnapshotBackground
+		}
 		return
 	}
 	// Finding which worktrees to snapshot comes out of the same Budget, so the
