@@ -13,6 +13,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/swarmia/swarmia-cli/internal/agent"
+	"github.com/swarmia/swarmia-cli/internal/config"
+	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 	"github.com/swarmia/swarmia-cli/internal/jsonedit"
 	"github.com/swarmia/swarmia-cli/internal/launcher"
 )
@@ -74,11 +76,58 @@ var installCmd = &cobra.Command{
 		if !slices.Contains(agent.Scopes, scope) {
 			return fmt.Errorf("unknown --scope %q (want project, local or user)", installScopeF)
 		}
-		return runInstall(cmd.OutOrStdout(), dir, installOpts{
+		if err := runInstall(cmd.OutOrStdout(), dir, installOpts{
 			binaryRef: installBinary, dryRun: installDryRun, scope: scope, trust: installTrust,
 			launcher: installLauncher, launcherVersion: installLauncherVersion,
-		})
+		}); err != nil {
+			return err
+		}
+		if !installDryRun {
+			writeInstallChecks(cmd.OutOrStdout(), dir, scope)
+		}
+		return nil
 	},
+}
+
+// writeInstallChecks runs doctor's environment checks for the repository in
+// dir, where install just wrote hooks at scope, and prints the problems they
+// find. They don't fail the install.
+func writeInstallChecks(out io.Writer, dir string, scope agent.Scope) {
+	// The hooks are installed: a broken check mustn't fail that.
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(out, "\nCouldn't check the setup (%v); run `swarmia-cli doctor`.\n", r)
+		}
+	}()
+	env := envInput{projectDir: dir}
+	if repo, err := gitrepo.Find(dir); err == nil {
+		env.repoRoot = repo.Root
+	}
+	if logFile := os.Getenv("SWARMIA_LOG_FILE"); logFile != "" {
+		env.stateDir = filepath.Dir(logFile)
+	} else if stateDir, err := repoStateDir(dir); err == nil {
+		env.stateDir = stateDir
+	} else {
+		fmt.Fprintf(out, "\nCouldn't check the setup (%v); run `swarmia-cli doctor`.\n", err)
+		return
+	}
+	env.cfg, env.cfgErr = config.Load(configDir(env.repoRoot))
+	wrote, _ := agent.Codex.HooksFile(dir, scope)
+	var problems []check
+	for _, c := range environmentChecks(env) {
+		if c.Name == "codex-trust" && wrote != "" && samePath(c.path, wrote) {
+			continue // install has just said what Codex trusts there
+		}
+		if c.Status == checkWarn || c.Status == checkFail {
+			problems = append(problems, c)
+		}
+	}
+	if len(problems) == 0 {
+		return
+	}
+	st := stylerFor(out)
+	fmt.Fprintln(out, "\n"+st.bold("Problems found (see `swarmia-cli doctor`):"))
+	writeChecks(out, st, problems, true)
 }
 
 func init() {

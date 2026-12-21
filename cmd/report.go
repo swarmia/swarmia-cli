@@ -16,6 +16,7 @@ import (
 
 	"github.com/swarmia/swarmia-cli/internal/attribution"
 	"github.com/swarmia/swarmia-cli/internal/config"
+	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 	"github.com/swarmia/swarmia-cli/internal/payload"
@@ -100,8 +101,14 @@ func runReport(out io.Writer) error {
 		return nil
 	}
 	showDelivery = cfg.Token != ""
+	if !showDelivery {
+		fmt.Fprintf(out, "No token is configured, so nothing is sent (see `swarmia-cli config`).\n\n")
+	}
 	if w := upgradeWarning(opts.StateDir); showDelivery && w != "" {
 		fmt.Fprintf(out, "Warning: %s\n\n", w)
+	}
+	if showDelivery {
+		notSent = deliver.Explain(sessions, deliveryOptions(cfg, opts, false))
 	}
 	for i, s := range sessions {
 		if i > 0 {
@@ -142,8 +149,12 @@ func selectSessions(sessions []*report.Session) []*report.Session {
 }
 
 // showDelivery adds each session's delivery state to the text report; only
-// meaningful when a token is configured.
-var showDelivery bool
+// meaningful when a token is configured. notSent maps a session id to why it
+// isn't sent (see deliver.Explain).
+var (
+	showDelivery bool
+	notSent      map[string]string
+)
 
 func writeSessionText(out io.Writer, s *report.Session) {
 	defer func() {
@@ -246,8 +257,12 @@ func deliveryState(s *report.Session) string {
 	switch d := s.Delivery; {
 	case s.Partial:
 		return "not sent: an earlier session file was unreadable and set aside"
+	case d == nil && notSent[s.ID] != "":
+		return "not sent: " + notSent[s.ID]
 	case d == nil:
 		return "not sent yet"
+	case d.Rejected == "payload too large":
+		return "rejected by Swarmia: the session is over the size limit"
 	case d.Rejected != "":
 		return "rejected by Swarmia: " + d.Rejected
 	default:

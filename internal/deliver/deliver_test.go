@@ -565,3 +565,55 @@ func TestPendingLeavesFailuresAlone(t *testing.T) {
 		t.Errorf("a.Failed=%v b.Failed=%v, want unchanged", a.Failed, b.Failed)
 	}
 }
+
+// Explain says why a never-sent session can't be sent, and nothing about
+// those the next Deliver sends.
+func TestExplain(t *testing.T) {
+	srv := newServer(t)
+	o := srv.opts(t, now)
+	sent, outside, empty, partial, fresh := sess("sent", true), sess("outside", true), sess("empty", true), sess("partial", true), sess("fresh", false)
+	outside.Root = ""
+	empty.Turns = nil
+	partial.Partial = true
+	if _, err := Deliver([]*report.Session{sent}, o); err != nil {
+		t.Fatal(err)
+	}
+	sent.Turns = append(sent.Turns, report.Turn{At: now, Text: "more"})
+	sessions := []*report.Session{sent, outside, empty, partial, fresh}
+
+	got := Explain(sessions, o)
+	want := map[string]string{
+		"outside": "Swarmia can't tell which repository it worked in: that needs the worktree to still exist and an origin remote on a git host",
+		"empty":   "nothing happened in it yet",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("Explain =\n%v\nwant\n%v", got, want)
+	}
+	// What Deliver sends of the never-sent sessions is what Explain says nothing about.
+	if _, err := Deliver(sessions, o); err != nil {
+		t.Fatal(err)
+	}
+	if sentIDs := strings.Join(srv.sessionsSent(), ","); sentIDs != "sent,sent,fresh" {
+		t.Errorf("sent %s", sentIDs)
+	}
+
+	unsent := sess("unsent", true)
+	saveState(o.StateDir, state{Failures: 2, NextAttempt: now.Add(time.Hour), LastError: "HTTP 503"})
+	if got := Explain([]*report.Session{unsent}, o)["unsent"]; !strings.Contains(got, "backing off") || !strings.Contains(got, "swarmia-cli send") {
+		t.Errorf("in backoff: %q", got)
+	}
+	saveState(o.StateDir, state{Upgrades: map[string]Upgrade{o.CLIVersion: {Required: true, Message: "too old", At: now}}})
+	if got := Explain([]*report.Session{unsent}, o)["unsent"]; !strings.Contains(got, "no longer accepts") {
+		t.Errorf("upgrade required: %q", got)
+	}
+	o.Token = ""
+	if got := Explain([]*report.Session{unsent}, o)["unsent"]; !strings.Contains(got, "no token") {
+		t.Errorf("without a token: %q", got)
+	}
+
+	buildPayload = func(*report.Session, payload.Context) (payload.Payload, bool) { panic("bad data") }
+	t.Cleanup(func() { buildPayload = payload.Build })
+	if got := Explain([]*report.Session{unsent}, o)["unsent"]; !strings.Contains(got, "payload failed") || unsent.Failed != nil {
+		t.Errorf("payload panics: %q, Failed=%v", got, unsent.Failed)
+	}
+}

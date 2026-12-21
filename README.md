@@ -308,6 +308,7 @@ changed. You don't normally need it, but Swarmia support may ask you to run it.
 | `install` | add hooks to the coding agents in a repository (`--trust`: trust them in Codex; `--launcher`: write a launcher to commit) |
 | `report` | show recent sessions and the committed lines they produced |
 | `config` | show the effective configuration and where it comes from; warn about untrusted Codex hooks |
+| `doctor` | check whether swarmia-cli works in this repository, and why not (`--agent-prompt`: a prompt that has your coding agent check its own setup) |
 | `send` | send changed sessions to Swarmia now (`--all`: every stored session; `--dry-run`: only count them) |
 | `process` | fold the event log and attribute sessions (runs automatically) |
 | `state-dir` | print where this repository's local state lives |
@@ -316,11 +317,27 @@ changed. You don't normally need it, but Swarmia support may ask you to run it.
 
 ## Troubleshooting
 
+### Is it working?
+
+Run `swarmia-cli doctor` in the repository. It shows the last runs, delivery
+and recent errors, and checks that the hooks' swarmia-cli exists and, where it
+can tell without running it, which version it is, that the state directory is
+writable, that a token is configured, and that the endpoint answers through
+your proxy. Its last line says whether swarmia-cli appears to work. Its output
+masks the token and holds no prompts or code, but error messages can name local
+paths and hosts, so read it before you paste it into a support request.
+`swarmia-cli doctor --agent-prompt` prints a prompt for your coding agent that
+also checks what only the agent can see, such as whether its hooks fired in the
+current session. `install` runs the same checks when it finishes, and prints
+only the problems; with a token configured, that includes one request to the
+endpoint, which can take up to 5 seconds.
+
 ### Why aren't my sessions being delivered?
 
-Ensure your firewall allows outbound connections to the backend endpoint
-(default: `https://hook.swarmia.com/cli`, TCP `hook.swarmia.com:443`). Run
-`swarmia-cli config` to check your configured endpoint.
+`swarmia-cli report` says why each session isn't sent, and `doctor` checks
+that the endpoint answers. Ensure your firewall allows outbound connections
+to the backend endpoint (default: `https://hook.swarmia.com/cli`, TCP
+`hook.swarmia.com:443`).
 
 Sessions that were sent with a wrong token aren't sent again on their own.
 After fixing the token, run `swarmia-cli send --all` in each repository where

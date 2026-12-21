@@ -209,3 +209,37 @@ func TestPathsInTheStateDirAreRelative(t *testing.T) {
 		t.Errorf("log =\n%s\nwant\n%s", got, want)
 	}
 }
+
+func TestEntries(t *testing.T) {
+	dir := setup(t)
+	Error("deliver_failed", "", errors.New("old"))
+	now = func() time.Time { return time.Date(2026, 1, 9, 0, 0, 0, 0, time.UTC) }
+	Error("process_failed", "", errors.New("first\nsecond"))
+	Panic("panic_fold", "s1", "boom", []byte("2026-01-01T00:00:00Z looks like a header\n"))
+	Error("deliver_failed", "", errors.New("HTTP 503"))
+
+	got, crashed := Entries(dir, time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC), 2)
+	want := []Entry{
+		{At: now(), Command: "process", Version: "v1.2.3", Code: "panic_fold", Session: "s1", Message: "boom"},
+		{At: now(), Command: "process", Version: "v1.2.3", Code: "deliver_failed", Message: "HTTP 503"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) || crashed {
+		t.Errorf("Entries = %+v, %v\nwant %+v", got, crashed, want)
+	}
+	if got, crashed := Entries(t.TempDir(), time.Time{}, 5); got != nil || crashed {
+		t.Errorf("Entries without a log = %+v, %v, want none", got, crashed)
+	}
+
+	// Crash output is written without trimming the log, and has no header.
+	f, err := os.OpenFile(Path(dir), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("fatal error: concurrent map writes\n\ngoroutine 1 [running]:\n\tmain.f(" + strings.Repeat("x", 2<<20) + ")\n")
+	f.WriteString("2026-01-09T00:00:00Z process v1.2.3 process_failed: after the crash\n")
+	f.Close()
+	got, crashed = Entries(dir, time.Time{}, 1)
+	if len(got) != 1 || got[0].Message != "after the crash" || !crashed {
+		t.Errorf("after crash output: %+v, %v", got, crashed)
+	}
+}

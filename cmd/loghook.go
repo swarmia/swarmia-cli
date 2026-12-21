@@ -222,18 +222,29 @@ func appendLine(path string, line []byte) error {
 // already run swarmia-cli log-hook, without our user-scope flag. A hook that
 // runs swarmia-cli from $PATH counts only if it's there.
 func projectHasLogHook(ag *agent.Agent, projectDir, repoRoot string) bool {
-	onPath := sync.OnceValue(func() bool {
-		_, err := exec.LookPath(binaryName)
-		return err == nil || errors.Is(err, exec.ErrDot)
-	})
+	onPath := sync.OnceValue(binaryOnPath)
 	for _, path := range ag.ProjectHooksFiles(projectDir, repoRoot) {
-		for _, cmd := range logHookCommands(path) {
-			if !runsFromPath(cmd) || onPath() {
-				return true
-			}
+		if hooksFileLogs(path, onPath) {
+			return true
 		}
 	}
 	return false
+}
+
+// hooksFileLogs reports whether a project hooks file has a hook that logs. A
+// hook that runs swarmia-cli from $PATH logs only if onPath reports it there.
+func hooksFileLogs(path string, onPath func() bool) bool {
+	for _, cmd := range logHookCommands(path) {
+		if !runsFromPath(cmd) || onPath() {
+			return true
+		}
+	}
+	return false
+}
+
+func binaryOnPath() bool {
+	_, err := exec.LookPath(binaryName)
+	return err == nil || errors.Is(err, exec.ErrDot)
 }
 
 // runsFromPath reports whether a hook command runs swarmia-cli log-hook from
