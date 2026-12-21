@@ -245,6 +245,11 @@ func (s Store) Load(id string) (Pending, bool) {
 // found. Only the caller whose Load succeeded may call it.
 func (s Store) Discard(id string) { os.Remove(s.claimedPath(id)) }
 
+// Unclaim gives back what Load claimed for id, for another Load to find: its
+// command's changes were found but couldn't be logged. Only the caller whose
+// Load succeeded may call it.
+func (s Store) Unclaim(id string) { os.Rename(s.claimedPath(id), s.pendingPath(id)) }
+
 // Changes diffs the worktree against the snapshot taken before a command and
 // returns the lines the command authored in each file. Files the command
 // deleted contribute nothing; lines it only reformatted or restored from git

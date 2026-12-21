@@ -381,16 +381,29 @@ func parseCopilot(ev *Event, async bool, result copilotToolResult, parent string
 	}
 	t := &ev.Tool
 	if t.Shell && ev.Name == "PostToolUse" {
-		if copilotShellStarted.MatchString(result.Text) {
-			t.Running, t.Status = true, ""
-		} else if m := copilotShellDone.FindStringSubmatch(result.Text); m != nil {
-			if n, err := strconv.Atoi(m[2]); err == nil && n != 0 {
+		// The command's own output comes first and may hold either marker,
+		// so the last one says how the call ended.
+		done := lastMatch(copilotShellDone, result.Text)
+		started := lastMatch(copilotShellStarted, result.Text)
+		switch {
+		case done != nil && (started == nil || done[0] > started[0]):
+			if n, err := strconv.Atoi(result.Text[done[4]:done[5]]); err == nil && n != 0 {
 				t.Status, t.ExitCode = StatusFailed, &n
 			}
-		} else if async {
+		case started != nil || async:
 			t.Running, t.Status = true, ""
 		}
 	}
+}
+
+// lastMatch is the index pairs of re's last match in s and its groups, as
+// FindStringSubmatchIndex gives them; nil if there's none.
+func lastMatch(re *regexp.Regexp, s string) []int {
+	all := re.FindAllStringSubmatchIndex(s, -1)
+	if len(all) == 0 {
+		return nil
+	}
+	return all[len(all)-1]
 }
 
 // RecordSessionID returns the session a record belongs to, without parsing

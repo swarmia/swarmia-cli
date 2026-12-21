@@ -122,7 +122,9 @@ func runLogHook(stdin io.Reader) error {
 		// Nothing to log; don't write a blank line.
 		return nil
 	}
-	if ag == agent.ClaudeCode && agent.IsCopilotPayload(payload) {
+	// The grok CLI runs a repository's Claude Code hooks too, and its payloads
+	// carry a timestamp as Copilot's do. It sets GROK_HOOK_EVENT for every hook.
+	if ag == agent.ClaudeCode && os.Getenv("GROK_HOOK_EVENT") == "" && agent.IsCopilotPayload(payload) {
 		ag = agent.Copilot
 	}
 	ev, _ := ag.Parse(payload)
@@ -181,7 +183,9 @@ func runLogHook(stdin io.Reader) error {
 		ev.Cwd = dir // Claude Code's project directory, or where Codex runs hooks
 	}
 	touchWorkingSet(store, ev)
-	snapshotShellCommand(store, ev, &rec)
+	settle := snapshotShellCommand(store, ev, &rec)
+	logged := false
+	defer func() { settle(logged) }()
 	if ev.Name == "Stop" && ev.Response == "" {
 		rec.Response = ag.TurnResponse(ev.TranscriptPath)
 	}
@@ -192,6 +196,7 @@ func runLogHook(stdin io.Reader) error {
 	}
 	line = append(line, '\n')
 	err = appendLine(path, line)
+	logged = err == nil
 	if err == nil && receipt != nil {
 		if _, werr := receipt.WriteString("1"); werr != nil {
 			receiptErr = fmt.Errorf("marking Copilot event recorded: %w", werr)
@@ -279,7 +284,10 @@ func runsFromPath(command string) bool {
 
 // eventLogHookCommands are the commands in an agent's settings or hooks file
 // that run swarmia-cli log-hook unconditionally for ev: under its event, with
-// a matcher that takes its tool.
+// a matcher that takes its tool. A matcher Go can't parse (the agents' regular
+// expressions have lookahead, Go's don't) counts as taking it: standing down
+// for a hook that didn't log the event loses it, but logging alongside one
+// that did counts it twice.
 func eventLogHookCommands(path string, ev agent.Event) []string {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -297,7 +305,7 @@ func eventLogHookCommands(path string, ev agent.Event) []string {
 		matcher, _ := group["matcher"].(string)
 		if matcher != "" && matcher != "*" {
 			matches, err := regexp.MatchString(matcher, ev.Tool.Name)
-			if err != nil || ev.Tool.Name != "" && !matches {
+			if err == nil && ev.Tool.Name != "" && !matches {
 				continue
 			}
 		}
@@ -419,14 +427,26 @@ func touchWorkingSet(store snapshot.Store, ev agent.Event) {
 //
 // When a shell outlives its tool call, discard its snapshot: a later diff
 // would include unrelated work.
-func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Record) {
+//
+// At a command's end, it claims the snapshot (see snapshot.Store.Load). The
+// function it returns, called once the record is logged or not, discards it,
+// or gives it back for another copy of the hook to log the record with.
+func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Record) (settle func(logged bool)) {
+	settle = func(bool) {}
 	if !ev.Tool.Shell || ev.Tool.UseID == "" {
 		return
 	}
+	claimed := func(logged bool) {
+		if logged {
+			store.Discard(ev.Tool.UseID)
+		} else {
+			store.Unclaim(ev.Tool.UseID)
+		}
+	}
 	if ev.Tool.Running {
 		if _, ok := store.Load(ev.Tool.UseID); ok {
-			store.Discard(ev.Tool.UseID)
 			rec.Snapshot = events.SnapshotBackground
+			settle = claimed
 		}
 		return
 	}
@@ -454,7 +474,7 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 		if !ok {
 			return // read-only, its start already says what went wrong, or another copy of this hook has it
 		}
-		defer store.Discard(ev.Tool.UseID) // only by the hook that claimed it
+		settle = claimed // only by the hook that claimed it
 		changes, err := store.After(ctx, pre)
 		rec.Snapshot, rec.Snapshotted = snapshotMarker(err), slices.Sorted(maps.Keys(pre))
 		own := ""
@@ -477,6 +497,7 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 		}
 		store.Touch(ev.SessionID, changed...)
 	}
+	return
 }
 
 // scope is snapshot.Scope; tests slow it down.

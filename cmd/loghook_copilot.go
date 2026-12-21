@@ -13,6 +13,11 @@ import (
 // claimCopilotEvent serializes copies of one event, including any shell
 // snapshots. A receipt is marked only after the log append succeeds and
 // survives the log being folded between calls.
+//
+// Copilot stamps an event once: every hook it runs for the event, from
+// .github/hooks or .claude, gets the same timestamp (CLI 1.0.112), so the
+// timestamp tells copies of an event without a tool call ID from a later,
+// identical one, such as the same prompt sent again.
 func claimCopilotEvent(dir, logName string, payload []byte) (*os.File, func(), bool, error) {
 	var event struct {
 		Name      string `json:"hook_event_name"`
@@ -24,8 +29,7 @@ func claimCopilotEvent(dir, logName string, payload []byte) (*os.File, func(), b
 		return nil, nil, false, nil
 	}
 	if event.ToolUseID != "" {
-		// The tool call ID identifies the event even if timestamps differ.
-		event.Timestamp = ""
+		event.Timestamp = "" // the tool call ID identifies it
 	} else if event.Timestamp == "" {
 		return nil, nil, false, nil // no stable identity for this event
 	}

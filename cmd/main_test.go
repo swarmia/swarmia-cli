@@ -35,6 +35,7 @@ func TestMain(m *testing.M) {
 		os.Unsetenv(k)
 	}
 	os.Unsetenv("COPILOT_PROJECT_DIR")
+	os.Unsetenv("GROK_HOOK_EVENT")
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

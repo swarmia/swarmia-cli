@@ -863,6 +863,16 @@ func TestLogHookCopilotThroughClaudeHooks(t *testing.T) {
 		t.Errorf("agents = %v", got)
 	}
 
+	// The grok CLI runs them too, with a timestamp in its payloads: not Copilot.
+	t.Setenv("GROK_HOOK_EVENT", "UserPromptSubmit")
+	if err := runLogHook(strings.NewReader(strings.Replace(copilotPayload, `"s"`, `"g"`, 1))); err != nil {
+		t.Fatal(err)
+	}
+	os.Unsetenv("GROK_HOOK_EVENT")
+	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code", "claude-code"}) {
+		t.Errorf("with GROK_HOOK_EVENT, agents = %v", got)
+	}
+
 	logAgent = agent.Copilot.Name
 	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
 	for _, p := range []string{copilotPayload, strings.Replace(copilotPayload, "19:26:27", "19:26:28", 1)} {
@@ -870,7 +880,7 @@ func TestLogHookCopilotThroughClaudeHooks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code", "copilot"}) {
+	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code", "claude-code", "copilot"}) {
 		t.Errorf("want the later identical prompt but not the duplicate delivery; got %v", got)
 	}
 }
@@ -1079,6 +1089,55 @@ func TestLogHookCopilotRetriesFailedAppend(t *testing.T) {
 	}
 }
 
+// A shell command's end whose append fails gives its snapshot back, so the
+// copy of the hook that logs it instead still records the command's edits.
+func TestLogHookCopilotRetriesFailedAppendWithShellChanges(t *testing.T) {
+	repo := initRepo(t)
+	t.Setenv("COPILOT_PROJECT_DIR", repo)
+	t.Setenv("CLAUDE_PROJECT_DIR", repo)
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+
+	call := `"session_id":"s","timestamp":"2026-11-15T19:26:27Z","cwd":"` + repo + `","tool_use_id":"toolu_1","tool_name":"Bash","tool_input":{"command":"printf 'x\\n' > new.txt"}`
+	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse",` + call + `}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "new.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The log can't be appended to: it's a directory for now.
+	moved := path + ".moved"
+	if err := os.Rename(path, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	post := `{"hook_event_name":"PostToolUse",` + call + `,"tool_result":{"result_type":"success","text_result_for_llm":"\n<shellId: 0 completed with exit code 0>"}}`
+	if err := runLogHook(strings.NewReader(post)); err == nil {
+		t.Fatal("wanted a failed append")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(moved, path); err != nil {
+		t.Fatal(err)
+	}
+	logAgent = agent.ClaudeCode.Name // the copy in the repository's Claude Code hooks
+	if err := runLogHook(strings.NewReader(post)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := events.ReadFile(path)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("want the start and one end; got %+v, %v", recs, err)
+	}
+	if end := recs[1]; len(end.Changes) != 1 || end.Changes[0].Path != "new.txt" || end.Snapshot != "" {
+		t.Errorf("want the end to record new.txt; got %+v", end)
+	}
+}
+
 func TestLogHookCopilotUserScopeSubagentStop(t *testing.T) {
 	repo := initRepo(t)
 	t.Setenv("COPILOT_PROJECT_DIR", repo)
@@ -1124,6 +1183,27 @@ func TestLogHookSkipIfProjectMatcherDoesNotMatch(t *testing.T) {
 	recs, err := events.ReadFile(path)
 	if err != nil || len(recs) != 1 {
 		t.Fatalf("want the user hook to log an unmatched tool; got %+v, %v", recs, err)
+	}
+}
+
+// A matcher with lookahead, which Go's regexp can't parse, counts as taking
+// the tool: the project's hook may log it, so the user hook stands down.
+func TestLogHookSkipIfProjectMatcherUnparseable(t *testing.T) {
+	repo := initRepo(t)
+	t.Setenv("CLAUDE_PROJECT_DIR", repo)
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	writeSettings(t, repo, map[string]any{"hooks": map[string]any{
+		"PreToolUse": []any{grp("^(?!Read$).*", "swarmia-cli log-hook")},
+	}})
+	t.Setenv("PATH", stubOnPath(t))
+	logSkipIfProjectHooks = true
+	t.Cleanup(func() { logSkipIfProjectHooks = false })
+	if err := runLogHook(strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"Edit"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := events.ReadFile(path); err != nil || len(recs) != 0 {
+		t.Fatalf("want the user hook to stand down; got %+v, %v", recs, err)
 	}
 }
 
