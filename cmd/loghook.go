@@ -186,9 +186,6 @@ func runLogHook(stdin io.Reader) error {
 	settle := snapshotShellCommand(store, ev, &rec)
 	logged := false
 	defer func() { settle(logged) }()
-	if ev.Name == "Stop" && ev.Response == "" {
-		rec.Response = ag.TurnResponse(ev.TranscriptPath)
-	}
 	rec.Format = events.FormatOf(rec)
 	line, err := json.Marshal(rec)
 	if err != nil {

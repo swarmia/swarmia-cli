@@ -1,7 +1,7 @@
 package usage
 
 import (
-	"os"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -21,8 +21,8 @@ var copilotLines = []string{
 	`{"type":"session.usage_record","data":{"usage":{"model":"claude-sonnet-5.5","inputTokens":27806,"outputTokens":180,"cacheReadTokens":27706,"cacheWriteTokens":98,"reasoningTokens":0,"initiator":"agent"}},"id":"e8","timestamp":"2026-11-15T19:24:18.000Z","parentId":"e7"}`,
 	`{"type":"assistant.message","data":{"model":"claude-sonnet-5.5","content":"All five steps ran.","toolRequests":[]},"id":"e9","timestamp":"2026-11-15T19:24:18.100Z","parentId":"e8"}`,
 	`{"type":"assistant.message","data":{"model":"claude-sonnet-5.5","content":"","toolRequests":[]},"id":"e10","timestamp":"2026-11-15T19:24:18.200Z","parentId":"e9"}`,
-	`{"type":"hook.start","data":{"hookInvocationId":"h1","hookType":"agentStop","input":{"sessionId":"a1","agentId":"a1","parentAgentId":"s1"}},"agentId":"a1","id":"e11","timestamp":"2026-11-15T19:24:18.250Z","parentId":"e10"}`,
-	`{"type":"hook.start","data":{"hookInvocationId":"h2","hookType":"agentStop","input":{"sessionId":"s1"}},"id":"e12","timestamp":"2026-11-15T19:24:18.300Z","parentId":"e11"}`,
+	`{"type":"hook.start","data":{"hookInvocationId":"h1","hookType":"agentStop","input":{"sessionId":"a1","agentId":"a1","parentAgentId":"s1","timestamp":1794770658250}},"agentId":"a1","id":"e11","timestamp":"2026-11-15T19:24:18.250Z","parentId":"e10"}`,
+	`{"type":"hook.start","data":{"hookInvocationId":"h2","hookType":"agentStop","input":{"sessionId":"s1","timestamp":1794770658300}},"id":"e12","timestamp":"2026-11-15T19:24:18.300Z","parentId":"e11"}`,
 }
 
 func TestCopilotEvents(t *testing.T) {
@@ -52,38 +52,74 @@ func TestCopilotEvents(t *testing.T) {
 	}
 }
 
-func TestCopilotResponse(t *testing.T) {
-	copilotResponseWait, copilotResponsePoll = 100*time.Millisecond, 10*time.Millisecond
+// The reply of each of the main agent's turns is read with the usage, by the
+// turn's end, for the session's turn to take.
+func TestCopilotReplies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.jsonl")
 	write(t, path, copilotLines...)
-	if got := CopilotResponse(path); got != "All five steps ran." {
-		t.Errorf("response = %q", got)
+	var tr Tracker
+	update := func() {
+		t.Helper()
+		if err := tr.Update(CopilotEvents, path, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := CopilotResponse(filepath.Join(t.TempDir(), "missing.jsonl")); got != "" {
-		t.Errorf("response of a missing file = %q", got)
+	update()
+	end := ReplyKey(time.Date(2026, 11, 15, 19, 24, 18, 300e6, time.UTC))
+	if reply, ok := tr.TakeReply(end); !ok || reply != "All five steps ran." {
+		t.Errorf("reply = %q, %v", reply, ok)
+	}
+	if _, ok := tr.TakeReply(end); ok {
+		t.Error("a reply taken twice")
+	}
+	if _, ok := tr.TakeReply(ReplyKey(time.Date(2026, 11, 15, 19, 24, 18, 250e6, time.UTC))); ok {
+		t.Error("a subagent's turn end counted as the main agent's")
 	}
 
-	// A new turn: its end is written after its Stop hook runs, and until
-	// then, neither an earlier message of the turn nor the last turn's reply
-	// is the reply.
+	// A turn whose end isn't in the events yet has no reply yet, and its
+	// earlier message isn't one; read on, it has.
+	later := time.Date(2026, 11, 15, 19, 30, 0, 0, time.UTC)
 	appendTo(t, path, `{"type":"user.message","data":{"content":"and now?"},"id":"e13"}`+"\n"+
 		`{"type":"assistant.message","data":{"content":"Looking into it."},"id":"e14"}`+"\n")
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		if f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
-			f.WriteString(`{"type":"assistant.message","data":{"content":"Now done."},"id":"e15"}` + "\n" +
-				`{"type":"hook.start","data":{"hookType":"agentStop"},"id":"e16"}` + "\n")
-			f.Close()
-		}
-	}()
-	if got := CopilotResponse(path); got != "Now done." {
-		t.Errorf("response written late = %q", got)
+	update()
+	if _, ok := tr.TakeReply(ReplyKey(later)); ok {
+		t.Error("a reply before the turn ended")
+	}
+	appendTo(t, path, `{"type":"assistant.message","data":{"content":"Now done."},"id":"e15"}`+"\n"+
+		fmt.Sprintf(`{"type":"hook.start","data":{"hookType":"agentStop","input":{"sessionId":"s1","timestamp":%d}},"id":"e16"}`, later.UnixMilli())+"\n")
+	update()
+	if reply, ok := tr.TakeReply(ReplyKey(later)); !ok || reply != "Now done." {
+		t.Errorf("reply read on = %q, %v", reply, ok)
 	}
 
-	// A turn that ended on a tool call has no reply.
+	// A turn that ended on a tool call has no reply, and says so.
+	last := later.Add(time.Minute)
 	appendTo(t, path, `{"type":"user.message","data":{"content":"once more"},"id":"e17"}`+"\n"+
-		`{"type":"hook.start","data":{"hookType":"agentStop"},"id":"e18"}`+"\n")
-	if got := CopilotResponse(path); got != "" {
-		t.Errorf("response of a turn without one = %q", got)
+		fmt.Sprintf(`{"type":"hook.start","data":{"hookType":"agentStop","input":{"sessionId":"s1","timestamp":%d}},"id":"e18"}`, last.UnixMilli())+"\n")
+	update()
+	if reply, ok := tr.TakeReply(ReplyKey(last)); !ok || reply != "" {
+		t.Errorf("reply of a turn without one = %q, %v", reply, ok)
+	}
+}
+
+// Replies no turn takes, such as ones whose Stop wasn't logged, are dropped,
+// oldest first.
+func TestCopilotRepliesBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	var lines []string
+	for i := range maxCopilotReplies + 3 {
+		lines = append(lines, fmt.Sprintf(`{"type":"assistant.message","data":{"content":"reply %d"}}`, i),
+			fmt.Sprintf(`{"type":"hook.start","data":{"hookType":"agentStop","input":{"timestamp":%d}}}`, 1000+i))
+	}
+	write(t, path, lines...)
+	var tr Tracker
+	if err := tr.Update(CopilotEvents, path, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tr.TakeReply(replyKey(1002)); ok {
+		t.Error("kept an old reply past the bound")
+	}
+	if reply, ok := tr.TakeReply(replyKey(1003)); !ok || reply != "reply 3" {
+		t.Errorf("oldest kept = %q, %v", reply, ok)
 	}
 }

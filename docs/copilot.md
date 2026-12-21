@@ -108,10 +108,12 @@ subagent's marked with `agentId`): Copilot counts cache reads and writes within
 `inputTokens`, and reasoning within `outputTokens`. Model ids are Copilot's
 (`claude-sonnet-5.5`, `gpt-5.6-sol`).
 
-The turn's reply isn't in the `Stop` payload, so `log-hook` reads it from the
-events: the main agent's last message with text before the `hook.start` of
-the `Stop` hook. Copilot writes events a little after it runs the hook, so
-`log-hook` waits for that record (up to a second).
+The turn's reply isn't in the `Stop` payload, and when the hook runs, it isn't
+in the events yet either: Copilot writes them a few hundred milliseconds
+later. So the background run reads it from the events with the token usage:
+the main agent's last message with text before the `hook.start` of the
+`agentStop` hook whose input has the `Stop` payload's timestamp. Until a run
+finds that record, the turn has no reply.
 
 ## Copilot cloud agent
 

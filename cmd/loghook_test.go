@@ -1240,28 +1240,52 @@ func TestLogHookDoesNotAttributeEditsAfterBackgroundShell(t *testing.T) {
 	}
 }
 
-// Copilot's Stop payload lacks the turn's reply; log-hook reads it from the
-// session's events.
-func TestLogHookReadsCopilotReply(t *testing.T) {
+// Copilot's Stop payload lacks the turn's reply, and when the hook runs, the
+// session's events don't have it yet: log-hook doesn't wait for it, and
+// process reads it from them later.
+func TestCopilotReplyReadByProcess(t *testing.T) {
 	logAgent = agent.Copilot.Name
 	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
 	t.Setenv("CLAUDE_PROJECT_DIR", t.TempDir())
-	path := filepath.Join(t.TempDir(), "events.jsonl")
+	state := t.TempDir()
+	path := filepath.Join(state, "events.jsonl")
 	t.Setenv("SWARMIA_LOG_FILE", path)
 	transcript := filepath.Join(t.TempDir(), "events.jsonl")
-	if err := os.WriteFile(transcript, []byte(strings.Join([]string{
+	lines := []string{
 		`{"type":"user.message","data":{"content":"fix it"}}`,
 		`{"type":"assistant.message","data":{"content":"Fixed."}}`,
-		`{"type":"hook.start","data":{"hookType":"agentStop"}}`,
-	}, "\n")+"\n"), 0o644); err != nil {
+	}
+	if err := os.WriteFile(transcript, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stop := `{"hook_event_name":"Stop","session_id":"s","timestamp":"t","transcript_path":"` + transcript + `","stop_reason":"end_turn"}`
-	if err := runLogHook(strings.NewReader(stop)); err != nil {
+	for _, p := range []string{
+		`{"hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"2026-11-15T19:26:20.000Z","prompt":"fix it"}`,
+		`{"hook_event_name":"Stop","session_id":"s","timestamp":"2026-11-15T19:26:27.957Z","transcript_path":"` + transcript + `","stop_reason":"end_turn"}`,
+	} {
+		if err := runLogHook(strings.NewReader(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := report.ProcessOptions{LogPath: path, StateDir: state, Now: time.Now()}
+	res, err := report.Process(opts)
+	if err != nil || len(res.Sessions) != 1 || len(res.Sessions[0].Turns) != 1 {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+	if turn := res.Sessions[0].Turns[0]; turn.EndedAt == nil || turn.Response != "" {
+		t.Fatalf("before the turn's end is in the events: %+v", turn)
+	}
+
+	// Copilot writes the turn's end, with the Stop payload's timestamp.
+	f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	recs, err := events.ReadFile(path)
-	if err != nil || len(recs) != 1 || recs[0].Response != "Fixed." {
-		t.Fatalf("records = %+v, %v", recs, err)
+	f.WriteString(`{"type":"hook.start","data":{"hookType":"agentStop","input":{"sessionId":"s","timestamp":1794770787957}}}` + "\n")
+	f.Close()
+	if res, err = report.Process(opts); err != nil || len(res.Sessions) != 1 {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+	if turn := res.Sessions[0].Turns[0]; turn.Response != "Fixed." || turn.ReplyKey != "" {
+		t.Errorf("after: %+v", turn)
 	}
 }

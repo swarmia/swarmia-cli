@@ -103,6 +103,7 @@ type fileState struct {
 	Recount bool `json:"recount,omitempty"`
 	claudeState
 	codexState
+	copilotState
 }
 
 // claudeState is the last response counted, whose further content blocks
@@ -213,6 +214,22 @@ func (t *Tracker) Totals() []Totals {
 }
 
 // Skills returns the skills the developer invoked, in order.
+// TakeReply returns the reply of the Copilot turn that ended at key (see
+// ReplyKey), "" if it ended without one, and forgets it. ok is false if the
+// turn's end isn't in its events yet.
+func (t *Tracker) TakeReply(key string) (reply string, ok bool) {
+	for _, st := range t.Files {
+		if st == nil {
+			continue
+		}
+		if reply, ok = st.Replies[key]; ok {
+			delete(st.Replies, key)
+			return reply, true
+		}
+	}
+	return "", false
+}
+
 func (t *Tracker) Skills() []Skill {
 	var out []Skill
 	for _, st := range t.Files {
@@ -390,6 +407,7 @@ func (st *fileState) read(path string, format Format, subagent bool, since time.
 			st.codexLine(line)
 		case CopilotEvents:
 			st.copilotLine(line)
+			st.copilotTurnLine(line)
 		default:
 			st.claudeLine(line, subagent, since)
 		}

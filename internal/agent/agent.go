@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/attribution"
 	"github.com/swarmia/swarmia-cli/internal/codex"
@@ -53,9 +54,6 @@ type Agent struct {
 	// copilot is set for GitHub Copilot, whose Claude-shaped payloads differ
 	// in the details (see parseCopilot).
 	copilot bool
-	// response reads the agent's final reply in a turn from its transcript,
-	// for agents whose Stop payload doesn't carry it.
-	response func(transcriptPath string) string
 }
 
 var ClaudeCode = &Agent{
@@ -120,7 +118,6 @@ var Copilot = &Agent{
 	isShellTool:     func(name string) bool { return name == "Bash" },
 	edits:           attribution.CopilotEdits,
 	copilot:         true,
-	response:        usage.CopilotResponse,
 }
 
 // CopilotHooksFile is the hooks file swarmia-cli owns among Copilot's
@@ -224,6 +221,10 @@ type Event struct {
 	Injected bool
 	// Response is the agent's final reply in a turn, on a Stop event.
 	Response string
+	// ReplyKey, on a Stop event whose payload doesn't carry the reply,
+	// identifies the turn's end in the agent's transcript, where the reply is
+	// found later (see usage.Tracker.TakeReply).
+	ReplyKey string
 	// Tool is the tool call a tool event is about.
 	Tool Tool
 }
@@ -287,6 +288,7 @@ func (a *Agent) Parse(payload []byte) (ev Event, ok bool) {
 		// Copilot's
 		ToolResult    copilotToolResult `json:"tool_result"`
 		ParentAgentID string            `json:"parent_agent_id"`
+		Timestamp     string            `json:"timestamp"`
 	}
 	if json.Unmarshal(payload, &p) != nil {
 		return Event{}, false
@@ -320,7 +322,7 @@ func (a *Agent) Parse(payload []byte) (ev Event, ok bool) {
 		}
 	}
 	if a.copilot {
-		parseCopilot(&ev, p.ToolInput.Mode == "async", p.ToolResult, p.ParentAgentID)
+		parseCopilot(&ev, p.ToolInput.Mode == "async", p.ToolResult, p.ParentAgentID, p.Timestamp)
 	}
 	return ev, true
 }
@@ -369,7 +371,10 @@ var copilotShellStarted = regexp.MustCompile(`<command started in background wit
 //
 // A shell command that exits nonzero still succeeds as a tool call; only its
 // result says how it exited. A background shell may still be running.
-func parseCopilot(ev *Event, async bool, result copilotToolResult, parent string) {
+//
+// The main agent's Stop carries no reply: its timestamp finds it in the
+// session's events (see usage.ReplyKey).
+func parseCopilot(ev *Event, async bool, result copilotToolResult, parent, timestamp string) {
 	if parent != "" {
 		ev.SessionID = copilotSessionID(ev.SessionID, parent)
 		switch ev.Name {
@@ -377,6 +382,11 @@ func parseCopilot(ev *Event, async bool, result copilotToolResult, parent string
 			ev.Injected = true
 		case "Stop", "SessionStart", "SessionEnd":
 			ev.Name = "Subagent" + ev.Name
+		}
+	}
+	if ev.Name == "Stop" {
+		if at, err := time.Parse(time.RFC3339Nano, timestamp); err == nil {
+			ev.ReplyKey = usage.ReplyKey(at)
 		}
 	}
 	t := &ev.Tool
@@ -464,16 +474,6 @@ func (t *textOrNone) UnmarshalJSON(data []byte) error {
 		*t = textOrNone(s)
 	}
 	return nil
-}
-
-// TurnResponse is the agent's final reply in a turn that just ended, read from
-// its transcript, for agents whose Stop payload doesn't carry it; "" for
-// others, or if it can't be read.
-func (a *Agent) TurnResponse(transcriptPath string) string {
-	if a.response == nil || transcriptPath == "" {
-		return ""
-	}
-	return a.response(transcriptPath)
 }
 
 // Edits extracts the file edits in a PostToolUse payload: the files the

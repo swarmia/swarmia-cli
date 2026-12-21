@@ -87,6 +87,9 @@ as a budget:
   failure can't block or derail a tool call. A failure is written to the
   state directory's `errors.log` instead; the hook only opens that file when
   something failed.
+- GitHub Copilot runs a repository's Claude Code hooks as well as its own, so
+  its hooks also take a receipt per event, a small file and its lock, and an
+  event delivered to both is logged once.
 - A user-scope hook first reads the project's hook settings, to stand down if
   the project runs swarmia-cli itself. If those run it from `$PATH`, it also
   looks it up there once: ~10–30 µs.

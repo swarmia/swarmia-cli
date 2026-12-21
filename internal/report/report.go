@@ -139,6 +139,10 @@ type Turn struct {
 	// ended it with: its final reply, not its narration between tool calls.
 	EndedAt  *time.Time `json:"ended_at,omitempty"`
 	Response string     `json:"response,omitempty"`
+	// ReplyKey is set while the reply is yet to be read from the agent's
+	// transcript, for agents whose Stop doesn't carry it (see UpdateUsage).
+	// Older binaries drop it, losing only that reply.
+	ReplyKey string `json:"reply_key,omitempty"`
 }
 
 // PromptCount counts the developer's prompts: turns that weren't automatic.
@@ -491,9 +495,6 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if !ok || ev.SessionID == "" {
 				return
 			}
-			if ev.Response == "" {
-				ev.Response = rec.Response // read from the transcript (see agent.TurnResponse)
-			}
 			if ev.Name == "UserPromptSubmit" && agent.IsSuggestionPrompt(ag.Name, ev.TranscriptPath, ev.Prompt) {
 				return // raw log from an older hook
 			}
@@ -574,6 +575,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 					if ev.Response != "" {
 						t.Response = ev.Response
 					}
+					t.ReplyKey = ev.ReplyKey
 				}
 			case "SessionEnd":
 				s.Ended = true
@@ -980,9 +982,10 @@ func repoKeyOf(root string) string {
 	return root
 }
 
-// UpdateUsage reads new token usage from each session's transcript. It is
-// cheap for transcripts that haven't grown (a stat per file). Errors only mean
-// the counts lag; they are retried on the next run.
+// UpdateUsage reads new token usage from each session's transcript, and the
+// replies of turns whose Stop didn't carry them (Copilot's). It is cheap for
+// transcripts that haven't grown (a stat per file). Errors only mean the
+// counts lag; they are retried on the next run.
 func UpdateUsage(sessions []*Session) {
 	for _, s := range sessions {
 		if s.TranscriptPath == "" {
@@ -1000,6 +1003,18 @@ func UpdateUsage(sessions []*Session) {
 			// A half-done update could count some lines twice once retried.
 			s.Usage = &usage.Tracker{}
 			_ = json.Unmarshal(before, s.Usage)
+		}
+		for i := range s.Turns {
+			t := &s.Turns[i]
+			if t.ReplyKey == "" {
+				continue
+			}
+			if reply, ok := s.Usage.TakeReply(t.ReplyKey); ok {
+				if reply != "" {
+					t.Response = reply
+				}
+				t.ReplyKey = ""
+			}
 		}
 	}
 }
