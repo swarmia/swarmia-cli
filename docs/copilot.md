@@ -110,10 +110,12 @@ subagent's marked with `agentId`): Copilot counts cache reads and writes within
 
 The turn's reply isn't in the `Stop` payload, and when the hook runs, it isn't
 in the events yet either: Copilot writes them a few hundred milliseconds
-later. So the background run reads it from the events with the token usage:
-the main agent's last message with text before the `hook.start` of the
-`agentStop` hook whose input has the `Stop` payload's timestamp. Until a run
-finds that record, the turn has no reply.
+later, and a headless session (`copilot -p`) only when it shuts down, after
+its `SessionEnd` hook. So the background run reads it from the events with
+the token usage: the main agent's last message with text before the
+`hook.start` of the `agentStop` hook whose input has the `Stop` payload's
+timestamp. A run waits up to 3 seconds for that record when the turn ended in
+the last 10; otherwise a later run finds it.
 
 ## Copilot cloud agent
 
