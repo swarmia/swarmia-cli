@@ -236,7 +236,9 @@ line per content block, which the client deduplicates by message and request
 id; Codex records each response's usage alongside a cumulative total, and the
 client counts a response when the total changes). In Claude Code, a session
 forked or resumed under a new id starts with a copy of its parent's transcript; the copied
-responses, from before the session's `started_at`, count only in the parent.
+responses, from before the fork, count only in the parent. The client counts from
+`started_at`, or from the transcript file's creation if the system records it and it is earlier,
+as the hooks may start logging late.
 
 | Field | Type | Description |
 |---|---|---|

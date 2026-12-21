@@ -230,8 +230,9 @@ func TestSkipsHistoryCopiedFromAnotherSession(t *testing.T) {
 	write(t, filepath.Join(dir, "fork", "subagents", "a.jsonl"),
 		at("2026-11-12T09:30:00.000Z", assistant("s1", "rs1", "claude-fable-5-1", 5, 7, 0, 0)),
 	)
+	bornAt(t, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC))
 	var tr Tracker
-	if err := tr.Update(ClaudeTranscript, main, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)); err != nil {
+	if err := tr.Update(ClaudeTranscript, main, time.Date(2026, 11, 12, 10, 0, 1, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 	want := []Totals{{Model: "claude-opus-5-5", Speed: "standard", Requests: 1,
@@ -243,12 +244,191 @@ func TestSkipsHistoryCopiedFromAnotherSession(t *testing.T) {
 		t.Errorf("Skills() = %+v, want only review", got)
 	}
 
-	// Counts saved without a session start, by an older version, start over.
+	// Counts that version 0.3.3 saved, without Since or Born, start over.
 	var old Tracker
 	old.Update(ClaudeTranscript, main, time.Time{})
-	old.Update(ClaudeTranscript, main, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC))
+	old.Born = time.Time{}
+	old.Update(ClaudeTranscript, main, time.Date(2026, 11, 12, 10, 0, 1, 0, time.UTC))
 	if got := old.Totals(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Totals after an older version's counts =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// requests is the number of responses counted.
+func requests(tr *Tracker) int64 {
+	var n int64
+	for _, tot := range tr.Totals() {
+		n += tot.Requests
+	}
+	return n
+}
+
+// bornAt makes Update see every transcript as created at the given time.
+func bornAt(t *testing.T, at time.Time) {
+	t.Helper()
+	saved := fileBirth
+	fileBirth = func(string) time.Time { return at }
+	t.Cleanup(func() { fileBirth = saved })
+}
+
+// Hooks can start logging after the session started, e.g. once a dependency
+// install adds the binary the hooks run. The session's own earlier responses,
+// in the main transcript and in subagents', still count.
+func TestCountsOwnLinesFromBeforeFirstHook(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "sess.jsonl")
+	write(t, main,
+		command("2026-11-12T09:00:00.500Z", "greet", ""),
+		skillContent("2026-11-12T09:00:01.000Z", ""),
+		at("2026-11-12T09:00:02.000Z", assistant("m1", "r1", "claude-opus-5-5", 2, 100, 0, 0)),
+		at("2026-11-12T10:00:00.000Z", assistant("m2", "r2", "claude-opus-5-5", 3, 200, 0, 0)),
+	)
+	write(t, filepath.Join(dir, "sess", "subagents", "a.jsonl"),
+		at("2026-11-12T09:30:00.000Z", assistant("s1", "rs1", "claude-fable-5-1", 5, 7, 0, 0)),
+	)
+	bornAt(t, time.Date(2026, 11, 12, 9, 0, 1, 0, time.UTC))
+	firstHook := time.Date(2026, 11, 12, 9, 45, 0, 0, time.UTC)
+	var tr Tracker
+	if err := tr.Update(ClaudeTranscript, main, firstHook); err != nil {
+		t.Fatal(err)
+	}
+	if requests(&tr) != 3 {
+		t.Errorf("Totals = %+v, want all 3 requests", tr.Totals())
+	}
+	if got := tr.Skills(); len(got) != 1 || got[0].Name != "greet" {
+		t.Errorf("Skills() = %+v, want greet", got)
+	}
+	// Versions 0.4.0 and older start over when Since isn't their session start.
+	if !tr.Since.Equal(firstHook) {
+		t.Errorf("Since = %v, want the first hook %v", tr.Since, firstHook)
+	}
+}
+
+// Counts that version 0.4.0 or older made, skipping lines before the first
+// hook, are redone. Counts that skip the same lines are kept, also when such a
+// version dropped Born.
+func TestRecountsWhenTranscriptBirthMovesStart(t *testing.T) {
+	main := filepath.Join(t.TempDir(), "sess.jsonl")
+	write(t, main,
+		at("2026-11-12T09:00:02.000Z", assistant("m1", "r1", "m", 1, 1, 0, 0)),
+		at("2026-11-12T10:00:00.000Z", assistant("m2", "r2", "m", 1, 1, 0, 0)),
+	)
+	firstHook := time.Date(2026, 11, 12, 9, 45, 0, 0, time.UTC)
+
+	bornAt(t, time.Time{}) // no creation time: lines before the first hook are skipped, as before
+	var tr Tracker
+	tr.Update(ClaudeTranscript, main, firstHook)
+	if got := requests(&tr); got != 1 {
+		t.Fatalf("requests without a creation time = %d, want 1", got)
+	}
+
+	bornAt(t, time.Date(2026, 11, 12, 9, 0, 1, 0, time.UTC))
+	tr.Update(ClaudeTranscript, main, firstHook)
+	if got := requests(&tr); got != 2 {
+		t.Errorf("requests once the creation time is known = %d, want 2", got)
+	}
+
+	// Version 0.4.0 or older saved the counts and dropped Born.
+	data, _ := json.Marshal(tr)
+	var older Tracker
+	json.Unmarshal(data, &older)
+	older.Born = time.Time{}
+	older.Files[main].Totals = map[string]*Totals{} // emptied: only a recount brings the counts back
+	older.Update(ClaudeTranscript, main, firstHook)
+	if got := requests(&older); got != 2 {
+		t.Errorf("requests after an older version saved the counts = %d, want 2", got)
+	}
+
+	// A transcript created after the first hook, as a fork's can be: the
+	// counts skip the same lines, so they are kept.
+	bornAt(t, firstHook.Add(5*time.Second))
+	older.Born = time.Time{}
+	older.Files[main].Totals = map[string]*Totals{} // emptied: a recount would show
+	older.Update(ClaudeTranscript, main, firstHook)
+	if got := requests(&older); got != 0 {
+		t.Errorf("requests = %d, want the saved counts kept", got)
+	}
+}
+
+// Born is saved with the counts, so a later run reads only what was appended. A file
+// re-created later doesn't move the start, or the counted lines would be dropped.
+func TestKeepsEarliestTranscriptBirthAcrossRuns(t *testing.T) {
+	main := filepath.Join(t.TempDir(), "sess.jsonl")
+	write(t, main, at("2026-11-12T09:00:02.000Z", assistant("m1", "r1", "m", 1, 1, 0, 0)))
+	firstHook := time.Date(2026, 11, 12, 9, 45, 0, 0, time.UTC)
+	bornAt(t, time.Date(2026, 11, 12, 9, 0, 1, 0, time.UTC))
+	var tr Tracker
+	tr.Update(ClaudeTranscript, main, firstHook)
+
+	data, _ := json.Marshal(tr)
+	var saved Tracker
+	json.Unmarshal(data, &saved)
+	saved.Files[main].Totals = map[string]*Totals{} // emptied: a recount would show
+	appendTo(t, main, at("2026-11-12T10:00:00.000Z", assistant("m2", "r2", "m", 1, 1, 0, 0))+"\n")
+	saved.Update(ClaudeTranscript, main, firstHook)
+	if got := requests(&saved); got != 1 {
+		t.Errorf("requests = %d, want only the appended one", got)
+	}
+
+	bornAt(t, time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC))
+	tr.Update(ClaudeTranscript, main, firstHook)
+	if got := requests(&tr); got != 2 {
+		t.Errorf("requests after the file was re-created = %d, want 2", got)
+	}
+}
+
+// The creation time counts only when it is before the first hook, and lines up to birthSlack
+// before it count. Otherwise the first hook is the start, as Since is cut to whole seconds.
+func TestTranscriptBirthSlack(t *testing.T) {
+	main := filepath.Join(t.TempDir(), "sess.jsonl")
+	write(t, main,
+		at("2026-11-12T09:59:58.500Z", assistant("m1", "r1", "m", 1, 1, 0, 0)),
+		at("2026-11-12T09:59:59.500Z", assistant("m2", "r2", "m", 1, 1, 0, 0)),
+		at("2026-11-12T10:05:00.700Z", assistant("m3", "r3", "m", 1, 1, 0, 0)),
+	)
+	bornAt(t, time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC))
+	var tr Tracker
+	tr.Update(ClaudeTranscript, main, time.Date(2026, 11, 12, 10, 5, 0, 0, time.UTC))
+	if got := requests(&tr); got != 2 {
+		t.Errorf("requests = %d, want the 2 from less than %v before the creation", got, birthSlack)
+	}
+
+	// A fork created half a second after its first hook, with the parent's last
+	// response copied from just before it.
+	fork := filepath.Join(t.TempDir(), "fork.jsonl")
+	write(t, fork, at("2026-11-12T10:04:59.950Z", assistant("m3", "r3", "m", 1, 1, 0, 0)))
+	bornAt(t, time.Date(2026, 11, 12, 10, 5, 0, 500_000_000, time.UTC))
+	var f Tracker
+	f.Update(ClaudeTranscript, fork, time.Date(2026, 11, 12, 10, 5, 0, 0, time.UTC))
+	if got := requests(&f); got != 0 {
+		t.Errorf("requests = %d, want the copied response skipped", got)
+	}
+}
+
+// When the main transcript is gone, its saved creation time still holds and the
+// subagents' transcripts are still read.
+func TestReadsSubagentsWhenMainTranscriptIsGone(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "sess.jsonl")
+	sub := filepath.Join(dir, "sess", "subagents", "a.jsonl")
+	write(t, main, at("2026-11-12T09:00:02.000Z", assistant("m1", "r1", "m", 1, 1, 0, 0)))
+	write(t, sub, at("2026-11-12T09:30:00.000Z", assistant("s1", "rs1", "m", 1, 1, 0, 0)))
+	saved := fileBirth
+	t.Cleanup(func() { fileBirth = saved })
+	fileBirth = func(path string) time.Time {
+		if _, err := os.Stat(path); err != nil {
+			return time.Time{}
+		}
+		return time.Date(2026, 11, 12, 9, 0, 1, 0, time.UTC)
+	}
+	firstHook := time.Date(2026, 11, 12, 9, 45, 0, 0, time.UTC)
+	var tr Tracker
+	tr.Update(ClaudeTranscript, main, firstHook)
+	os.Remove(main)
+	appendTo(t, sub, at("2026-11-12T09:50:00.000Z", assistant("s2", "rs2", "m", 1, 1, 0, 0))+"\n")
+	tr.Update(ClaudeTranscript, main, firstHook)
+	if got := requests(&tr); got != 3 {
+		t.Errorf("requests = %d, want 3", got)
 	}
 }
 
@@ -261,6 +441,12 @@ func TestCodexCountsLinesFromBeforeSessionStart(t *testing.T) {
 		tokenCount(1000, 0, 100, 40), // at 12:00
 		strings.Replace(tokenCount(2500, 900, 180, 60), "12:00:00", "13:00:00", 1),
 	)
+	saved := fileBirth
+	t.Cleanup(func() { fileBirth = saved })
+	fileBirth = func(string) time.Time {
+		t.Error("creation time looked up for a Codex rollout")
+		return time.Time{}
+	}
 	var tr Tracker
 	if err := tr.Update(CodexRollout, path, time.Date(2026, 10, 7, 12, 30, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
@@ -431,5 +617,29 @@ func TestKeepsCountsOfGoneSubagentTranscript(t *testing.T) {
 	}
 	if requests != 2 {
 		t.Errorf("Totals = %+v, want the main request and the subagent's own one", tr.Totals())
+	}
+}
+
+func TestBirthTimeOfNewFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sess.jsonl")
+	before := time.Now()
+	write(t, path, "{}")
+	born := birthTime(path)
+	if born.IsZero() {
+		t.Skip("the file system doesn't record creation times")
+	}
+	if d := born.Sub(before); d < -time.Second || d > time.Minute {
+		t.Errorf("birthTime = %v, want about %v", born, before)
+	}
+	time.Sleep(20 * time.Millisecond)
+	appendTo(t, path, "{}\n")
+	if got := birthTime(path); !got.Equal(born) {
+		t.Errorf("birthTime after an append = %v, want %v", got, born)
+	}
+}
+
+func TestUnrecordedBirthTimeIsUnknown(t *testing.T) {
+	if got := known(time.Unix(0, 0)); !got.IsZero() {
+		t.Errorf("known(1970) = %v, want zero", got)
 	}
 }

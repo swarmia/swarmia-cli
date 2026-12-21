@@ -15,8 +15,8 @@
 // ccusage).
 //
 // A Claude Code session forked or resumed under a new id starts with a copy of
-// its parent's transcript, timestamps included, so lines from before the session
-// started aren't counted.
+// its parent's transcript, timestamps included and with no marker, so lines from
+// before the session started (see cutoff) aren't counted.
 //
 // Codex writes a "rollout" per session, with a token_count event after each
 // model response holding the session's cumulative usage so far; the model is
@@ -82,9 +82,35 @@ const (
 // Tracker accumulates usage across a session's transcript files.
 type Tracker struct {
 	Files map[string]*fileState `json:"files"`
-	// Since is the session start the counts skip lines before. When it changes,
-	// or wasn't recorded by an older version, counting starts over.
+	// Since is the session's first hook and Born the earliest creation seen of its transcript. The
+	// counts skip lines before cutoff(Since, Born) and start over when it changes. 0.4.0 drops Born.
 	Since time.Time `json:"since"`
+	Born  time.Time `json:"born,omitzero"`
+}
+
+// fileBirth is when a file was created, or zero if the system doesn't say.
+var fileBirth = birthTime
+
+// known is t, or zero for a creation time at or before 1970: a file system that doesn't
+// record it can report zero, which reads as 1970.
+func known(t time.Time) time.Time {
+	if t.Unix() <= 0 {
+		return time.Time{}
+	}
+	return t
+}
+
+// birthSlack allows for a new transcript's first lines being timestamped
+// just before the write that creates the file.
+const birthSlack = time.Second
+
+// cutoff is where counting starts: the first hook, or the transcript's creation if that was
+// earlier, as hooks can start logging late. A copy of a parent's transcript is created at the fork.
+func cutoff(since, born time.Time) time.Time {
+	if !born.IsZero() && born.Before(since) {
+		return born.Add(-birthSlack)
+	}
+	return since
 }
 
 type fileState struct {
@@ -124,13 +150,20 @@ type codexState struct {
 
 // Update reads whatever was appended to the session's transcript (and, for
 // Claude Code, its subagents' transcripts) since the last call. Claude Code's
-// lines from before since are skipped. A file that shrank was rewritten, so it is re-read from
-// the start.
+// lines from before the session start (see cutoff) are skipped. A file that
+// shrank was rewritten, so it is re-read from the start.
 func (t *Tracker) Update(format Format, transcriptPath string, since time.Time) error {
 	if !filepath.IsAbs(transcriptPath) || !strings.HasSuffix(transcriptPath, ".jsonl") {
 		return nil // not a transcript path we recognise
 	}
-	if t.Files == nil || !t.Since.Equal(since) {
+	// The earliest creation, so that re-creating the file doesn't drop counted lines.
+	born := t.Born
+	if format == ClaudeTranscript {
+		if b := fileBirth(transcriptPath); !b.IsZero() && (born.IsZero() || b.Before(born)) {
+			born = b
+		}
+	}
+	if t.Files == nil || !cutoff(t.Since, t.Born).Equal(cutoff(since, born)) {
 		if _, err := os.Stat(transcriptPath); err != nil {
 			// Keep the counts there are until they can be redone.
 			if os.IsNotExist(err) {
@@ -145,8 +178,10 @@ func (t *Tracker) Update(format Format, transcriptPath string, since time.Time) 
 				files[path] = st
 			}
 		}
-		t.Files, t.Since = files, since
+		t.Files = files
 	}
+	t.Since, t.Born = since, born
+	start := cutoff(since, born)
 	files := []string{transcriptPath}
 	if format == ClaudeTranscript {
 		sub, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(transcriptPath, ".jsonl"), "subagents", "*.jsonl"))
@@ -165,7 +200,7 @@ func (t *Tracker) Update(format Format, transcriptPath string, since time.Time) 
 			st = &fileState{}
 			t.Files[path] = st
 		}
-		if err := st.read(path, format, i > 0, since); err != nil && firstErr == nil && !os.IsNotExist(err) {
+		if err := st.read(path, format, i > 0, start); err != nil && firstErr == nil && !os.IsNotExist(err) {
 			firstErr = err
 		}
 	}
