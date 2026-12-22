@@ -55,16 +55,26 @@ Payloads have Claude Code's field names next to grok's own, and grok's tool name
 | `search_replace` | `file_path`, `old_string`, `new_string`, `replace_all` | the replacement, applied to the file's content before |
 | `run_terminal_command` | `command` | worktree snapshots |
 
-- **Replacements:** an edit can end in the middle of a line, and no payload has the rest of it. So `log-hook` saves the file's content before these calls too, and logs the whole lines that changed. If the replaced text isn't in the saved content, the file is read again instead. Without saved content, as for a file over 1 MiB, an edit is recorded from the payload only if it ends at the end of a line, and is counted as unrecorded otherwise.
+- **Replacements:** an edit can end in the middle of a line, and no payload has the rest of it. So `log-hook` saves the file's content before these calls too, and logs the whole lines that changed. If the replaced text isn't in the saved content, the file is read again instead. If the file then has no new lines, the record is marked `snapshot: unchanged` and no edit is counted: another call's record may have it. Without saved content, as for a file over 1 MiB, an edit is recorded from the payload only if it ends at the end of a line, and is counted as unrecorded otherwise.
 - **Large edits:** grok drops a tool's result over 128 KiB, and shortens such an input. The edit is then found from the content saved before it, as in the desktop app.
-- **Failures:** a failed edit arrives as `PostToolUse`, with the error as its result. A shell command that exits nonzero does too, and is read as `failed` with its exit code, or without a status if a large output pushed the exit code out of the payload.
+- **Failures:** a failed edit arrives as `PostToolUse`, with the error as its result. In case a message isn't about an error, the edit is recorded anyway if the file holds exactly what it would have written. A shell command that exits nonzero does too, and is read as `failed` with its exit code, or without a status if a large output pushed the exit code out of the payload.
 - **Background commands** are logged but not compared, as their writes can't be told apart from later work.
 - **Subagents** have a session id of their own. Their transcript's path names the parent, and their events are folded into its session. If the path has another form, they are a session of their own. A subagent's first events have no transcript path yet and are left out.
+- **`Execute` cells** run JavaScript that can write files, run commands and start agents. In the unified build, each of these runs the hooks as a call of its own, and is captured like the model's own calls. The results are JSON in a string: `{"file_path":…,"success":true}` or `{"output":…,"exitCode":0}`. A write that fails is a `PostToolUseFailure`.
 - **Turn end:** `Stop` has the reply. A second `Stop` fires when the session ends; only one with `reason: "end_turn"` ends a turn.
 - **Usage** is read from `~/.grok/agent-host/sessions/<id>/usage.json`, turn by turn. The file's session totals include the session a fork was made from. A parent's file includes its subagents' usage, which isn't told apart.
 
+## Other edit tools
+
+grok has more edit tools than those above, depending on the agent type and settings. Its guide names `StrReplace`, `EditNotebook` and `hashline_edit`, and says that under the Cursor preset `StrReplace` and `Write` name the file in `path`, `Write` has the text in `contents`, and `EditNotebook` names it in `target_notebook`. We haven't seen their payloads. For these, and a few names other agents use, `log-hook` saves the file before the call and compares it with the file afterwards, unless the result has the replaced and new text as whole lines. Lines that were only reformatted, as by a formatter that ran in between, don't count. An edit without a file to compare, such as a patch, is counted as unrecorded. If the file didn't change, the call may have failed, so it has no status.
+
+Calls that edit the same file at the same time are told apart only by when they finish: a change found in the file counts for the first that does.
+
+A tool with a name we don't know is treated the same way if it names a file, but only a change is recorded: without one, it may not be an edit tool. MCP tools are left out.
+
 ## Not yet verified
 
+- The payloads of the other edit tools.
 - Whether the desktop app ever repeats a payload, for example by running the same command twice under one `tool_use_id`. The second would be taken for a copy of the first. None did in our captures.
 - What line endings the desktop app sends for a file with CRLF. If they differ from the file's, only the other differences count.
 - Whether the CLI always writes `usage.json` before its `SessionEnd` hooks run. If not, the last turn's usage waits for the next run.

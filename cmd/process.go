@@ -37,7 +37,7 @@ var processCmd = &cobra.Command{
 		"sessions inactive for 30 days. Attribution is only recomputed when a session's\n" +
 		"edits or candidate commits changed; rebased or amended commits drop out and\n" +
 		"their replacements are matched. It also deletes the copies of changed files that\n" +
-		"log-hook made around shell commands and nothing needs any more.\n\n" +
+		"log-hook made around shell commands and edits and nothing needs any more.\n\n" +
 		"If a token is configured (see `swarmia-cli config`), changed sessions are then\n" +
 		"delivered to Swarmia (see `swarmia-cli send`); without one nothing is sent.\n\n" +
 		"log-hook starts it in the background when a session ends or the log grows\n" +
@@ -182,8 +182,8 @@ func processOptions(logFlag string, byAuthor, wait bool) (report.ProcessOptions,
 	return opts, repo, nil
 }
 
-// snapshotsDir is where log-hook keeps its snapshots around shell commands, in
-// the state directory.
+// snapshotsDir is where log-hook keeps its snapshots around shell commands and
+// edits, in the state directory.
 const snapshotsDir = "snapshots"
 
 // backgroundLogSize is the log size at which log-hook folds it without waiting

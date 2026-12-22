@@ -251,8 +251,8 @@ type Tool struct {
 	// Edits is set for the agent's file-editing tools. Their payloads carry the
 	// edits (see Agent.Edits), except for some of Grok Build's (see SaveBefore).
 	Edits bool
-	// SaveBefore is set for edit tools whose payloads may not say which lines they
-	// changed: log-hook finds them by the file's content from before the call.
+	// SaveBefore is set for tools that edit files, or may, whose payloads may not say
+	// which lines changed: log-hook finds them by the file's content from before the call.
 	SaveBefore bool
 	// Content is the whole file such a tool writes, or Replace the text it replaces.
 	// Both are nil if the payload has them cut short.

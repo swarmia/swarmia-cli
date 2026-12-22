@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/swarmia/swarmia-cli/internal/events"
 	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/report"
+	"github.com/swarmia/swarmia-cli/internal/snapshot"
 )
 
 // cursorLab is a repository whose hooks log to path.
@@ -224,7 +226,8 @@ func TestLogHookCursorUserScope(t *testing.T) {
 }
 
 // An edit that ends inside a line is recorded with the whole line, which its payload
-// doesn't have. Text missing from the saved content leaves the payload to go by.
+// doesn't have. If the file has none of an edit's lines, whatever its payload says, no
+// edit is recorded: another call's record may have them.
 func TestLogHookGrokReplacePartOfLine(t *testing.T) {
 	repo, path := cursorLab(t)
 	file := filepath.Join(repo, "a.py")
@@ -247,12 +250,12 @@ func TestLogHookGrokReplacePartOfLine(t *testing.T) {
 	if !reflect.DeepEqual(recs[2].Changes, want) {
 		t.Errorf("changes = %+v, want %+v", recs[2].Changes, want)
 	}
-	if recs[3].Changes != nil || recs[3].Snapshot != "" {
-		t.Errorf("the fallback's record = %+v", recs[3])
+	if recs[3].Changes != nil || recs[3].Snapshot != events.SnapshotUnchanged {
+		t.Errorf("the other edit's record = %+v", recs[3])
 	}
 	sessions := map[string]*report.Session{}
 	report.Fold(sessions, recs, "")
-	if s := sessions["s"]; len(s.Edits) != 2 || !reflect.DeepEqual(s.Edits[0].Hunks, want[0].Hunks) || s.EditsUnrecorded != 0 || s.ShellEdits() != 0 {
+	if s := sessions["s"]; len(s.Edits) != 1 || !reflect.DeepEqual(s.Edits[0].Hunks, want[0].Hunks) || s.EditsUnrecorded != 0 || s.ShellEdits() != 0 {
 		t.Errorf("edits = %+v", s.Edits)
 	}
 }
@@ -339,6 +342,70 @@ func TestAwaitResendDue(t *testing.T) {
 	}
 }
 
+// Grok Build has edit tools whose payloads we haven't seen. The changed lines are found
+// in the file, whatever the payload says of them, and an edit that can't be is counted.
+func TestLogHookCursorOtherEditTools(t *testing.T) {
+	const before, after = "human = 1\n", "human = 1\nagent = 2\n"
+	desktop := func(event, tool, input string) string { return desktopTool(event, tool, "u", input, `{}`) }
+	cli := func(event, tool, input string) string {
+		name := map[string]string{"preToolUse": "PreToolUse", "postToolUse": "PostToolUse"}[event]
+		return fmt.Sprintf(`{"hookEventName":%q,"hook_event_name":%q,"session_id":"s","tool_name":%q,"tool_use_id":"u","tool_input":%s,"tool_response":"Done"}`,
+			event, name, tool, input)
+	}
+	for _, tc := range []struct {
+		name       string
+		payload    func(event, tool, input string) string
+		tool       string
+		input      string // FILE is the file's path
+		unchanged  bool   // the call doesn't touch the file
+		noStart    bool   // its preToolUse hook didn't run
+		edited     bool
+		unrecorded int
+	}{
+		{name: "StrReplace", payload: desktop, tool: "StrReplace", input: `{"path":FILE,"old_string":"x","new_string":"y"}`, edited: true},
+		{name: "EditNotebook", payload: desktop, tool: "EditNotebook", input: `{"target_notebook":FILE}`, edited: true},
+		{name: "the CLI's hashline_edit", payload: cli, tool: "hashline_edit", input: `{"path":FILE,"edits":[]}`, edited: true},
+		{name: "the CLI's Write", payload: cli, tool: "Write", input: `{"path":FILE,"contents":"cut"}`, edited: true},
+		{name: "failed", payload: cli, tool: "StrReplace", input: `{"path":FILE}`, unchanged: true},
+		{name: "start missed", payload: desktop, tool: "StrReplace", input: `{"path":FILE}`, noStart: true, unrecorded: 1},
+		{name: "names no file", payload: desktop, tool: "ApplyPatch", input: `"*** Begin Patch"`, unrecorded: 1},
+		{name: "unknown tool that edits", payload: desktop, tool: "Rework", input: `{"path":FILE}`, edited: true},
+		{name: "unknown tool that doesn't", payload: desktop, tool: "Inspect", input: `{"path":FILE}`, unchanged: true},
+		{name: "unknown tool, start missed", payload: desktop, tool: "Rework", input: `{"path":FILE}`, noStart: true},
+		{name: "unknown tool that names no file", payload: desktop, tool: "Rework", input: `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, path := cursorLab(t)
+			file := filepath.Join(repo, "a.py")
+			writeFile(t, file, before)
+			input := strings.ReplaceAll(tc.input, "FILE", quoted(file))
+			if !tc.noStart {
+				logEvent(t, tc.payload("preToolUse", tc.tool, input))
+			}
+			if !tc.unchanged {
+				writeFile(t, file, after)
+			}
+			logEvent(t, tc.payload("postToolUse", tc.tool, input))
+
+			sessions := map[string]*report.Session{}
+			report.Fold(sessions, readLog(t, path), "")
+			s := sessions["s"]
+			if s.EditsUnrecorded != tc.unrecorded {
+				t.Errorf("unrecorded = %d, want %d", s.EditsUnrecorded, tc.unrecorded)
+			}
+			if !tc.edited {
+				if len(s.Edits) != 0 {
+					t.Errorf("edits = %+v, want none", s.Edits)
+				}
+				return
+			}
+			if len(s.Edits) != 1 || s.AILines() != 1 || s.ShellEdits() != 0 {
+				t.Errorf("edits = %+v, %d AI lines, want agent = 2 alone", s.Edits, s.AILines())
+			}
+		})
+	}
+}
+
 // grokTool is a grok CLI payload for a tool call; extra holds further fields.
 func grokTool(event, tool, id, input, extra string) string {
 	return fmt.Sprintf(`{"hookEventName":"x","session_id":"s","hook_event_name":%q,"timestamp":"2026-12-22T15:31:04Z","tool_name":%q,"tool_use_id":%q,"tool_input":%s%s}`,
@@ -393,6 +460,65 @@ func TestLogHookGrokReplaceAll(t *testing.T) {
 	}
 }
 
+// Calls on one file can overlap: a change counts for the one that finishes first.
+func TestLogHookCursorOverlappingEdits(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	other := func(tool, event, id string) string {
+		return desktopTool(event, tool, id, `{"path":`+quoted(file)+`}`, `{}`)
+	}
+	const after = "a = 2\nb = 2\n"
+	write := func(event string) string { return desktopWrite(event, "w", file, after) }
+	for name, events := range map[string][]string{
+		"two edits": {other("StrReplace", "preToolUse", "u1"), other("StrReplace", "preToolUse", "u2"), "write",
+			other("StrReplace", "postToolUse", "u1"), other("StrReplace", "postToolUse", "u2")},
+		"a reader we don't know, last":  {other("View", "preToolUse", "r"), write("preToolUse"), "write", write("postToolUse"), other("View", "postToolUse", "r")},
+		"a reader we don't know, first": {other("View", "preToolUse", "r"), write("preToolUse"), "write", other("View", "postToolUse", "r"), write("postToolUse")},
+	} {
+		os.Remove(path)
+		writeFile(t, file, "a = 1\nb = 1\n")
+		for _, e := range events {
+			if e == "write" {
+				writeFile(t, file, after)
+			} else {
+				logEvent(t, strings.Replace(e, `"session_id":"s"`, `"session_id":"s","case":`+quoted(name), 1))
+			}
+		}
+		if s := foldLog(t, path); s.AILines() != 2 || len(s.Edits) != 1 || s.EditsUnrecorded != 0 {
+			t.Errorf("%s: %d AI lines in %d edits, %d unrecorded; want 2 lines in one", name, s.AILines(), len(s.Edits), s.EditsUnrecorded)
+		}
+	}
+}
+
+// Hooks of parallel calls run at once.
+func TestLogHookCursorParallelEdits(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	const calls = 8
+	writeFile(t, file, "x\n")
+	call := func(event string, i int) string {
+		return desktopTool(event, "StrReplace", fmt.Sprint("u", i), `{"path":`+quoted(file)+`}`, `{}`)
+	}
+	var after strings.Builder
+	for i := range calls {
+		logEvent(t, call("preToolUse", i))
+		fmt.Fprintf(&after, "line %d\n", i)
+	}
+	writeFile(t, file, after.String())
+	var wg sync.WaitGroup
+	for i := range calls {
+		wg.Go(func() {
+			if err := runLogHook(strings.NewReader(call("postToolUse", i))); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if s := foldLog(t, path); s.AILines() != calls || s.EditsUnrecorded != 0 {
+		t.Errorf("%d AI lines, %d unrecorded; want %d", s.AILines(), s.EditsUnrecorded, calls)
+	}
+}
+
 // Content that differs from the file's in its line endings leaves the other lines alone.
 func TestLogHookCursorWriteLineEndings(t *testing.T) {
 	repo, path := cursorLab(t)
@@ -433,12 +559,14 @@ func TestLogHookCursorUnrecordedEdits(t *testing.T) {
 	}
 }
 
-// A failed edit is no edit.
+// A failed edit is no edit. If only the file tells, its status is left open.
 func TestLogHookCursorFailedEdits(t *testing.T) {
 	for name, tc := range map[string]struct{ start, end, status string }{
 		"desktop write": {desktopWrite("preToolUse", "u", "FILE", "y\n"), strings.Replace(desktopWrite("postToolUse", "u", "FILE", "y\n"), `\"success\":true`, `\"success\":false`, 1), "failed"},
 		"CLI replace": {grokTool("PreToolUse", "search_replace", "u", `{"file_path":"FILE","old_string":"x","new_string":"y"}`, ""),
 			grokTool("PostToolUse", "search_replace", "u", `{"file_path":"FILE","old_string":"x","new_string":"y"}`, `,"tool_response":"Not found"`), "failed"},
+		"CLI preset tool": {grokTool("PreToolUse", "StrReplace", "u", `{"path":"FILE"}`, ""),
+			grokTool("PostToolUse", "StrReplace", "u", `{"path":"FILE"}`, `,"tool_response":"Not found"`), ""},
 	} {
 		repo, path := cursorLab(t)
 		file := filepath.Join(repo, "a.py")
@@ -494,6 +622,132 @@ func TestLogHookCursorAppendFails(t *testing.T) {
 	logEvent(t, end)
 	if s := foldLog(t, path); s.AILines() != 1 || s.EditsUnrecorded != 0 {
 		t.Errorf("%d AI lines, %d unrecorded", s.AILines(), s.EditsUnrecorded)
+	}
+}
+
+// The CLI's payloads have LF for a file with CRLF. A line the developer adds during the
+// call isn't the agent's, and calls at the same time each count their own lines.
+func TestLogHookGrokReplaceInCRLFFile(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.txt")
+	call := func(event, id, old, text string) string {
+		response := ""
+		if event == "PostToolUse" {
+			response = `,"tool_response":{"EditsApplied":{"absolute_path":` + quoted(file) + `,"old_string":` + quoted(old) + `,"new_string":` + quoted(text) + `}}`
+		}
+		return grokTool(event, "search_replace", id, `{"file_path":`+quoted(file)+`,"old_string":`+quoted(old)+`,"new_string":`+quoted(text)+`}`, response)
+	}
+	writeFile(t, file, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n")
+	logEvent(t, call("PreToolUse", "1", "a\nb\n", "A\nB\n"))
+	logEvent(t, call("PreToolUse", "2", "e", "E\nE2"))
+	writeFile(t, file, "A\r\nB\r\nc\r\nd\r\nE\r\nE2\r\nf\r\ndeveloper\r\n")
+	logEvent(t, call("PostToolUse", "1", "a\nb\n", "A\nB\n"))
+	logEvent(t, call("PostToolUse", "2", "e", "E\nE2"))
+
+	s := foldLog(t, path)
+	var added []string
+	for _, e := range s.Edits {
+		for _, h := range e.Hunks {
+			for _, l := range h {
+				if strings.HasPrefix(l, "+") {
+					added = append(added, l)
+				}
+			}
+		}
+	}
+	if want := []string{"+A", "+B", "+E", "+E2"}; s.AILines() != 4 || !reflect.DeepEqual(added, want) {
+		t.Errorf("%d AI lines, added %q, want %q", s.AILines(), added, want)
+	}
+}
+
+// What a tool we don't know finds in the file isn't counted again for the call that did it.
+func TestLogHookGrokEditFoundByAnotherCall(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.txt")
+	writeFile(t, file, "a\nb\n")
+	edit := `{"file_path":` + quoted(file) + `,"old_string":"a\n","new_string":"A\n"}`
+	odd := `{"file_path":` + quoted(file) + `}`
+	logEvent(t, grokTool("PreToolUse", "search_replace", "1", edit, ""))
+	logEvent(t, grokTool("PreToolUse", "odd_tool", "2", odd, ""))
+	writeFile(t, file, "A\nb\n")
+	logEvent(t, grokTool("PostToolUse", "odd_tool", "2", odd, `,"tool_response":"ok"`))
+	logEvent(t, grokTool("PostToolUse", "search_replace", "1", edit, `,"tool_response":{"EditsApplied":{"absolute_path":`+quoted(file)+`,"old_string":"a\n","new_string":"A\n"}}`))
+	if s := foldLog(t, path); s.AILines() != 1 || len(s.Edits) != 1 || s.EditsUnrecorded != 0 {
+		t.Errorf("%d AI lines, %d unrecorded, edits = %+v", s.AILines(), s.EditsUnrecorded, s.Edits)
+	}
+}
+
+// A line the developer saves while the app writes a file isn't the agent's.
+func TestLogHookCursorDesktopWriteDuringSave(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.txt")
+	writeFile(t, file, "a\n")
+	logEvent(t, desktopWrite("preToolUse", "u", file, "a\nb\n"))
+	writeFile(t, file, "a\nb\ndeveloper\n")
+	logEvent(t, desktopWrite("postToolUse", "u", file, "a\nb\n"))
+	s := foldLog(t, path)
+	if want := [][]string{{" a", "+b"}}; s.AILines() != 1 || !reflect.DeepEqual(s.Edits[0].Hunks, want) {
+		t.Errorf("%d AI lines, edits = %+v", s.AILines(), s.Edits)
+	}
+}
+
+func TestLogHookCursorDesktopNewCRLFFile(t *testing.T) {
+	repo, path := cursorLab(t)
+	file, content := filepath.Join(repo, "new.txt"), "one\r\ntwo\r\n"
+	logEvent(t, desktopWrite("preToolUse", "u", file, content))
+	writeFile(t, file, content)
+	logEvent(t, desktopWrite("postToolUse", "u", file, content))
+	if s := foldLog(t, path); s.AILines() != 2 {
+		t.Errorf("%d AI lines, want 2; edits = %+v", s.AILines(), s.Edits)
+	}
+}
+
+// A result that is only a message is how the CLI reports a failed edit, but the file says
+// whether it was one.
+func TestLogHookGrokEditWithMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name, after string
+		lines       int
+		status      string
+	}{
+		{"has the edit", "a\nb\n", 1, ""},
+		{"unchanged", "a\n", 0, "failed"},
+		{"changed otherwise", "a\nb\ndeveloper\n", 0, "failed"},
+	} {
+		repo, path := cursorLab(t)
+		file := filepath.Join(repo, "a.txt")
+		in := `{"file_path":` + quoted(file) + `,"content":"a\nb\n"}`
+		writeFile(t, file, "a\n")
+		logEvent(t, grokTool("PreToolUse", "write", "u", in, ""))
+		writeFile(t, file, tc.after)
+		logEvent(t, grokTool("PostToolUse", "write", "u", in, `,"tool_response":"a message"`))
+		if s := foldLog(t, path); s.AILines() != tc.lines || s.Tools[0].Status != tc.status || s.EditsUnrecorded != 0 {
+			t.Errorf("%s: %d AI lines, status %q, %d unrecorded", tc.name, s.AILines(), s.Tools[0].Status, s.EditsUnrecorded)
+		}
+	}
+}
+
+// A file saved for a call that never ended isn't kept longer because others edit it.
+func TestLogHookCursorRejectedEditIsPruned(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.txt")
+	writeFile(t, file, "a\n")
+	logEvent(t, desktopWrite("preToolUse", "rejected", file, "x\n"))
+	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), snapshotsDir)}
+	pending := filepath.Join(store.Dir, "pending")
+	old := time.Now().Add(-25 * time.Hour)
+	entries, _ := os.ReadDir(pending)
+	for _, e := range entries {
+		os.Chtimes(filepath.Join(pending, e.Name()), old, old)
+	}
+	logEvent(t, desktopWrite("preToolUse", "next", file, "a\nb\n"))
+	writeFile(t, file, "a\nb\n")
+	logEvent(t, desktopWrite("postToolUse", "next", file, "a\nb\n"))
+	if err := store.Prune(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := os.ReadDir(pending); len(entries) != 1 || len(left) != 0 {
+		t.Errorf("%d saved, %d left", len(entries), len(left))
 	}
 }
 
@@ -593,5 +847,60 @@ func TestDelayedRunStopsIfUpgradeRequired(t *testing.T) {
 	runDelayed(t, desktopTurnIn(t, repo))
 	if n := requests.Load(); n != 1 {
 		t.Errorf("%d request(s), want 1", n)
+	}
+}
+
+// A result in a form we don't know doesn't lose the edit: the file has it.
+func TestLogHookGrokUnknownResult(t *testing.T) {
+	const before, after = "x = f(1)\nhuman = 1\n", "x = f(2)\nhuman = 1\n"
+	for _, tc := range []struct{ name, tool, input, result string }{
+		{"no text", "write", `{"file_path":FILE,"content":AFTER}`, `{"EditsApplied":{"absolute_path":FILE,"hunks":[]}}`},
+		{"another tool, no text", "StrReplace", `{"file_path":FILE}`, `{"EditsApplied":{"absolute_path":FILE}}`},
+		{"another tool, part of a line", "StrReplace", `{"file_path":FILE}`, `{"EditsApplied":{"absolute_path":FILE,"old_string":"1","new_string":"2"}}`},
+		{"another tool, deletes part of a line", "StrReplace", `{"file_path":FILE}`, `{"EditsApplied":{"absolute_path":FILE,"old_string":"1","new_string":""}}`},
+		{"another tool, one side", "StrReplace", `{"file_path":FILE}`, `{"EditsApplied":{"absolute_path":FILE,"old_string":"x = f(1)\n","new_text":"x = f(2)\n"}}`},
+		{"unknown details", "write", `{"file_path":FILE,"content":AFTER}`, `{"EditsApplied":{"absolute_path":FILE,"edits":{"details":[{"was":"1"}]}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, path := cursorLab(t)
+			file := filepath.Join(repo, "a.py")
+			writeFile(t, file, before)
+			fill := strings.NewReplacer("FILE", quoted(file), "AFTER", quoted(after)).Replace
+			logEvent(t, grokTool("PreToolUse", tc.tool, "u", fill(tc.input), ""))
+			writeFile(t, file, after)
+			logEvent(t, grokTool("PostToolUse", tc.tool, "u", fill(tc.input), `,"tool_response":`+fill(tc.result)))
+			s := foldLog(t, path)
+			if len(s.Edits) != 1 || s.AILines() != 1 || !reflect.DeepEqual(s.Edits[0].Hunks[0][0], "+x = f(2)") {
+				t.Errorf("edits %+v, %d AI lines", s.Edits, s.AILines())
+			}
+		})
+	}
+}
+
+// An Execute cell's replacement of whole lines is in its input, if the file is too large to save.
+func TestLogHookGrokCellReplacesInLargeFile(t *testing.T) {
+	repo, path := cursorLab(t)
+	file, large := filepath.Join(repo, "a.py"), strings.Repeat("human = 1\n", 1<<17)
+	input := fmt.Sprintf(`{"file_path":%s,"old_string":"x = 1\n","new_string":"x = 2\n"}`, quoted(file))
+	writeFile(t, file, "x = 1\n"+large)
+	logEvent(t, grokTool("PreToolUse", "search_replace", "u", input, ""))
+	writeFile(t, file, "x = 2\n"+large)
+	logEvent(t, grokTool("PostToolUse", "search_replace", "u", input, `,"tool_response":"{\"success\":true}"`))
+	if s := foldLog(t, path); len(s.Edits) != 1 || s.AILines() != 1 {
+		t.Errorf("edits %+v, %d AI lines", s.Edits, s.AILines())
+	}
+}
+
+// Lines that a formatter only reformatted before the hook read the file aren't the agent's.
+func TestLogHookCursorEditThenFormatted(t *testing.T) {
+	repo, path := cursorLab(t)
+	file, input := filepath.Join(repo, "a.js"), `{"path":FILE}`
+	input = strings.ReplaceAll(input, "FILE", quoted(file))
+	writeFile(t, file, "f(){\nreturn 1\n}\n")
+	logEvent(t, desktopTool("preToolUse", "StrReplace", "u", input, `{}`))
+	writeFile(t, file, "f() {\n  added(2)\n  return 1\n}\n")
+	logEvent(t, desktopTool("postToolUse", "StrReplace", "u", input, `{}`))
+	if s := foldLog(t, path); s.AILines() != 1 {
+		t.Errorf("%d AI lines in %+v, want the added one alone", s.AILines(), s.Edits)
 	}
 }

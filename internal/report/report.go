@@ -673,6 +673,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				s.Root = root
 			}
 			s.countUnrecorded(ev.Tool.UseID, rec.Snapshot)
+			unchanged := ev.Tool.BeforeUnknown && (rec.Snapshot == "" || rec.Snapshot == events.SnapshotUnchanged) && len(rec.Changes) == 0
 			if rec.Snapshot == events.SnapshotNoOriginal {
 				s.EditsUnrecorded++
 			}
@@ -717,11 +718,15 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				s.Ended = true
 			case "PostToolUse", "PostToolUseFailure":
 				var edits []attribution.Edit
-				if !ev.Tool.Edits || len(rec.Changes) == 0 && rec.Snapshot != events.SnapshotNoOriginal { // else log-hook found the edit
+				compared := len(rec.Changes) > 0 || rec.Snapshot == events.SnapshotNoOriginal || rec.Snapshot == events.SnapshotUnchanged
+				if !ev.Tool.Edits || !compared {
 					edits = ag.Edits(rec.Event, loc.locateIn(s))
 				}
 				tool := Tool{At: at, Name: ev.Tool.Name, File: ev.Tool.File, Command: ev.Tool.Command,
 					Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode}
+				if unchanged && ev.Tool.Content == nil || ev.Tool.Edits && tool.Status == agent.StatusFailed && len(rec.Changes) > 0 {
+					tool.Status = "" // it may have failed: the payload doesn't say in a form we know
+				}
 				if tool.File == "" && len(edits) > 0 { // e.g. a patch, which names its files inside
 					tool.File = filepath.Join(edits[0].Root, filepath.FromSlash(edits[0].Path))
 				}
@@ -947,7 +952,7 @@ func (s *Session) addEdit(e Edit, after string, afterKnown bool) {
 	}
 	present := map[string]int{}
 	for _, l := range strings.Split(after, "\n") {
-		present[l]++
+		present[strings.TrimSuffix(l, "\r")]++
 	}
 	n := 0
 	for _, prev := range s.Edits {
@@ -955,7 +960,7 @@ func (s *Session) addEdit(e Edit, after string, afterKnown bool) {
 			continue
 		}
 		for _, l := range addedLines(prev) {
-			if present[l] > 0 {
+			if l = strings.TrimSuffix(l, "\r"); present[l] > 0 {
 				present[l]--
 				n++
 			}

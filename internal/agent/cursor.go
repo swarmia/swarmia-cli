@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -69,14 +70,17 @@ type cursorPayload struct {
 	ToolUseID      string `json:"tool_use_id"`
 	IsInterrupt    bool   `json:"is_interrupt"`
 	ToolInput      struct {
-		FilePath   string  `json:"file_path"`
-		TargetFile string  `json:"target_file"` // read_file
-		Command    string  `json:"command"`
-		Cwd        string  `json:"cwd"`
-		Content    *string `json:"content"`
-		OldString  string  `json:"old_string"`
-		NewString  string  `json:"new_string"`
-		ReplaceAll bool    `json:"replace_all"`
+		FilePath   string `json:"file_path"`
+		TargetFile string `json:"target_file"` // read_file
+		// The names under grok's Cursor preset; other tools' path may be a directory.
+		Path           string  `json:"path"`
+		TargetNotebook string  `json:"target_notebook"`
+		Command        string  `json:"command"`
+		Cwd            string  `json:"cwd"`
+		Content        *string `json:"content"`
+		OldString      string  `json:"old_string"`
+		NewString      string  `json:"new_string"`
+		ReplaceAll     bool    `json:"replace_all"`
 	} `json:"tool_input"`
 
 	// The desktop app's.
@@ -111,8 +115,9 @@ func parseCursor(payload []byte) (Event, bool) {
 	if p.ToolName != "" {
 		kind := attribution.CursorToolKind(p.ToolName)
 		ev.Tool = Tool{Name: p.ToolName, UseID: p.ToolUseID, Command: p.ToolInput.Command,
-			Shell: p.ToolName == "Shell" || p.ToolName == "run_terminal_command",
-			Edits: kind != attribution.CursorOther, SaveBefore: kind != attribution.CursorOther}
+			Shell:      p.ToolName == "Shell" || p.ToolName == "run_terminal_command",
+			Edits:      kind != attribution.CursorOther && kind != attribution.CursorUnknown,
+			SaveBefore: kind != attribution.CursorOther}
 		switch in := p.ToolInput; {
 		case p.InputTruncated:
 		case kind == attribution.CursorRewrite:
@@ -141,9 +146,10 @@ func parseCursor(payload []byte) (Event, bool) {
 
 // file is the absolute path of the file a tool call works on, "" if it names none.
 func (p *cursorPayload) file(cwd string) string {
-	path := p.ToolInput.FilePath
-	if path == "" {
-		path = p.ToolInput.TargetFile
+	in := p.ToolInput
+	path := cmp.Or(in.FilePath, in.TargetFile)
+	if path == "" && attribution.CursorToolKind(p.ToolName) != attribution.CursorOther {
+		path = cmp.Or(in.Path, in.TargetNotebook)
 	}
 	switch {
 	case path == "" || filepath.IsAbs(path):
@@ -226,20 +232,31 @@ func parseGrokCLI(ev *Event, p *cursorPayload) {
 			TimedOut bool   `json:"timed_out"`
 		}
 		_ = json.Unmarshal(p.ToolResponse, &r) // some results are plain strings
+		var message string
+		var cell struct { // an Execute cell's calls have their result as JSON in a string
+			ExitCode *int `json:"exitCode"`
+		}
+		if json.Unmarshal(p.ToolResponse, &message) == nil {
+			_ = json.Unmarshal([]byte(message), &cell)
+		}
 		switch {
 		case t.Shell && r.Type == "BackgroundTaskStarted":
 			t.Running, t.Status = true, ""
 		case t.Shell && (r.ExitCode != nil && *r.ExitCode != 0 || r.Signal != nil || r.TimedOut):
 			t.Status, t.ExitCode = StatusFailed, r.ExitCode
+		case t.Shell && cell.ExitCode != nil:
+			if *cell.ExitCode != 0 {
+				t.Status, t.ExitCode = StatusFailed, cell.ExitCode
+			}
 		case t.Shell && p.ResultTruncated && r.ExitCode == nil:
 			t.Status = "" // the exit code was cut off
 		case t.Edits:
-			if _, ok := attribution.ParseCursorApplied(p.ToolResponse); ok {
+			if applied, ok := attribution.ParseCursorApplied(p.ToolResponse); ok && applied.HasText() &&
+				(t.Content != nil || t.Replace != nil || applied.WholeLines()) {
 				break
 			}
-			if !p.ResultTruncated {
-				var message string
-				if json.Unmarshal(p.ToolResponse, &message) == nil && message != "" {
+			if !p.ResultTruncated && !attribution.CursorCellSucceeded(p.ToolResponse) && (t.Name == "write" || t.Name == "search_replace") {
+				if message != "" {
 					t.Status = StatusFailed // the result is what went wrong
 					break
 				}

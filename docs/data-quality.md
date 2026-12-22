@@ -83,6 +83,15 @@ the commit it applies (a `break`) is not recorded on purpose (`snapshot:
 git-operation`). If the copy of a file from before the command is missing or
 couldn't be made, that file's changes are left out (`snapshot: failed`).
 
+### Edits found by comparing the file can include others' lines
+
+**Skews:** `ai_lines_generated` and `ai_lines_committed` up.
+
+Some of Grok Build's edit tools have payloads that don't say what they changed. The
+file is then compared with its content from before the call, so lines that a
+formatter or the developer saved in the meantime count as the agent's. See
+[cursor.md](cursor.md#other-edit-tools).
+
 ### Other recording gaps
 
 - **Parallel shell commands and human saves while a command runs** are

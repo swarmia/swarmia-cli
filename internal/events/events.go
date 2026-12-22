@@ -57,7 +57,7 @@ type Record struct {
 	// tool's, it holds the edit instead of the payload, which may lack part of it.
 	Changes []FileChange `json:"changes,omitempty"`
 	// Snapshot, on the records of a shell command (or an edit tool, see
-	// SnapshotNoOriginal), says why its changes weren't looked for:
+	// SnapshotNoOriginal and SnapshotUnchanged), says why its changes weren't looked for:
 	// SnapshotReadOnly, or SnapshotOverBudget / SnapshotSkipped /
 	// SnapshotFailed / SnapshotGitOperation / SnapshotBackground when they
 	// went unrecorded, all of them or those in some worktree or file. Older
@@ -94,6 +94,9 @@ const (
 	// SnapshotNoOriginal, on an edit tool's record: its payload doesn't say what it
 	// replaced, and the file's content from before isn't known either.
 	SnapshotNoOriginal = "no-original"
+	// SnapshotUnchanged, on an edit tool's record: compared with before, the file has no
+	// new lines, or another call's record already has them.
+	SnapshotUnchanged = "unchanged"
 )
 
 // FileChange is one file a shell command or an edit tool changed: its worktree
