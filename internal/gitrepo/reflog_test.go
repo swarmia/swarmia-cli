@@ -9,6 +9,18 @@ import (
 	"time"
 )
 
+// locallyCreated is every worktree's created commits together.
+func locallyCreated(r Repo, since time.Time) (map[string]bool, error) {
+	byWorktree, err := r.CommitsCreatedByWorktree(since)
+	created := map[string]bool{}
+	for _, shas := range byWorktree {
+		for sha := range shas {
+			created[sha] = true
+		}
+	}
+	return created, err
+}
+
 func TestLocallyCreatedCommits(t *testing.T) {
 	upstream := initRepo(t) // stands in for a teammate's clone
 	git(t, upstream, "commit", "-q", "--allow-empty", "-m", "teammate work")
@@ -44,7 +56,7 @@ func TestLocallyCreatedCommits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := r.LocallyCreatedCommits(time.Now().Add(-time.Hour))
+	got, err := locallyCreated(r, time.Now().Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,15 +76,38 @@ func TestLocallyCreatedCommits(t *testing.T) {
 	}
 
 	// Entries older than since are ignored.
-	if old, _ := r.LocallyCreatedCommits(time.Now().Add(time.Hour)); len(old) != 0 {
+	if old, _ := locallyCreated(r, time.Now().Add(time.Hour)); len(old) != 0 {
 		t.Errorf("entries from before since: %v", old)
+	}
+}
+
+func TestCommitsCreatedByWorktree(t *testing.T) {
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	repo := initRepo(t)
+	git(t, repo, "commit", "-q", "--allow-empty", "-m", "in main")
+	inMain := git(t, repo, "rev-parse", "HEAD")
+	wt := filepath.Join(dir, "wt")
+	git(t, repo, "worktree", "add", "-q", wt, "-b", "side")
+	git(t, wt, "commit", "-q", "--allow-empty", "-m", "in the worktree")
+	inWorktree := git(t, wt, "rev-parse", "HEAD")
+
+	got, err := mustFind(t, repo).CommitsCreatedByWorktree(time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainKey, wtKey := mustFind(t, repo).WorktreeKey(), mustFind(t, wt).WorktreeKey()
+	if !got[mainKey][inMain] || got[mainKey][inWorktree] {
+		t.Errorf("main worktree created %v, want %s only", got[mainKey], inMain[:7])
+	}
+	if !got[wtKey][inWorktree] || got[wtKey][inMain] {
+		t.Errorf("linked worktree created %v, want %s only", got[wtKey], inWorktree[:7])
 	}
 }
 
 func TestLocallyCreatedCommitsWithoutReflog(t *testing.T) {
 	repo := initRepo(t)
 	os.RemoveAll(filepath.Join(repo, ".git", "logs"))
-	got, err := mustFind(t, repo).LocallyCreatedCommits(time.Time{})
+	got, err := locallyCreated(mustFind(t, repo), time.Time{})
 	if err != nil || len(got) != 0 {
 		t.Errorf("got %v, %v; want empty, nil", got, err)
 	}

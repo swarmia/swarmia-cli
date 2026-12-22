@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -453,5 +454,76 @@ func TestFoldSpellsWorktreesOnce(t *testing.T) {
 	}
 	if got := commitFiles(s); len(got) != 1 || got[0].SHA != sha || got[0].Root != aimo.root {
 		t.Errorf("commits = %+v, want %s once", got, sha[:7])
+	}
+}
+
+// Two sessions solve the same task in two worktrees of one clone (best-of-N),
+// and each worktree commits its own session's code. Boilerplate lines match
+// either commit, but a session is only credited with the commit made from the
+// worktree it worked in.
+func TestSessionIsNotCreditedWithAnotherWorktreesCommit(t *testing.T) {
+	main := newFixture(t)
+	main.commit(t0.Add(-time.Hour), "me@example.com", "base", map[string]string{"README": "hi\n"})
+	wtPath := filepath.Join(t.TempDir(), "wt")
+	main.git(t0.Add(-time.Hour), "me@example.com", "worktree", "add", "-q", "-b", "other", wtPath)
+	wtPath, _ = filepath.EvalSymlinks(wtPath)
+	wt := &fixture{t: t, root: wtPath}
+
+	mine := "package calc\n\n// Add returns the sum.\nfunc Add(a, b int) int {\n\treturn a + b\n}\n\nfunc Sub(a, b int) int {\n\treturn a - b\n}\n"
+	theirs := "package calc\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n\n// Mul returns the product.\nfunc Mul(a, b int) int {\n\treturn a * b\n}\n"
+
+	var recs []events.Record
+	writeEvent(t, &recs, t0, main.root, writeTool(filepath.Join(main.root, "calc.go"), mine))
+	raw, _ := json.Marshal(map[string]any{"session_id": "sess-2", "hook_event_name": "PostToolUse", "tool_name": "Write",
+		"tool_input": map[string]any{"file_path": filepath.Join(wt.root, "calc.go"), "content": theirs}})
+	recs = append(recs, events.Record{LoggedAt: t0.Add(time.Second).Format(time.RFC3339), Event: raw, Git: &events.Git{Root: wt.root}})
+	mineSHA := main.commit(t0.Add(time.Minute), "me@example.com", "mine", map[string]string{"calc.go": mine})
+	theirsSHA := wt.commit(t0.Add(2*time.Minute), "me@example.com", "theirs", map[string]string{"calc.go": theirs})
+
+	sessions, err := Build(recs, Options{FallbackRoot: main.root, AuthorEmail: emailIs("me@example.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"sess-1": mineSHA, "sess-2": theirsSHA}
+	for _, s := range sessions {
+		var got []string
+		for _, c := range s.Commits() {
+			got = append(got, c.SHA)
+		}
+		if !reflect.DeepEqual(got, []string{want[s.ID]}) {
+			t.Errorf("%s credited with %v, want only %s (mine %s, theirs %s)", s.ID, commitFiles(s), want[s.ID][:7], mineSHA[:7], theirsSHA[:7])
+		}
+	}
+}
+
+// A session's work in a worktree, squash-merged into the main checkout where
+// no session edited the file, is still the session's: the squash commit was
+// created in another worktree, but no other session's work can be in it.
+func TestSquashMergeWhileTheWorktreeExistsIsCredited(t *testing.T) {
+	main := newFixture(t)
+	main.commit(t0.Add(-time.Hour), "me@example.com", "base", map[string]string{"README": "hi\n"})
+	wtPath := filepath.Join(t.TempDir(), "wt")
+	main.git(t0.Add(-time.Hour), "me@example.com", "worktree", "add", "-q", "-b", "feature", wtPath)
+	wtPath, _ = filepath.EvalSymlinks(wtPath)
+	wt := &fixture{t: t, root: wtPath}
+	code := lines(3, "var fromWorktree%d = \"agent\"")
+
+	var recs []events.Record
+	writeEvent(t, &recs, t0, wt.root, writeTool(filepath.Join(wt.root, "code.go"), code))
+	wt.commit(t0.Add(time.Minute), "me@example.com", "wip", map[string]string{"code.go": code})
+	main.git(t0.Add(2*time.Minute), "me@example.com", "merge", "-q", "--squash", "feature")
+	main.git(t0.Add(2*time.Minute), "me@example.com", "commit", "-q", "-m", "squashed")
+	squash := main.git(t0, "me@example.com", "rev-parse", "HEAD")
+
+	sessions, err := Build(recs, Options{FallbackRoot: main.root, AuthorEmail: emailIs("me@example.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range sessions[0].Commits() {
+		got = append(got, c.SHA)
+	}
+	if !slices.Contains(got, squash) {
+		t.Errorf("commits = %+v, want to include the squash commit %s", commitFiles(sessions[0]), squash[:7])
 	}
 }
