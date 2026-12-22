@@ -139,6 +139,10 @@ type Turn struct {
 	// ended it with: its final reply, not its narration between tool calls.
 	EndedAt  *time.Time `json:"ended_at,omitempty"`
 	Response string     `json:"response,omitempty"`
+	// ReplyKey is set while the reply is yet to be read from the agent's
+	// transcript, for agents whose Stop doesn't carry it (see UpdateUsage).
+	// Older binaries drop it, losing only that reply.
+	ReplyKey string `json:"reply_key,omitempty"`
 }
 
 // PromptCount counts the developer's prompts: turns that weren't automatic.
@@ -419,7 +423,7 @@ func Build(recs []events.Record, opts Options) ([]*Session, error) {
 	sessions := map[string]*Session{}
 	Fold(sessions, recs, opts.FallbackRoot)
 	list := sortedSessions(sessions)
-	UpdateUsage(list)
+	UpdateUsage(list, time.Now())
 	if err := Attribute(list, opts, time.Now()); err != nil {
 		return nil, err
 	}
@@ -476,14 +480,11 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					var p struct {
-						SessionID string `json:"session_id"`
+					id := agent.RecordSessionID(rec.Agent, rec.Event)
+					if !failed[id] {
+						errlog.Panic(FailedFold, id, r, debug.Stack())
 					}
-					_ = json.Unmarshal(rec.Event, &p)
-					if !failed[p.SessionID] {
-						errlog.Panic(FailedFold, p.SessionID, r, debug.Stack())
-					}
-					failed[p.SessionID] = true
+					failed[id] = true
 				}
 			}()
 			ag := agent.OfRecord(rec.Agent)
@@ -574,6 +575,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 					if ev.Response != "" {
 						t.Response = ev.Response
 					}
+					t.ReplyKey = ev.ReplyKey
 				}
 			case "SessionEnd":
 				s.Ended = true
@@ -647,7 +649,7 @@ func (s *Session) countUnrecorded(id, marker string) {
 	switch marker {
 	case events.SnapshotSkipped:
 		skipped = true
-	case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation:
+	case events.SnapshotOverBudget, events.SnapshotFailed, events.SnapshotGitOperation, events.SnapshotBackground:
 	default:
 		return
 	}
@@ -980,10 +982,11 @@ func repoKeyOf(root string) string {
 	return root
 }
 
-// UpdateUsage reads new token usage from each session's transcript. It is
-// cheap for transcripts that haven't grown (a stat per file). Errors only mean
-// the counts lag; they are retried on the next run.
-func UpdateUsage(sessions []*Session) {
+// UpdateUsage reads new token usage from each session's transcript, and the
+// replies of turns whose Stop didn't carry them (Copilot's). It is cheap for
+// transcripts that haven't grown (a stat per file). Errors only mean the
+// counts lag; they are retried on the next run.
+func UpdateUsage(sessions []*Session, now time.Time) {
 	for _, s := range sessions {
 		if s.TranscriptPath == "" {
 			continue
@@ -1001,7 +1004,65 @@ func UpdateUsage(sessions []*Session) {
 			s.Usage = &usage.Tracker{}
 			_ = json.Unmarshal(before, s.Usage)
 		}
+		for i := range s.Turns {
+			t := &s.Turns[i]
+			if t.ReplyKey == "" {
+				continue
+			}
+			if reply, ok := s.Usage.TakeReply(t.ReplyKey); ok {
+				if reply != "" {
+					t.Response = reply
+				}
+				t.ReplyKey = ""
+			}
+		}
+		// A reply read before its Stop was folded is taken by the next run.
+		s.Usage.DropReplies(now.Add(-replyRetention))
 	}
+}
+
+// replyRetention is how long a reply no turn has taken is kept.
+const replyRetention = time.Hour
+
+// Copilot writes a turn's end to its events a few hundred milliseconds after
+// its Stop hook runs, and a headless session only when it shuts down, after
+// its SessionEnd hook: the run that hook starts can read the events first. So
+// a run waits up to replyWait, reading again every replyPoll, for the replies
+// of turns that ended within replyRecent.
+var (
+	replyWait   = 3 * time.Second
+	replyPoll   = 250 * time.Millisecond
+	replyRecent = 10 * time.Second
+)
+
+// awaitReplies reads usage again until no turn that ended lately waits for its
+// reply, or replyWait runs out.
+func awaitReplies(sessions []*Session, now time.Time) {
+	deadline := time.Now().Add(replyWait)
+	for {
+		var waiting []*Session
+		for _, s := range sessions {
+			if s.awaitsReply(now) {
+				waiting = append(waiting, s)
+			}
+		}
+		if len(waiting) == 0 || !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(replyPoll)
+		UpdateUsage(waiting, now)
+	}
+}
+
+// awaitsReply reports whether one of the session's turns ended lately and
+// its reply isn't in the transcript yet.
+func (s *Session) awaitsReply(now time.Time) bool {
+	for _, t := range s.Turns {
+		if t.ReplyKey != "" && now.Sub(usage.ReplyKeyTime(t.ReplyKey)) < replyRecent {
+			return true
+		}
+	}
+	return false
 }
 
 // ownCommits keeps the commits that are the user's: authored with their

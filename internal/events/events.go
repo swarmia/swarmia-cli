@@ -48,9 +48,9 @@ type Record struct {
 	Changes []FileChange `json:"changes,omitempty"`
 	// Snapshot, on a shell command's records, says why its changes weren't
 	// looked for: SnapshotReadOnly, or SnapshotOverBudget / SnapshotSkipped /
-	// SnapshotFailed / SnapshotGitOperation when they went unrecorded, all of
-	// them or those in some worktree or file. Older binaries ignore it, losing
-	// only that.
+	// SnapshotFailed / SnapshotGitOperation / SnapshotBackground when they
+	// went unrecorded, all of them or those in some worktree or file. Older
+	// binaries ignore it, losing only that.
 	Snapshot string `json:"snapshot,omitempty"`
 	// Snapshotted, on a shell command's records, lists the worktree roots it
 	// was snapshotted in (see snapshot.Scope): its changes anywhere else went
@@ -73,6 +73,9 @@ const (
 	// SnapshotGitOperation: the command left a rebase or the like stopped
 	// without naming the commit it applies (see snapshot.ErrUnknownSource).
 	SnapshotGitOperation = "git-operation"
+	// SnapshotBackground: the command outlived its tool call, so its edits
+	// can't be separated from later work.
+	SnapshotBackground = "background"
 )
 
 // FileChange is one file a shell command changed: its worktree (Root, empty

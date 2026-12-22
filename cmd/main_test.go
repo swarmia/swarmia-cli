@@ -23,6 +23,7 @@ func TestMain(m *testing.M) {
 		"HOME":              home,
 		"CLAUDE_CONFIG_DIR": filepath.Join(home, ".claude"),
 		"CODEX_HOME":        filepath.Join(home, ".codex"),
+		"COPILOT_HOME":      filepath.Join(home, ".copilot"),
 		"XDG_CONFIG_HOME":   filepath.Join(home, ".config"),
 		"SWARMIA_STATE_DIR": filepath.Join(home, "state"),
 	} {
@@ -33,6 +34,8 @@ func TestMain(m *testing.M) {
 	for _, k := range agent.WrapperEnv() {
 		os.Unsetenv(k)
 	}
+	os.Unsetenv("COPILOT_PROJECT_DIR")
+	os.Unsetenv("GROK_HOOK_EVENT")
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

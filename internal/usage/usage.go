@@ -25,6 +25,12 @@
 // and reasoning within output tokens; Totals follows Claude's convention, input
 // tokens excluding cache reads.
 //
+// GitHub Copilot writes a session's events to
+// ~/.copilot/session-state/<session>/events.jsonl, with a session.usage_record
+// event per model request, its subagents' too (marked with their agentId).
+// Copilot counts cache reads and writes within input tokens, and reasoning
+// within output tokens.
+//
 // Cost isn't computed here: prices change and depend on contracts, so the
 // server derives cost from these counts.
 package usage
@@ -77,6 +83,7 @@ type Format int
 const (
 	ClaudeTranscript Format = iota // Claude Code's session transcript
 	CodexRollout                   // Codex's session rollout
+	CopilotEvents                  // GitHub Copilot's session events
 )
 
 // Tracker accumulates usage across a session's transcript files.
@@ -96,6 +103,7 @@ type fileState struct {
 	Recount bool `json:"recount,omitempty"`
 	claudeState
 	codexState
+	copilotState
 }
 
 // claudeState is the last response counted, whose further content blocks
@@ -203,6 +211,37 @@ func (t *Tracker) Totals() []Totals {
 		return out[a].Speed < out[b].Speed
 	})
 	return out
+}
+
+// TakeReply returns the reply of the Copilot turn that ended at key (see
+// ReplyKey), "" if it ended without one, and forgets it. ok is false if the
+// turn's end isn't in its events yet.
+func (t *Tracker) TakeReply(key string) (reply string, ok bool) {
+	for _, st := range t.Files {
+		if st == nil {
+			continue
+		}
+		if reply, ok = st.Replies[key]; ok {
+			delete(st.Replies, key)
+			return reply, true
+		}
+	}
+	return "", false
+}
+
+// DropReplies forgets the replies of turns that ended before the given time
+// and that no turn took: ones whose Stop wasn't logged.
+func (t *Tracker) DropReplies(before time.Time) {
+	for _, st := range t.Files {
+		if st == nil {
+			continue
+		}
+		for key := range st.Replies {
+			if ReplyKeyTime(key).Before(before) {
+				delete(st.Replies, key)
+			}
+		}
+	}
 }
 
 // Skills returns the skills the developer invoked, in order.
@@ -378,9 +417,13 @@ func (st *fileState) read(path string, format Format, subagent bool, since time.
 		st.Totals = map[string]*Totals{}
 	}
 	for _, line := range bytes.Split(data[:end], []byte("\n")) {
-		if format == CodexRollout {
+		switch format {
+		case CodexRollout:
 			st.codexLine(line)
-		} else {
+		case CopilotEvents:
+			st.copilotLine(line)
+			st.copilotTurnLine(line)
+		default:
 			st.claudeLine(line, subagent, since)
 		}
 	}

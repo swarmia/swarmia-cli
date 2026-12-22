@@ -681,6 +681,83 @@ func TestProcessIsolatesSessionsThatPanic(t *testing.T) {
 	}
 }
 
+func TestFoldLogPersistsCopilotParentForChildOnlyBatches(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	st := Store{Dir: filepath.Join(dir, "sessions")}
+	record := func(tool string) events.Record {
+		return events.Record{Agent: "copilot", LoggedAt: t0.Format(time.RFC3339),
+			Event: json.RawMessage(fmt.Sprintf(`{"hook_event_name":"PostToolUse","session_id":"child","parent_agent_id":"parent","tool_name":%q}`, tool))}
+	}
+	a, b := record("Read"), record("Glob")
+	writeLog(t, path, []events.Record{a})
+	if err := os.WriteFile(st.Dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := foldLog(path, &st, map[string]*Session{}, nil, "", time.Now()); err == nil {
+		t.Fatal("wanted a save failure before truncating a child-only batch")
+	}
+	if err := os.Remove(st.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := foldLog(path, &st, map[string]*Session{}, nil, "", time.Now()); err != nil || n != 1 {
+		t.Fatalf("retry folded %d, %v; want one preserved event", n, err)
+	}
+	loadParent := func() *Session {
+		t.Helper()
+		sessions, _, err := st.List()
+		if err != nil || len(sessions) != 1 || sessions[0].ID != "parent" {
+			t.Fatalf("want saved parent session only, got %+v, %v", sessions, err)
+		}
+		return sessions[0]
+	}
+	parent := loadParent()
+	if len(parent.Tools) != 1 || parent.LastBatch == "" {
+		t.Fatalf("child-only batch wasn't saved with its replay marker: %+v", parent)
+	}
+	writeLog(t, path, []events.Record{a}) // replay after interruption between save and truncate
+	if _, err := foldLog(path, &st, map[string]*Session{"parent": parent}, nil, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	parent = loadParent()
+	if len(parent.Tools) != 1 {
+		t.Fatalf("replayed batch duplicated tools: %+v", parent.Tools)
+	}
+	writeLog(t, path, []events.Record{b, a}) // a duplicate later in a new batch is not a replay
+	if _, err := foldLog(path, &st, map[string]*Session{"parent": parent}, nil, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if parent = loadParent(); !slices.ContainsFunc(parent.Tools, func(tool Tool) bool { return tool.Name == "Glob" }) {
+		t.Fatalf("new child event was lost: %+v", parent.Tools)
+	}
+}
+
+func TestFoldLogRetainsCopilotChildEventsOnParentFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	rec := events.Record{Agent: "copilot", LoggedAt: t0.Format(time.RFC3339),
+		Event: json.RawMessage(`{"hook_event_name":"PostToolUse","session_id":"child","parent_agent_id":"parent","tool_name":"Read"}`)}
+	writeLog(t, path, []events.Record{rec})
+	stageHook = func(code string, s *Session, after bool) {
+		if code == FailedFold && s.ID == "parent" && after {
+			panic("test fold failure")
+		}
+	}
+	t.Cleanup(func() { stageHook = nil })
+	st := Store{Dir: filepath.Join(dir, "sessions")}
+	sessions := map[string]*Session{}
+	if n, err := foldLog(path, &st, sessions, nil, "", time.Now()); err != nil || n != 0 {
+		t.Fatalf("folded=%d, err=%v; want failing parent event retained", n, err)
+	}
+	if s := sessions["parent"]; s == nil || !slices.Contains(s.Failed, FailedFold) || len(s.Tools) != 0 {
+		t.Fatalf("want parent rolled back and marked failed: %+v", s)
+	}
+	stageHook = nil
+	if n, err := foldLog(path, &st, sessions, nil, "", time.Now()); err != nil || n != 1 {
+		t.Fatalf("retry folded=%d, err=%v; want the preserved child event", n, err)
+	}
+}
+
 // A session whose attribution panics keeps the attribution of the last run
 // that succeeded.
 func TestProcessKeepsLastAttributionWhenItPanics(t *testing.T) {
@@ -1268,5 +1345,44 @@ func TestListLeavesUndecodableNewerFormats(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(st.Dir); len(left) != 1 || left[0].Name() != "sess-1.json" {
 		t.Errorf("files = %v, want sess-1.json alone", left)
+	}
+}
+
+// A run that reads Copilot's events before they have the turn's end, as the
+// one its SessionEnd hook starts can, waits a little for it.
+func TestProcessAwaitsCopilotReply(t *testing.T) {
+	replyPoll = 10 * time.Millisecond
+	t.Cleanup(func() { replyPoll = 250 * time.Millisecond })
+	state := t.TempDir()
+	logPath := filepath.Join(state, "events.jsonl")
+	transcript := filepath.Join(t.TempDir(), "events.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"type":"user.message","data":{"content":"fix it"}}`+"\n"+
+		`{"type":"assistant.message","data":{"content":"Fixed."}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stopped := t0.Add(time.Minute)
+	record := func(at time.Time, payload string) events.Record {
+		return events.Record{LoggedAt: at.Format(time.RFC3339), Agent: "copilot", Event: json.RawMessage(payload)}
+	}
+	writeLog(t, logPath, []events.Record{
+		record(t0, `{"hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"`+t0.Format(time.RFC3339Nano)+`","prompt":"fix it"}`),
+		record(stopped, `{"hook_event_name":"Stop","session_id":"s","timestamp":"`+stopped.Format(time.RFC3339Nano)+`","transcript_path":"`+transcript+`"}`),
+		record(stopped, `{"hook_event_name":"SessionEnd","session_id":"s","timestamp":"`+stopped.Format(time.RFC3339Nano)+`"}`),
+	})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			return
+		}
+		fmt.Fprintf(f, `{"type":"hook.start","data":{"hookType":"agentStop","input":{"sessionId":"s","timestamp":%d}}}`+"\n", stopped.UnixMilli())
+		f.Close()
+	}()
+	res, err := Process(ProcessOptions{StateDir: state, LogPath: logPath, Now: stopped.Add(time.Second)})
+	if err != nil || len(res.Sessions) != 1 || len(res.Sessions[0].Turns) != 1 {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+	if turn := res.Sessions[0].Turns[0]; turn.Response != "Fixed." || turn.ReplyKey != "" {
+		t.Errorf("turn = %+v", turn)
 	}
 }

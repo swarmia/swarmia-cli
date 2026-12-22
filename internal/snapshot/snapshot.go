@@ -245,6 +245,11 @@ func (s Store) Load(id string) (Pending, bool) {
 // found. Only the caller whose Load succeeded may call it.
 func (s Store) Discard(id string) { os.Remove(s.claimedPath(id)) }
 
+// Unclaim gives back what Load claimed for id, for another Load to find: its
+// command's changes were found but couldn't be logged. Only the caller whose
+// Load succeeded may call it.
+func (s Store) Unclaim(id string) { os.Rename(s.claimedPath(id), s.pendingPath(id)) }
+
 // Changes diffs the worktree against the snapshot taken before a command and
 // returns the lines the command authored in each file. Files the command
 // deleted contribute nothing; lines it only reformatted or restored from git
@@ -396,9 +401,10 @@ const (
 // Prune removes snapshots of commands that never reported back (the agent was
 // interrupted), the latest snapshots of worktrees and the working sets of
 // sessions that nothing has used for a while, counts of slow worktrees that
-// Before no longer skips, and the blobs no remaining snapshot refers to. A
-// file that changes between commands leaves a blob behind each time, so those
-// go soon.
+// Before no longer skips, Copilot's receipts of logged events (see
+// claimCopilotEvent in cmd) after a day, and the blobs no remaining snapshot
+// refers to. A file that changes between commands leaves a blob behind each
+// time, so those go soon.
 //
 // It reads every snapshot and may wait for pruneSettle, so it is for background
 // runs, not for hooks. It does nothing while another run prunes.
@@ -420,6 +426,7 @@ func (s Store) prune(now time.Time, settle func()) error {
 	}
 	week := now.Add(-7 * 24 * time.Hour)
 	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour))
+	removeOlderThan(filepath.Join(s.Dir, "copilot-receipts"), now.Add(-24*time.Hour))
 	removeOlderThan(filepath.Join(s.Dir, "last"), week)
 	removeOlderThan(filepath.Join(s.Dir, "sessions"), week)
 	removeOlderThan(filepath.Join(s.Dir, "slow"), now.Add(-maxSkip-slowWithin)) // past any inARow
