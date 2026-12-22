@@ -18,7 +18,7 @@ In a folder that isn't trusted, the CLI holds back the developer's own hooks too
 
 The CLI doesn't support the `statusMessage` that swarmia-cli 0.3.2 to 0.4.0 gave these hooks. It runs them, but says "Hooks loaded with 7 errors". Running a newer `install` removes it.
 
-`log-hook --agent claude-code` recognizes the payloads and logs them as Grok Build's. The desktop app's have `cursor_version`, and the CLI's have `hookEventName`. The CLI's also have a `timestamp`, which is how Copilot's payloads are recognized, so Grok Build is checked for first. A hook of your own can run `log-hook --agent cursor`.
+`log-hook --agent claude-code` recognizes the payloads and logs them as Grok Build's. The desktop app's have `cursor_version`, and the CLI's have `hookEventName`. The CLI's also have a `timestamp`, which is how Copilot's payloads are recognized, so Grok Build is checked for first. A hook of your own can run `log-hook --agent cursor`, but not every hook gets enough: with `cursor_hook_entries`, the CLI ran the hooks in `.cursor/hooks.json` without a `preToolUse` for `Write`, and some `postToolUse` payloads had only the file's path, so those edits can't be recorded. Don't add one to `.cursor/hooks.json` with `cursor_hook_entries` on if Claude Code's hooks are installed too: the CLI sends the two different payloads, so each event would count twice.
 
 If several hooks deliver an event, it is logged once. All copies have the same payload, so a receipt is kept per payload. A `tool_use_id` can't identify a call: before a `Write`, the desktop app reads the file, and both calls have the same id.
 
@@ -61,8 +61,10 @@ Payloads have Claude Code's field names next to grok's own, and grok's tool name
 - **Background commands** are logged but not compared, as their writes can't be told apart from later work.
 - **Subagents** have a session id of their own. Their transcript's path names the parent, and their events are folded into its session. If the path has another form, they are a session of their own. A subagent's first events have no transcript path yet and are left out.
 - **`Execute` cells** run JavaScript that can write files, run commands and start agents. In the unified build, each of these runs the hooks as a call of its own, and is captured like the model's own calls. The results are JSON in a string: `{"file_path":…,"success":true}` or `{"output":…,"exitCode":0}`. A write that fails is a `PostToolUseFailure`.
+- **Line endings:** for a file with CRLF, the payloads have LF. The lines are compared without their endings.
+- **Prompts of its own:** when a background task ends, grok goes on without a prompt hook, and only a `Stop` follows. That end is counted as the last turn's, and its reply replaces the one before.
 - **Turn end:** `Stop` has the reply. A second `Stop` fires when the session ends; only one with `reason: "end_turn"` ends a turn.
-- **Usage** is read from `~/.grok/agent-host/sessions/<id>/usage.json`, turn by turn. The file's session totals include the session a fork was made from. A parent's file includes its subagents' usage, which isn't told apart.
+- **Usage** is read from `~/.grok/agent-host/sessions/<id>/usage.json`, turn by turn. In our tests, grok had always written it before the `SessionEnd` hooks ran. The file's session totals include the session a fork was made from. A parent's file has its subagents' turns too. Their `turnId` names the subagent's session (`usage:<session>:…`), where the parent's own is the prompt's id, so their usage is marked as a subagent's.
 
 ## Other edit tools
 
@@ -77,10 +79,8 @@ A tool with a name we don't know is treated the same way if it names a file, but
 - The payloads of the other edit tools.
 - Whether the desktop app ever repeats a payload, for example by running the same command twice under one `tool_use_id`. The second would be taken for a copy of the first. None did in our captures.
 - What line endings the desktop app sends for a file with CRLF. If they differ from the file's, only the other differences count.
-- Whether the CLI always writes `usage.json` before its `SessionEnd` hooks run. If not, the last turn's usage waits for the next run.
 - What the desktop app's token counts are if a stop hook makes the agent go on.
 - Background commands and subagents in the desktop app. A `Shell` result without an exit code is taken as still running.
 - `sessionStart` in the desktop app, which didn't fire in our tests.
-- The CLI's older "shell route", which runs without the background service and keeps its sessions elsewhere: its usage isn't read.
-- How prompts that grok sends itself, such as when a background task ends, can be told from the developer's.
+- The CLI's older "shell route", which runs without the background service and keeps its sessions elsewhere: its usage isn't read. Its guide says that prompts grok sends itself run the prompt hooks there, so those may count as the developer's.
 - Cloud agents, and Windows.

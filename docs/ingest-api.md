@@ -242,7 +242,7 @@ responses, from before the session's `started_at`, count only in the parent.
 |---|---|---|
 | `model` | string | Model id as the agent reports it, e.g. `claude-opus-4-8` or `gpt-6` (Copilot's own ids, e.g. `claude-sonnet-5.5`, `gpt-5.6-sol`); `unknown` if a Codex rollout didn't name it. |
 | `speed` | string | `standard` or `fast` (fast mode is priced differently). Always `standard` for Codex. Accept other values. |
-| `subagent` | boolean, optional | `true` for calls made by the session's subagents (e.g. Claude Code's Task tool, Copilot's agents); absent for the main session. Not yet reported for Codex or Grok Build. |
+| `subagent` | boolean, optional | `true` for calls made by the session's subagents (e.g. Claude Code's Task tool, Copilot's agents); absent for the main session. Not yet reported for Codex, or for Grok Build's desktop app. |
 | `requests` | integer | Model calls (API responses). The Grok Build desktop app doesn't report them, so there each turn counts as one. |
 | `input_tokens` | integer | Uncached input tokens. |
 | `output_tokens` | integer | Output tokens (including thinking and reasoning). |

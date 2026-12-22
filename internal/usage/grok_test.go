@@ -67,6 +67,29 @@ func TestGrokUsage(t *testing.T) {
 	}
 }
 
+// A session's file has its subagents' turns too, each with the subagent's session in its id.
+func TestGrokSubagentUsage(t *testing.T) {
+	home := t.TempDir()
+	write(t, filepath.Join(home, "sessions", "s1", "usage.json"), `{"turns":[
+		{"turnNumber":1,"turnId":"usage:sub1:47:0:1797964675245","endedAt":"2026-12-22T18:37:55Z","modelUsage":{"grok-4.7":{"inputTokens":40,"outputTokens":4,"modelCalls":2}}},
+		{"turnNumber":1,"turnId":"usage:sub2:48:0:1797964680280","endedAt":"2026-12-22T18:38:00Z","modelUsage":{"grok-4.7":{"inputTokens":50,"outputTokens":5,"modelCalls":2}}},
+		{"turnNumber":1,"turnId":"a5b58371-c2fd","endedAt":"2026-12-22T18:38:01Z","modelUsage":{"grok-4.7":{"inputTokens":172,"outputTokens":17,"modelCalls":5}}},
+		{"turnNumber":2,"turnId":"usage:s1:49:0:1797964681000","endedAt":"2026-12-22T18:38:17Z","modelUsage":{"grok-4.7":{"inputTokens":8,"outputTokens":3,"modelCalls":1}}}
+	]}`)
+	var tr Tracker
+	err := tr.Update(GrokUsage, filepath.Join(home, "projects", "p", "agent-transcripts", "s1", "s1.jsonl"), time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Totals{
+		{Model: "grok-4.7", Speed: "standard", Requests: 6, InputTokens: 180, OutputTokens: 20},
+		{Model: "grok-4.7", Speed: "standard", Subagent: true, Requests: 4, InputTokens: 90, OutputTokens: 9},
+	}
+	if got := tr.Totals(); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
 func TestReportedUsage(t *testing.T) {
 	var tr Tracker
 	tr.Report(Totals{Model: "m", Speed: "standard", Requests: 1, InputTokens: 5, OutputTokens: 1})

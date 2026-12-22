@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,7 @@ type grokUsageFile struct {
 }
 
 type grokTurn struct {
+	TurnID     string    `json:"turnId"`
 	EndedAt    time.Time `json:"endedAt"`
 	ModelUsage map[string]struct {
 		InputTokens         int64 `json:"inputTokens"`
@@ -28,6 +30,14 @@ type grokTurn struct {
 		ReasoningTokens     int64 `json:"reasoningTokens"`
 		ModelCalls          int64 `json:"modelCalls"`
 	} `json:"modelUsage"`
+}
+
+// subagent reports whether a turn in a session's file is a subagent's. Its id names the
+// subagent's session ("usage:<session>:…"); the id of the session's own is its prompt's.
+func (t grokTurn) subagent(session string) bool {
+	rest, ok := strings.CutPrefix(t.TurnID, "usage:")
+	id, _, _ := strings.Cut(rest, ":")
+	return ok && id != "" && id != session
 }
 
 // grokUsagePath is a session's usage file, from its transcript's path:
@@ -78,8 +88,9 @@ func (t *Tracker) updateGrok(transcript string, since time.Time) error {
 		if copied(turn.EndedAt, since) {
 			continue
 		}
+		subagent := turn.subagent(filepath.Base(filepath.Dir(path)))
 		for model, u := range turn.ModelUsage {
-			st.addTotals(Totals{Model: model, Speed: "standard", Requests: u.ModelCalls,
+			st.addTotals(Totals{Model: model, Speed: "standard", Subagent: subagent, Requests: u.ModelCalls,
 				InputTokens:                max(u.InputTokens-u.CachedReadTokens-u.CacheCreationTokens, 0),
 				CacheReadInputTokens:       u.CachedReadTokens,
 				CacheCreation5mInputTokens: u.CacheCreationTokens,
