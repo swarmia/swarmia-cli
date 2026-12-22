@@ -39,10 +39,10 @@ func TestParseCursorDesktop(t *testing.T) {
 		{"shell without an exit code is still running", desktop("postToolUse", `,"tool_name":"Shell","tool_use_id":"u","tool_input":{"command":"make"},"tool_output":"{\"output\":\"\"}"`),
 			Event{Name: "PostToolUse", Tool: Tool{Name: "Shell", UseID: "u", Command: "make", Shell: true, Running: true}}},
 		{"turn end", desktop("stop", `,"model":"auto-smart","status":"completed","loop_count":0,"input_tokens":74133,"output_tokens":550,"cache_read_tokens":56064,"cache_write_tokens":1000`),
-			Event{Name: "Stop", Model: "auto-smart", Usage: &usage.Totals{Model: "auto-smart", Speed: "standard", Requests: 1,
+			Event{Name: "Stop", MayBeLast: true, Model: "auto-smart", Usage: &usage.Totals{Model: "auto-smart", Speed: "standard", Requests: 1,
 				InputTokens: 74133 - 56064 - 1000, CacheReadInputTokens: 56064, CacheCreation5mInputTokens: 1000, OutputTokens: 550}}},
 		{"stopped turn", desktop("stop", `,"model":"auto-smart","status":"aborted"`),
-			Event{Name: "StopCancelled", Model: "auto-smart"}},
+			Event{Name: "StopCancelled", MayBeLast: true, Model: "auto-smart"}},
 		{"a field of another type", desktop("preToolUse", `,"tool_name":"MCP:x","tool_use_id":"u","tool_input":{"command":["a"],"content":{}}`),
 			Event{Name: "PreToolUse", Tool: Tool{Name: "MCP:x", UseID: "u"}}},
 	} {

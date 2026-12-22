@@ -230,6 +230,8 @@ type Event struct {
 	ReplyKey string
 	// Usage is what the turn consumed, on the end of one whose payload says so.
 	Usage *usage.Totals
+	// MayBeLast is set on a turn's end in an app that may never report the session's.
+	MayBeLast bool
 	// Tool is the tool call a tool event is about.
 	Tool Tool
 }

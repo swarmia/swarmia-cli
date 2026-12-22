@@ -37,6 +37,8 @@ Both surfaces set `$CLAUDE_PROJECT_DIR`, which the installed project hooks need 
 
 A `Write` payload doesn't say what the file held before. Taking all of `content` as the agent's would credit it with lines the developer hasn't committed yet. The app waits for `preToolUse` hooks before it writes. So `log-hook` saves the file's content in the snapshot store then, and at `postToolUse` it logs the changed lines. If either content is missing or can't be compared (over 1 MiB, or binary), the edit isn't recorded, and `report` counts it.
 
+**Session end** isn't reported: `sessionEnd` didn't fire in our tests. So at a turn's end, `log-hook` starts a process (`process --delayed`) that does a run once 15 minutes have passed since the last one started, or right away if they have. One waits at a time per state directory. If Swarmia can't be reached, it waits and tries again, up to five times in all. The session is never marked ended.
+
 A native `afterFileEdit` hook would get the replaced text, but only from `.cursor/hooks.json`, and without an id that ties it to its `Write`.
 
 **Usage** comes from `stop`, which has the turn's token counts. `input_tokens` includes cache reads. The counts seem to cover every request of the turn: one with about six requests reported some six times the tokens of a single one. How many requests a turn took isn't reported, so each turn counts as one.
@@ -68,7 +70,7 @@ Payloads have Claude Code's field names next to grok's own, and grok's tool name
 - Whether the CLI always writes `usage.json` before its `SessionEnd` hooks run. If not, the last turn's usage waits for the next run.
 - What the desktop app's token counts are if a stop hook makes the agent go on.
 - Background commands and subagents in the desktop app. A `Shell` result without an exit code is taken as still running.
-- `sessionStart` and `sessionEnd` in the desktop app, which didn't fire in our tests. Its sessions are processed at turn ends.
+- `sessionStart` in the desktop app, which didn't fire in our tests.
 - The CLI's older "shell route", which runs without the background service and keeps its sessions elsewhere: its usage isn't read.
 - How prompts that grok sends itself, such as when a background task ends, can be told from the developer's.
 - Cloud agents, and Windows.

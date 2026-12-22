@@ -79,7 +79,7 @@ as a budget:
 |---|---|
 | Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file, a read of `.git/HEAD`, of a few environment variables and, for tool calls, of the `.swarmia.json` files that apply, with no `git` process |
 | Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side, or ~7 ms while a worktree is skipped because its snapshots got nowhere in that time (see below) |
-| Session end, and a turn end at most every 15 minutes | starts the background run and returns immediately |
+| Session end, and a turn end at most every 15 minutes (in the Grok Build desktop app, any turn end) | starts the background run and returns immediately |
 
 - Anything heavier — folding the log, matching edits to commits, delivery,
   deleting old snapshots — runs in a detached background process after a turn or
@@ -484,6 +484,13 @@ session that never ends, as in a container that is killed, still delivers), and
 before `report`. A lock keeps it to one run at a time: the run at session end
 waits for one in progress, since that one may have read the log before the
 session's last events, and the others skip.
+
+The Grok Build desktop app doesn't report that a session ended. After a turn
+there, one background process does the run, waiting first until 15 minutes have
+passed since the last one, so the session's last turns are delivered even if
+nobody uses an agent again. If Swarmia can't be
+reached, it tries up to four more times, 15 minutes apart. After that, the next
+run delivers them.
 
 Every run, whether it delivers or not, notes the repository and the prompt setting of
 each worktree a session worked in, and the session keeps them as they were the last

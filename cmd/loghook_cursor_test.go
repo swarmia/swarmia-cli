@@ -4,14 +4,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/swarmia/swarmia-cli/internal/deliver"
+	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
+	"github.com/swarmia/swarmia-cli/internal/fslock"
 	"github.com/swarmia/swarmia-cli/internal/report"
 )
 
@@ -250,6 +257,88 @@ func TestLogHookGrokReplacePartOfLine(t *testing.T) {
 	}
 }
 
+// The desktop app doesn't report a session's end, so a turn's end starts a run that
+// waits until one is due, and tries again if it can't deliver.
+func TestLogHookCursorDesktopTurnEndIsDelivered(t *testing.T) {
+	_, path := cursorLab(t)
+	var started []string
+	background, delayed := startBackgroundProcess, startDelayedProcess
+	startBackgroundProcess = func(_ string, wait bool) { started = append(started, fmt.Sprintf("now, wait %v", wait)) }
+	startDelayedProcess = func(string) { started = append(started, "delayed") }
+	t.Cleanup(func() { startBackgroundProcess, startDelayedProcess = background, delayed })
+
+	generation := 0
+	stop := func(status string) string {
+		generation++
+		return fmt.Sprintf(`{"session_id":"s","generation_id":"%d","hook_event_name":"stop","cursor_version":"3","status":%q}`, generation, status)
+	}
+	recent, old := time.Now(), time.Now().Add(-deliver.MinResendInterval-time.Second)
+	for _, tc := range []struct {
+		name    string
+		lastRun time.Time
+		payload string
+		want    []string
+	}{
+		{"due", old, stop("completed"), []string{"delayed"}},
+		{"cancelled, due", old, stop("aborted"), []string{"delayed"}},
+		{"not due", recent, stop("completed"), []string{"delayed"}},
+		{"cancelled, not due", recent, stop("aborted"), []string{"delayed"}},
+		{"the clock was set back", recent.Add(time.Hour), stop("completed"), []string{"delayed"}},
+		{"a tool call", recent, desktopTool("postToolUse", "Read", "c", `{}`, `{}`), nil},
+		{"the CLI, which reports session ends", recent, `{"hookEventName":"stop","hook_event_name":"Stop","session_id":"g","reason":"end_turn"}`, nil},
+	} {
+		started = nil
+		markRunStarted(filepath.Dir(path), tc.lastRun)
+		logEvent(t, tc.payload)
+		if !reflect.DeepEqual(started, tc.want) {
+			t.Errorf("%s: started %v, want %v", tc.name, started, tc.want)
+		}
+	}
+}
+
+// One run waits at a time, for as long as another ran recently.
+func TestAwaitResendDue(t *testing.T) {
+	poll := resendPoll
+	resendPoll = 5 * time.Millisecond
+	t.Cleanup(func() { resendPoll = poll })
+	dir := t.TempDir()
+	if !awaitResendDue(dir) {
+		t.Fatal("didn't proceed though nothing has run yet")
+	}
+
+	f, err := os.OpenFile(filepath.Join(dir, delayedRunLock), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	unlock, err := fslock.Lock(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if awaitResendDue(dir) {
+		t.Error("proceeded while another run waits")
+	}
+	unlock()
+
+	markRunStarted(dir, time.Now())
+	done := make(chan bool, 1)
+	go func() { done <- awaitResendDue(dir) }()
+	select {
+	case <-done:
+		t.Fatal("proceeded right after a run")
+	case <-time.After(50 * time.Millisecond):
+	}
+	markRunStarted(dir, time.Now().Add(-deliver.MinResendInterval))
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Error("didn't proceed once due")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still waiting though a run is due")
+	}
+}
+
 // grokTool is a grok CLI payload for a tool call; extra holds further fields.
 func grokTool(event, tool, id, input, extra string) string {
 	return fmt.Sprintf(`{"hookEventName":"x","session_id":"s","hook_event_name":%q,"timestamp":"2026-12-22T15:31:04Z","tool_name":%q,"tool_use_id":%q,"tool_input":%s%s}`,
@@ -405,5 +494,104 @@ func TestLogHookCursorAppendFails(t *testing.T) {
 	logEvent(t, end)
 	if s := foldLog(t, path); s.AILines() != 1 || s.EditsUnrecorded != 0 {
 		t.Errorf("%d AI lines, %d unrecorded", s.AILines(), s.EditsUnrecorded)
+	}
+}
+
+// desktopTurnIn logs a desktop turn in worktree, and returns the log's path.
+func desktopTurnIn(t *testing.T, worktree string) (path string) {
+	t.Helper()
+	background, delayed := startBackgroundProcess, startDelayedProcess
+	startBackgroundProcess, startDelayedProcess = func(string, bool) {}, func(string) {}
+	t.Cleanup(func() { startBackgroundProcess, startDelayedProcess = background, delayed })
+	projectIn(t, worktree)
+	logEvent(t, `{"session_id":"s","generation_id":"g","hook_event_name":"beforeSubmitPrompt","cursor_version":"3","prompt":"hi"}`)
+	logEvent(t, `{"session_id":"s","generation_id":"g","hook_event_name":"stop","cursor_version":"3","status":"completed"}`)
+	path, err := eventsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// runDelayed runs process as log-hook starts it at the end of a desktop turn.
+func runDelayed(t *testing.T, path string) {
+	t.Helper()
+	if err := processCmd.ParseFlags(processFlags(path, delayedFlags...)); err != nil || !processDelayed {
+		t.Fatalf("delayed %v, %v", processDelayed, err)
+	}
+	poll := resendPoll
+	resendPoll = 5 * time.Millisecond
+	t.Cleanup(func() {
+		processFile, processBackground, processWait, processDelayed = "", false, false, false
+		resendPoll = poll
+		errlog.Setup("", "", "")
+		debug.SetCrashOutput(nil, debug.CrashOptions{})
+	})
+	if err := processCmd.RunE(processCmd, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The worktree may be removed before the delayed run that delivers its last turns.
+func TestDelayedRunInRemovedWorktree(t *testing.T) {
+	in := newIngest(t)
+	base := tempDir(t)
+	repo, worktree := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, "wt")
+	configure(t, repo, in.srv.URL, "tok")
+	git(t, repo, "worktree", "add", "-q", worktree)
+	path := desktopTurnIn(t, worktree)
+	git(t, repo, "worktree", "remove", "--force", worktree)
+	runDelayed(t, path)
+	if got := in.got["tok"]; !reflect.DeepEqual(got, []string{"github.com/acme/app"}) {
+		t.Errorf("sent %v", in.got)
+	}
+	if p := in.sent[0]; !p.PromptsWithheld || p.Turns[0].Prompt != "" {
+		t.Errorf("withheld %v, prompt %q: the worktree may have opted out", p.PromptsWithheld, p.Turns[0].Prompt)
+	}
+}
+
+// A delayed run that can't reach Swarmia waits and tries again.
+func TestDelayedRunRetries(t *testing.T) {
+	base := tempDir(t)
+	repo := newRepoAt(t, filepath.Join(base, "app"))
+	var requests atomic.Int32
+	var state string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			// As if the interval, and the backoff, had passed.
+			go func() {
+				for os.Remove(filepath.Join(state, "delivery.json")) != nil { // not saved yet
+					time.Sleep(5 * time.Millisecond)
+				}
+				markRunStarted(state, time.Now().Add(-deliver.MinResendInterval))
+			}()
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(srv.Close)
+	configure(t, repo, srv.URL, "tok")
+	path := desktopTurnIn(t, repo)
+	state = filepath.Dir(path)
+	runDelayed(t, path)
+	if n := requests.Load(); n != 2 {
+		t.Errorf("%d request(s), want 2", n)
+	}
+}
+
+// Swarmia refusing this version isn't something that trying again helps with.
+func TestDelayedRunStopsIfUpgradeRequired(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusUpgradeRequired)
+	}))
+	t.Cleanup(srv.Close)
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	configure(t, repo, srv.URL, "tok")
+	runDelayed(t, desktopTurnIn(t, repo))
+	if n := requests.Load(); n != 1 {
+		t.Errorf("%d request(s), want 1", n)
 	}
 }

@@ -213,6 +213,10 @@ func runLogHook(stdin io.Reader) error {
 		// leave the session's last events unsent.
 		startBackgroundProcess(path, ev.Name == "SessionEnd")
 	}
+	if ev.MayBeLast {
+		// If a run is due, this one doesn't wait. It tries again if it can't deliver.
+		startDelayedProcess(path)
+	}
 	return errors.Join(err, receiptErr)
 }
 
@@ -586,7 +590,14 @@ func shouldProcess(ev agent.Event, logPath string) bool {
 	if fi, err := os.Stat(logPath); err == nil && fi.Size() >= backgroundLogSize && since >= largeLogInterval {
 		return true
 	}
-	return ev.Name == "Stop" && since >= deliver.MinResendInterval
+	return ev.Name == "Stop" && !ev.MayBeLast && resendDue(filepath.Dir(logPath), time.Now())
+}
+
+// resendDue reports whether the last run started MinResendInterval ago or earlier. A
+// run then sends every changed session; one sooner holds back those just sent.
+func resendDue(stateDir string, now time.Time) bool {
+	since := sinceRunStarted(stateDir, now)
+	return since < 0 || since >= deliver.MinResendInterval // negative if the clock was set back
 }
 
 const largeLogInterval = 5 * time.Minute

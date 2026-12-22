@@ -174,6 +174,7 @@ func parseCursorDesktop(ev *Event, p *cursorPayload) {
 		ev.Cwd = p.WorkspaceRoots[0]
 	}
 	if ev.Name == "Stop" {
+		ev.MayBeLast = true
 		if p.InputTokens != 0 || p.OutputTokens != 0 {
 			// input_tokens includes cached ones. How many requests it took isn't said.
 			ev.Usage = &usage.Totals{Model: orUnknown(ev.Model), Speed: "standard", Requests: 1,
