@@ -863,16 +863,6 @@ func TestLogHookCopilotThroughClaudeHooks(t *testing.T) {
 		t.Errorf("agents = %v", got)
 	}
 
-	// The grok CLI runs them too, with a timestamp in its payloads: not Copilot.
-	t.Setenv("GROK_HOOK_EVENT", "UserPromptSubmit")
-	if err := runLogHook(strings.NewReader(strings.Replace(copilotPayload, `"s"`, `"g"`, 1))); err != nil {
-		t.Fatal(err)
-	}
-	os.Unsetenv("GROK_HOOK_EVENT")
-	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code", "claude-code"}) {
-		t.Errorf("with GROK_HOOK_EVENT, agents = %v", got)
-	}
-
 	logAgent = agent.Copilot.Name
 	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
 	for _, p := range []string{copilotPayload, strings.Replace(copilotPayload, "19:26:27", "19:26:28", 1)} {
@@ -880,7 +870,7 @@ func TestLogHookCopilotThroughClaudeHooks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code", "claude-code", "copilot"}) {
+	if got := agents(); !reflect.DeepEqual(got, []string{"copilot", "claude-code", "copilot"}) {
 		t.Errorf("want the later identical prompt but not the duplicate delivery; got %v", got)
 	}
 }

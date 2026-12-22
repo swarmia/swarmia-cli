@@ -1,5 +1,6 @@
 // Package snapshot captures what a shell command run by an agent changed in the
-// working tree. Before the command it records the dirty files (copying their
+// working tree, and what an edit did whose payload doesn't say (see BeforeEdit).
+// Before the command it records the dirty files (copying their
 // content into a small content-addressed store); afterwards it diffs every file
 // that changed and keeps only the lines the command authored.
 //
@@ -401,8 +402,8 @@ const (
 // Prune removes snapshots of commands that never reported back (the agent was
 // interrupted), the latest snapshots of worktrees and the working sets of
 // sessions that nothing has used for a while, counts of slow worktrees that
-// Before no longer skips, Copilot's receipts of logged events (see
-// claimCopilotEvent in cmd) after a day, and the blobs no remaining snapshot
+// Before no longer skips, Copilot's and Grok Build's receipts of logged events
+// (see claimReceipt in cmd) after a day, and the blobs no remaining snapshot
 // refers to. A file that changes between commands leaves a blob behind each
 // time, so those go soon.
 //
@@ -427,6 +428,7 @@ func (s Store) prune(now time.Time, settle func()) error {
 	week := now.Add(-7 * 24 * time.Hour)
 	removeOlderThan(filepath.Join(s.Dir, "pending"), now.Add(-24*time.Hour))
 	removeOlderThan(filepath.Join(s.Dir, "copilot-receipts"), now.Add(-24*time.Hour))
+	removeOlderThan(filepath.Join(s.Dir, "cursor-receipts"), now.Add(-24*time.Hour))
 	removeOlderThan(filepath.Join(s.Dir, "last"), week)
 	removeOlderThan(filepath.Join(s.Dir, "sessions"), week)
 	removeOlderThan(filepath.Join(s.Dir, "slow"), now.Add(-maxSkip-slowWithin)) // past any inARow

@@ -1,0 +1,74 @@
+# Grok Build (formerly Cursor)
+
+How swarmia-cli captures Grok Build sessions, and what it doesn't cover. Cursor was renamed Grok Build on 2026-11-30. Its name in session payloads and in this code is `cursor`; text for people says Grok Build.
+
+Verified in December 2026 on macOS against hook payloads captured from the desktop app and from the `grok` CLI 2.0.25. The guide the CLI installs in `~/.grok/docs/user-guide/` is more accurate than the vendor's website.
+
+## Hooks
+
+The desktop app and the CLI both run Claude Code's hooks, so swarmia-cli has no hooks of its own for Grok Build. Install Claude Code's: `swarmia-cli install` adds them to a repository that has a `.claude` directory, and creating an empty one opts in.
+
+| Hook file | Desktop app | `grok` CLI |
+|---|---|---|
+| `.claude/settings.json`, `.claude/settings.local.json`, `~/.claude/settings.json` | Yes, unless the developer turned off third-party imports | Yes, once the folder is trusted (`/hooks-trust`) |
+| `.cursor/hooks.json` | Yes | Only with `[features] cursor_hook_entries`, which is off by default |
+| `.grok/hooks/*.json`, `~/.grok/hooks/*.json` | Not checked | Yes, once the folder is trusted |
+
+In a folder that isn't trusted, the CLI holds back the developer's own hooks too, except in a headless run (`grok -p`), which runs those but not the repository's.
+
+The CLI doesn't support the `statusMessage` that swarmia-cli 0.3.2 to 0.4.0 gave these hooks. It runs them, but says "Hooks loaded with 7 errors". Running a newer `install` removes it.
+
+`log-hook --agent claude-code` recognizes the payloads and logs them as Grok Build's. The desktop app's have `cursor_version`, and the CLI's have `hookEventName`. The CLI's also have a `timestamp`, which is how Copilot's payloads are recognized, so Grok Build is checked for first. A hook of your own can run `log-hook --agent cursor`.
+
+If several hooks deliver an event, it is logged once. All copies have the same payload, so a receipt is kept per payload. A `tool_use_id` can't identify a call: before a `Write`, the desktop app reads the file, and both calls have the same id.
+
+swarmia-cli 0.4.0 and older log these events as Claude Code's. If your own hook runs a different version than the repository's, both log each event, and it can count twice. Update both.
+
+Both surfaces set `$CLAUDE_PROJECT_DIR`, which the installed project hooks need to find the repository's swarmia-cli.
+
+## Desktop app
+
+`hook_event_name` is camelCase (`preToolUse`, `beforeSubmitPrompt`, `stop`), also in Claude Code's hooks. Tool events carry a placeholder model, `headless`; prompts and turn ends carry the real one.
+
+| Tool | `tool_input` | Captured as |
+|---|---|---|
+| `Write`, for new files and edits | `file_path`, `content`: the whole new file | the difference from the file's content before |
+| `Shell` | `command`, `cwd`, `timeout` | worktree snapshots, like Claude Code's Bash |
+
+A `Write` payload doesn't say what the file held before. Taking all of `content` as the agent's would credit it with lines the developer hasn't committed yet. The app waits for `preToolUse` hooks before it writes. So `log-hook` saves the file's content in the snapshot store then, and at `postToolUse` it logs the changed lines. If either content is missing or can't be compared (over 1 MiB, or binary), the edit isn't recorded, and `report` counts it.
+
+A native `afterFileEdit` hook would get the replaced text, but only from `.cursor/hooks.json`, and without an id that ties it to its `Write`.
+
+**Usage** comes from `stop`, which has the turn's token counts. `input_tokens` includes cache reads. The counts seem to cover every request of the turn: one with about six requests reported some six times the tokens of a single one. How many requests a turn took isn't reported, so each turn counts as one.
+
+**Replies** aren't captured: only a native `afterAgentResponse` hook gets them.
+
+## CLI
+
+Payloads have Claude Code's field names next to grok's own, and grok's tool names.
+
+| Tool | `tool_input` | Captured as |
+|---|---|---|
+| `write` | `file_path`, `content` | the old and new text in the result |
+| `search_replace` | `file_path`, `old_string`, `new_string`, `replace_all` | the replacement, applied to the file's content before |
+| `run_terminal_command` | `command` | worktree snapshots |
+
+- **Replacements:** an edit can end in the middle of a line, and no payload has the rest of it. So `log-hook` saves the file's content before these calls too, and logs the whole lines that changed. If the replaced text isn't in the saved content, the file is read again instead. Without saved content, as for a file over 1 MiB, an edit is recorded from the payload only if it ends at the end of a line, and is counted as unrecorded otherwise.
+- **Large edits:** grok drops a tool's result over 128 KiB, and shortens such an input. The edit is then found from the content saved before it, as in the desktop app.
+- **Failures:** a failed edit arrives as `PostToolUse`, with the error as its result. A shell command that exits nonzero does too, and is read as `failed` with its exit code, or without a status if a large output pushed the exit code out of the payload.
+- **Background commands** are logged but not compared, as their writes can't be told apart from later work.
+- **Subagents** have a session id of their own. Their transcript's path names the parent, and their events are folded into its session. If the path has another form, they are a session of their own. A subagent's first events have no transcript path yet and are left out.
+- **Turn end:** `Stop` has the reply. A second `Stop` fires when the session ends; only one with `reason: "end_turn"` ends a turn.
+- **Usage** is read from `~/.grok/agent-host/sessions/<id>/usage.json`, turn by turn. The file's session totals include the session a fork was made from. A parent's file includes its subagents' usage, which isn't told apart.
+
+## Not yet verified
+
+- Whether the desktop app ever repeats a payload, for example by running the same command twice under one `tool_use_id`. The second would be taken for a copy of the first. None did in our captures.
+- What line endings the desktop app sends for a file with CRLF. If they differ from the file's, only the other differences count.
+- Whether the CLI always writes `usage.json` before its `SessionEnd` hooks run. If not, the last turn's usage waits for the next run.
+- What the desktop app's token counts are if a stop hook makes the agent go on.
+- Background commands and subagents in the desktop app. A `Shell` result without an exit code is taken as still running.
+- `sessionStart` and `sessionEnd` in the desktop app, which didn't fire in our tests. Its sessions are processed at turn ends.
+- The CLI's older "shell route", which runs without the background service and keeps its sessions elsewhere: its usage isn't read.
+- How prompts that grok sends itself, such as when a background task ends, can be told from the developer's.
+- Cloud agents, and Windows.

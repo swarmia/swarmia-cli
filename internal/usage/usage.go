@@ -1,6 +1,6 @@
 // Package usage totals the tokens a coding agent's model calls consumed in a
-// session, read from the agent's own transcript files. Hooks don't carry token
-// counts; transcripts do.
+// session, read from the agent's own transcript files, as most agents' hooks don't
+// carry token counts. The Grok Build desktop app's do (see Tracker.Report).
 //
 // Only usage fields are parsed and nothing but the totals is kept, with one
 // exception: the names of the skills the developer invoked by typing their
@@ -31,6 +31,10 @@
 // Copilot counts cache reads and writes within input tokens, and reasoning
 // within output tokens.
 //
+// The grok CLI keeps a session's usage per turn in a usage.json of its own, and
+// counts cached input within input tokens. The Grok Build desktop app has no such
+// file: its hooks report each turn's usage (see Tracker.Report).
+//
 // Cost isn't computed here: prices change and depend on contracts, so the
 // server derives cost from these counts.
 package usage
@@ -60,7 +64,7 @@ type Totals struct {
 	CacheReadInputTokens       int64 `json:"cache_read_input_tokens"`
 	CacheCreation5mInputTokens int64 `json:"cache_creation_5m_input_tokens"`
 	CacheCreation1hInputTokens int64 `json:"cache_creation_1h_input_tokens"`
-	ReasoningOutputTokens      int64 `json:"reasoning_output_tokens,omitempty"` // part of OutputTokens (Codex)
+	ReasoningOutputTokens      int64 `json:"reasoning_output_tokens,omitempty"` // part of OutputTokens (Codex, Copilot, grok)
 	WebSearchRequests          int64 `json:"web_search_requests,omitempty"`
 	WebFetchRequests           int64 `json:"web_fetch_requests,omitempty"`
 }
@@ -84,6 +88,7 @@ const (
 	ClaudeTranscript Format = iota // Claude Code's session transcript
 	CodexRollout                   // Codex's session rollout
 	CopilotEvents                  // GitHub Copilot's session events
+	GrokUsage                      // the grok CLI's usage file, found from its transcript
 )
 
 // Tracker accumulates usage across a session's transcript files.
@@ -92,6 +97,8 @@ type Tracker struct {
 	// Since is the session start the counts skip lines before. When it changes,
 	// or wasn't recorded by an older version, counting starts over.
 	Since time.Time `json:"since"`
+	// Reported is usage that hooks reported, for agents without a file to read.
+	Reported map[string]*Totals `json:"reported,omitempty"`
 }
 
 type fileState struct {
@@ -104,6 +111,7 @@ type fileState struct {
 	claudeState
 	codexState
 	copilotState
+	grokState
 }
 
 // claudeState is the last response counted, whose further content blocks
@@ -135,6 +143,9 @@ type codexState struct {
 // lines from before since are skipped. A file that shrank was rewritten, so it is re-read from
 // the start.
 func (t *Tracker) Update(format Format, transcriptPath string, since time.Time) error {
+	if format == GrokUsage {
+		return t.updateGrok(transcriptPath, since)
+	}
 	if !filepath.IsAbs(transcriptPath) || !strings.HasSuffix(transcriptPath, ".jsonl") {
 		return nil // not a transcript path we recognise
 	}
@@ -188,14 +199,12 @@ func (t *Tracker) Totals() []Totals {
 		if st == nil {
 			continue // a null entry in a corrupted session file
 		}
-		for k, v := range st.Totals {
-			if m, ok := merged[k]; ok {
-				m.add(*v)
-			} else {
-				c := *v
-				merged[k] = &c
-			}
+		for _, v := range st.Totals {
+			addTo(merged, *v)
 		}
+	}
+	for _, v := range t.Reported {
+		addTo(merged, *v)
 	}
 	out := make([]Totals, 0, len(merged))
 	for _, v := range merged {
@@ -373,15 +382,17 @@ func copied(at, since time.Time) bool {
 	return !at.IsZero() && at.Before(since)
 }
 
-func (st *fileState) addTotals(t Totals) {
+func (st *fileState) addTotals(t Totals) { addTo(st.Totals, t) }
+
+func addTo(totals map[string]*Totals, t Totals) {
 	bucket := t.Model + "\x00" + t.Speed
 	if t.Subagent {
 		bucket += "\x00sub"
 	}
-	if b, ok := st.Totals[bucket]; ok {
+	if b, ok := totals[bucket]; ok {
 		b.add(t)
 	} else {
-		st.Totals[bucket] = &t
+		totals[bucket] = &t
 	}
 }
 

@@ -1,0 +1,294 @@
+package agent
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+
+	"github.com/swarmia/swarmia-cli/internal/attribution"
+	"github.com/swarmia/swarmia-cli/internal/usage"
+)
+
+// Cursor is Grok Build, called Cursor until November 2026: its desktop app and
+// the grok CLI. Both run Claude Code's hooks (see IsCursorPayload), so it has none.
+var Cursor = &Agent{
+	Name:       "cursor",
+	Title:      "Grok Build",
+	ConfigDir:  ".cursor",
+	Transcript: usage.GrokUsage,
+	parse:      parseCursor,
+	edits:      attribution.CursorEdits,
+}
+
+// IsCursorPayload reports whether a hook payload came from Grok Build: the desktop
+// app's carry cursor_version, and the grok CLI's a camelCase hookEventName.
+func IsCursorPayload(payload []byte) bool {
+	if !bytes.Contains(payload, []byte(`"cursor_version"`)) && !bytes.Contains(payload, []byte(`"hookEventName"`)) {
+		return false
+	}
+	var p struct {
+		CursorVersion string `json:"cursor_version"`
+		HookEventName string `json:"hookEventName"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil && !isTypeError(err) {
+		return false
+	}
+	return p.CursorVersion != "" || p.HookEventName != ""
+}
+
+// isTypeError reports whether a payload is valid JSON in which some field has
+// another type than expected. json.Unmarshal still reads its other fields.
+func isTypeError(err error) bool {
+	var t *json.UnmarshalTypeError
+	return errors.As(err, &t)
+}
+
+// cursorEvents maps the desktop app's event names to Claude Code's.
+var cursorEvents = map[string]string{
+	"sessionStart":       "SessionStart",
+	"beforeSubmitPrompt": "UserPromptSubmit",
+	"preToolUse":         "PreToolUse",
+	"postToolUse":        "PostToolUse",
+	"postToolUseFailure": "PostToolUseFailure",
+	"stop":               "Stop",
+	"sessionEnd":         "SessionEnd",
+}
+
+// cursorPlaceholderModel is what the desktop app's tool events say for a model.
+const cursorPlaceholderModel = "headless"
+
+type cursorPayload struct {
+	HookEventName  string `json:"hook_event_name"`
+	SessionID      string `json:"session_id"`
+	TranscriptPath string `json:"transcript_path"`
+	Cwd            string `json:"cwd"`
+	Prompt         string `json:"prompt"`
+	ToolName       string `json:"tool_name"`
+	ToolUseID      string `json:"tool_use_id"`
+	IsInterrupt    bool   `json:"is_interrupt"`
+	ToolInput      struct {
+		FilePath   string  `json:"file_path"`
+		TargetFile string  `json:"target_file"` // read_file
+		Command    string  `json:"command"`
+		Cwd        string  `json:"cwd"`
+		Content    *string `json:"content"`
+		OldString  string  `json:"old_string"`
+		NewString  string  `json:"new_string"`
+		ReplaceAll bool    `json:"replace_all"`
+	} `json:"tool_input"`
+
+	// The desktop app's.
+	CursorVersion    string   `json:"cursor_version"`
+	WorkspaceRoots   []string `json:"workspace_roots"`
+	Model            string   `json:"model"`
+	Status           string   `json:"status"`
+	ToolOutput       string   `json:"tool_output"`
+	InputTokens      int64    `json:"input_tokens"`
+	OutputTokens     int64    `json:"output_tokens"`
+	CacheReadTokens  int64    `json:"cache_read_tokens"`
+	CacheWriteTokens int64    `json:"cache_write_tokens"`
+
+	// The CLI's.
+	AgentType       string          `json:"agent_type"` // set in a subagent
+	LastAssistant   string          `json:"last_assistant_message"`
+	Reason          string          `json:"reason"`
+	ResolvedPath    string          `json:"resolvedPath"`
+	ToolResponse    json.RawMessage `json:"tool_response"`
+	InputTruncated  bool            `json:"toolInputTruncated"`
+	ResultTruncated bool            `json:"toolResultTruncated"`
+}
+
+func parseCursor(payload []byte) (Event, bool) {
+	var p cursorPayload
+	if err := json.Unmarshal(payload, &p); err != nil && (!isTypeError(err) || p.HookEventName == "") {
+		return Event{}, false
+	}
+	ev := Event{Name: p.HookEventName, SessionID: p.SessionID, TranscriptPath: p.TranscriptPath,
+		Cwd: p.Cwd, Prompt: PromptText(p.Prompt), Response: p.LastAssistant}
+	ev.Injected = ev.Prompt == "" && p.Prompt != "" || ev.Name == "UserPromptSubmit" && p.AgentType != "" // a subagent's
+	if p.ToolName != "" {
+		kind := attribution.CursorToolKind(p.ToolName)
+		ev.Tool = Tool{Name: p.ToolName, UseID: p.ToolUseID, Command: p.ToolInput.Command,
+			Shell: p.ToolName == "Shell" || p.ToolName == "run_terminal_command",
+			Edits: kind != attribution.CursorOther, SaveBefore: kind != attribution.CursorOther}
+		switch in := p.ToolInput; {
+		case p.InputTruncated:
+		case kind == attribution.CursorRewrite:
+			ev.Tool.Content = in.Content
+		case kind == attribution.CursorReplace:
+			ev.Tool.Replace = &Replacement{in.OldString, in.NewString, in.ReplaceAll}
+		}
+	}
+	if p.CursorVersion != "" {
+		parseCursorDesktop(&ev, &p)
+	} else {
+		parseGrokCLI(&ev, &p)
+	}
+	ev.Tool.File = p.file(ev.Cwd)
+	// A subagent's events are part of its parent's session, if its transcript names that.
+	if id := cursorSessionID(p.SessionID, p.AgentType, p.TranscriptPath); id != p.SessionID {
+		_, ev.TranscriptPath = grokParent(p.TranscriptPath)
+		ev.SessionID = id
+		switch ev.Name {
+		case "Stop", "SessionStart", "SessionEnd":
+			ev.Name = "Subagent" + ev.Name
+		}
+	}
+	return ev, true
+}
+
+// file is the absolute path of the file a tool call works on, "" if it names none.
+func (p *cursorPayload) file(cwd string) string {
+	path := p.ToolInput.FilePath
+	if path == "" {
+		path = p.ToolInput.TargetFile
+	}
+	switch {
+	case path == "" || filepath.IsAbs(path):
+		return path
+	case p.ResolvedPath != "":
+		return p.ResolvedPath
+	}
+	if applied, ok := attribution.ParseCursorApplied(p.ToolResponse); ok && applied.AbsolutePath != "" {
+		return applied.AbsolutePath
+	}
+	if cwd == "" {
+		return path
+	}
+	return filepath.Join(cwd, path)
+}
+
+func parseCursorDesktop(ev *Event, p *cursorPayload) {
+	if name, ok := cursorEvents[p.HookEventName]; ok {
+		ev.Name = name
+	}
+	if p.Model != cursorPlaceholderModel {
+		ev.Model = p.Model
+	}
+	switch {
+	case p.ToolInput.Cwd != "":
+		ev.Cwd = p.ToolInput.Cwd
+	case ev.Cwd == "" && len(p.WorkspaceRoots) > 0:
+		ev.Cwd = p.WorkspaceRoots[0]
+	}
+	if ev.Name == "Stop" {
+		if p.InputTokens != 0 || p.OutputTokens != 0 {
+			// input_tokens includes cached ones. How many requests it took isn't said.
+			ev.Usage = &usage.Totals{Model: orUnknown(ev.Model), Speed: "standard", Requests: 1,
+				InputTokens:                max(p.InputTokens-p.CacheReadTokens-p.CacheWriteTokens, 0),
+				CacheReadInputTokens:       p.CacheReadTokens,
+				CacheCreation5mInputTokens: p.CacheWriteTokens,
+				OutputTokens:               p.OutputTokens}
+		}
+		if p.Status != "" && p.Status != "completed" {
+			ev.Name = "StopCancelled" // as the CLI says it
+		}
+	}
+	t := &ev.Tool
+	switch ev.Name {
+	case "PostToolUse":
+		var out struct {
+			ExitCode *int  `json:"exitCode"`
+			Success  *bool `json:"success"`
+		}
+		parsed := json.Unmarshal([]byte(p.ToolOutput), &out) == nil
+		t.Status = StatusOK
+		switch {
+		case out.ExitCode != nil && *out.ExitCode != 0:
+			t.Status, t.ExitCode = StatusFailed, out.ExitCode
+		case out.Success != nil && !*out.Success:
+			t.Status = StatusFailed
+		case t.Shell && parsed && out.ExitCode == nil:
+			t.Running, t.Status = true, ""
+		}
+		t.BeforeUnknown = t.Edits && t.Status == StatusOK
+	case "PostToolUseFailure":
+		t.Status = failedStatus(p.IsInterrupt)
+	}
+}
+
+func parseGrokCLI(ev *Event, p *cursorPayload) {
+	// Another Stop comes when the session ends, with another reason.
+	if ev.Name == "Stop" && p.Reason != "" && p.Reason != "end_turn" {
+		ev.Name = "SessionStop"
+	}
+	t := &ev.Tool
+	switch ev.Name {
+	case "PostToolUse":
+		t.Status = StatusOK
+		var r struct {
+			Type     string `json:"type"`
+			ExitCode *int   `json:"exit_code"`
+			Signal   any    `json:"signal"`
+			TimedOut bool   `json:"timed_out"`
+		}
+		_ = json.Unmarshal(p.ToolResponse, &r) // some results are plain strings
+		switch {
+		case t.Shell && r.Type == "BackgroundTaskStarted":
+			t.Running, t.Status = true, ""
+		case t.Shell && (r.ExitCode != nil && *r.ExitCode != 0 || r.Signal != nil || r.TimedOut):
+			t.Status, t.ExitCode = StatusFailed, r.ExitCode
+		case t.Shell && p.ResultTruncated && r.ExitCode == nil:
+			t.Status = "" // the exit code was cut off
+		case t.Edits:
+			if _, ok := attribution.ParseCursorApplied(p.ToolResponse); ok {
+				break
+			}
+			if !p.ResultTruncated {
+				var message string
+				if json.Unmarshal(p.ToolResponse, &message) == nil && message != "" {
+					t.Status = StatusFailed // the result is what went wrong
+					break
+				}
+				t.Content, t.Replace = nil, nil // it may not have done what its input says
+			}
+			t.BeforeUnknown = t.Replace == nil // else its input says it
+		}
+	case "PostToolUseFailure":
+		t.Status = failedStatus(p.IsInterrupt)
+	}
+}
+
+func failedStatus(interrupted bool) string {
+	if interrupted {
+		return StatusInterrupted
+	}
+	return StatusFailed
+}
+
+func orUnknown(model string) string {
+	if model == "" {
+		return "unknown"
+	}
+	return model
+}
+
+// grokParent is the session a grok subagent works for, and its transcript. Only the
+// subagent's own transcript path names it: agent-transcripts/<parent>/subagents/…
+func grokParent(transcript string) (id, path string) {
+	const dir = "/agent-transcripts/"
+	slashed := filepath.ToSlash(transcript)
+	i := strings.LastIndex(slashed, dir)
+	if i < 0 {
+		return "", ""
+	}
+	id, _, nested := strings.Cut(slashed[i+len(dir):], "/")
+	if !nested {
+		return "", ""
+	}
+	return id, filepath.FromSlash(slashed[:i+len(dir)] + id + "/" + id + ".jsonl")
+}
+
+// cursorSessionID is the session parseCursor gives a payload. A subagent's first events
+// have no transcript yet, so they get none rather than a session apart from the others.
+func cursorSessionID(id, agentType, transcript string) string {
+	if agentType == "" {
+		return id
+	}
+	if parent, _ := grokParent(transcript); parent != "" || transcript == "" {
+		return parent
+	}
+	return id
+}

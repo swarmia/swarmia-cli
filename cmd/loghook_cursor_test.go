@@ -1,0 +1,409 @@
+package cmd
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/swarmia/swarmia-cli/internal/events"
+	"github.com/swarmia/swarmia-cli/internal/report"
+)
+
+// cursorLab is a repository whose hooks log to path.
+func cursorLab(t *testing.T) (repo, path string) {
+	t.Helper()
+	repo = initRepo(t)
+	t.Setenv("CLAUDE_PROJECT_DIR", repo)
+	path = filepath.Join(t.TempDir(), "events.jsonl")
+	t.Setenv("SWARMIA_LOG_FILE", path)
+	return repo, path
+}
+
+func logEvent(t *testing.T, payload string) {
+	t.Helper()
+	if err := runLogHook(strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readLog(t *testing.T, path string) []events.Record {
+	t.Helper()
+	recs, err := events.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return recs
+}
+
+func quoted(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// desktopTool is a Grok Build desktop app's payload for a tool call.
+func desktopTool(event, tool, id, input, output string) string {
+	return fmt.Sprintf(`{"session_id":"s","generation_id":"s","hook_event_name":%q,"cursor_version":"headless","model":"headless","tool_name":%q,"tool_use_id":%s,"tool_input":%s,"tool_output":%s}`,
+		event, tool, quoted(id), input, quoted(output))
+}
+
+func desktopWrite(event, id, file, content string) string {
+	return desktopTool(event, "Write", id, fmt.Sprintf(`{"file_path":%s,"content":%s}`, quoted(file), quoted(content)), `{"success":true}`)
+}
+
+// The desktop app's Write says only what a file holds afterwards. The lines that
+// were there before, committed or not, aren't the agent's.
+func TestLogHookCursorDesktopWrite(t *testing.T) {
+	repo, path := cursorLab(t)
+	file, id := filepath.Join(repo, "a.py"), "call-10\nfc_0"
+	writeFile(t, file, "human = 1\n")
+	after := "human = 1\nagent = 2\n"
+
+	read := func(event string) string {
+		return desktopTool(event, "Read", id, `{"file_path":`+quoted(file)+`}`, `{}`)
+	}
+	logEvent(t, read("preToolUse")) // the app reads the file first, under the same id
+	logEvent(t, read("postToolUse"))
+	logEvent(t, desktopWrite("preToolUse", id, file, after))
+	writeFile(t, file, after)
+	logEvent(t, desktopWrite("postToolUse", id, file, after))
+
+	recs := readLog(t, path)
+	if len(recs) != 4 {
+		t.Fatalf("got %d records, want 4", len(recs))
+	}
+	end := recs[3]
+	want := []events.FileChange{{Path: "a.py", Hunks: [][]string{{" human = 1", "+agent = 2"}}}}
+	if end.Agent != "cursor" || end.Format != 3 || end.Snapshot != "" || !reflect.DeepEqual(end.Changes, want) {
+		t.Errorf("end = %+v\nwant changes %+v", end, want)
+	}
+	if left, _ := os.ReadDir(filepath.Join(filepath.Dir(path), snapshotsDir, "pending")); len(left) != 0 {
+		t.Errorf("the finished write's snapshot is still there: %v", left)
+	}
+
+	sessions := map[string]*report.Session{}
+	report.Fold(sessions, recs, "")
+	s := sessions["s"]
+	if s == nil || s.AILines() != 1 || s.ShellEdits() != 0 || s.EditsUnrecorded != 0 || len(s.Edits) != 1 {
+		t.Errorf("session = %+v", s)
+	}
+}
+
+func TestLogHookCursorDesktopWriteNewFile(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "new", "b.py")
+	logEvent(t, desktopWrite("preToolUse", "u", file, "one\ntwo\n"))
+	writeFile(t, file, "one\ntwo\n")
+	logEvent(t, desktopWrite("postToolUse", "u", file, "one\ntwo\n"))
+	want := []events.FileChange{{Path: "new/b.py", Hunks: [][]string{{"+one", "+two"}}}}
+	if got := readLog(t, path)[1]; !reflect.DeepEqual(got.Changes, want) {
+		t.Errorf("changes = %+v, want %+v", got.Changes, want)
+	}
+}
+
+// Without the file's earlier content, the edit is counted as unrecorded: the whole
+// file mustn't be credited to the agent.
+func TestLogHookCursorDesktopWriteWithoutOriginal(t *testing.T) {
+	large := strings.Repeat("human = 1\n", 1<<17)
+	for name, before := range map[string]string{"no start logged": "", "too large": large} {
+		t.Run(name, func(t *testing.T) {
+			repo, path := cursorLab(t)
+			file := filepath.Join(repo, "a.py")
+			writeFile(t, file, "human = 1\n")
+			if before != "" {
+				writeFile(t, file, before)
+				logEvent(t, desktopWrite("preToolUse", "u", file, "x\n"))
+			}
+			logEvent(t, desktopWrite("postToolUse", "u", file, "x\n"))
+			recs := readLog(t, path)
+			if end := recs[len(recs)-1]; end.Snapshot != events.SnapshotNoOriginal || end.Changes != nil {
+				t.Errorf("snapshot = %q, changes = %+v", end.Snapshot, end.Changes)
+			}
+			sessions := map[string]*report.Session{}
+			report.Fold(sessions, recs, "")
+			if s := sessions["s"]; s.EditsUnrecorded != 1 || len(s.Edits) != 0 {
+				t.Errorf("unrecorded = %d, edits = %+v", s.EditsUnrecorded, s.Edits)
+			}
+		})
+	}
+}
+
+// A grok CLI write says what it replaced, unless the payload was too large.
+func TestLogHookGrokWrite(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	call := func(event, id, response string) string {
+		return fmt.Sprintf(`{"hookEventName":"x","session_id":"s","hook_event_name":%q,"timestamp":"2026-12-22T15:31:04Z","cwd":%s,"tool_name":"write","tool_use_id":%q,"tool_input":{"file_path":%s,"content":"cut [truncated]"},"toolInputTruncated":true%s}`,
+			event, quoted(repo), id, quoted(file), response)
+	}
+	writeFile(t, file, "human = 1\n")
+	logEvent(t, call("PreToolUse", "u1", ""))
+	writeFile(t, file, "human = 1\nagent = 2\n")
+	logEvent(t, call("PostToolUse", "u1", `,"tool_response":"Wrote file","toolResultTruncated":true`))
+	logEvent(t, call("PreToolUse", "u2", ""))
+	writeFile(t, file, "human = 1\nagent = 3\n")
+	logEvent(t, call("PostToolUse", "u2", `,"tool_response":{"EditsApplied":{"old_string":"agent = 2\n","new_string":"agent = 3\n","absolute_path":`+quoted(file)+`}}`))
+
+	recs := readLog(t, path)
+	want := []events.FileChange{{Path: "a.py", Hunks: [][]string{{" human = 1", "+agent = 2"}}}}
+	if !reflect.DeepEqual(recs[1].Changes, want) {
+		t.Errorf("changes = %+v, want %+v", recs[1].Changes, want)
+	}
+	if recs[3].Changes != nil || recs[3].Snapshot != "" {
+		t.Errorf("an edit its payload describes has changes too: %+v", recs[3])
+	}
+	if left, _ := os.ReadDir(filepath.Join(filepath.Dir(path), snapshotsDir, "pending")); len(left) != 0 {
+		t.Errorf("snapshots left: %v", left)
+	}
+}
+
+func TestLogHookCursorShellChanges(t *testing.T) {
+	repo, path := cursorLab(t)
+	shell := func(event string) string {
+		return desktopTool(event, "Shell", "u", `{"command":"./gen.sh","cwd":`+quoted(repo)+`}`, `{"output":"","exitCode":0}`)
+	}
+	logEvent(t, shell("preToolUse"))
+	writeFile(t, filepath.Join(repo, "gen.go"), "package gen\n")
+	logEvent(t, shell("postToolUse"))
+	want := []events.FileChange{{Path: "gen.go", Hunks: [][]string{{"+package gen"}}}}
+	if got := readLog(t, path)[1]; !reflect.DeepEqual(got.Changes, want) {
+		t.Errorf("changes = %+v, want %+v", got.Changes, want)
+	}
+}
+
+// Several hooks can deliver one event. A copy is logged once, also after a fold, and
+// a turn's usage counts once.
+func TestLogHookCursorDeduplicates(t *testing.T) {
+	_, path := cursorLab(t)
+	stop := func(turn string) string {
+		return `{"session_id":"s","generation_id":"` + turn + `","hook_event_name":"stop","cursor_version":"headless","model":"m","status":"completed","input_tokens":10,"output_tokens":2,"cache_read_tokens":4}`
+	}
+	logEvent(t, stop("t1"))
+	logEvent(t, stop("t1"))
+	opts := report.ProcessOptions{LogPath: path, StateDir: filepath.Dir(path), Now: time.Now()}
+	if res, err := report.Process(opts); err != nil || res.Folded != 1 {
+		t.Fatalf("folded %d, %v; want 1", res.Folded, err)
+	}
+	logEvent(t, stop("t1"))
+	logEvent(t, stop("t2"))
+	res, err := report.Process(opts)
+	if err != nil || res.Folded != 1 || len(res.Sessions) != 1 {
+		t.Fatalf("folded %d into %d sessions, %v", res.Folded, len(res.Sessions), err)
+	}
+	if u := res.Sessions[0].Usage.Totals(); len(u) != 1 || u[0].Requests != 2 || u[0].InputTokens != 12 || u[0].CacheReadInputTokens != 8 || u[0].OutputTokens != 4 {
+		t.Errorf("usage = %+v", u)
+	}
+}
+
+// A user-scope hook logs Grok Build's events even if the project has hooks too: which
+// of them ran isn't known, and the receipt drops the copies.
+func TestLogHookCursorUserScope(t *testing.T) {
+	repo, path := cursorLab(t)
+	writeFile(t, filepath.Join(repo, ".claude", "settings.json"), `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/bin/swarmia-cli log-hook"}]}]}}`)
+	logSkipIfProjectHooks = true
+	t.Cleanup(func() { logSkipIfProjectHooks = false })
+	prompt := `{"hookEventName":"user_prompt_submit","hook_event_name":"UserPromptSubmit","session_id":"s","timestamp":"2026-12-22T15:31:00Z","prompt":"hi"}`
+	logEvent(t, prompt)
+	logSkipIfProjectHooks = false
+	logEvent(t, prompt)
+	if recs := readLog(t, path); len(recs) != 1 || recs[0].Agent != "cursor" {
+		t.Errorf("records = %+v", recs)
+	}
+}
+
+// An edit that ends inside a line is recorded with the whole line, which its payload
+// doesn't have. Text missing from the saved content leaves the payload to go by.
+func TestLogHookGrokReplacePartOfLine(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	call := func(event, id, old, replacement, response string) string {
+		return fmt.Sprintf(`{"hookEventName":"x","session_id":"s","hook_event_name":%q,"timestamp":"2026-12-22T15:31:04Z","cwd":%s,"tool_name":"search_replace","tool_use_id":%q,"tool_input":{"file_path":%s,"old_string":%q,"new_string":%q}%s}`,
+			event, quoted(repo), id, quoted(file), old, replacement, response)
+	}
+	applied := func(old, replacement string) string {
+		return fmt.Sprintf(`,"tool_response":{"EditsApplied":{"old_string":%q,"new_string":%q,"absolute_path":%s}}`, old, replacement, quoted(file))
+	}
+	writeFile(t, file, "a = 1\nbeta = one\n")
+	logEvent(t, call("PreToolUse", "u1", "beta", "BETA", ""))
+	logEvent(t, call("PreToolUse", "u2", "gone", "x", ""))
+	writeFile(t, file, "a = 1\nBETA = one\n")
+	logEvent(t, call("PostToolUse", "u1", "beta", "BETA", applied("beta", "BETA")))
+	logEvent(t, call("PostToolUse", "u2", "gone", "x", applied("gone", "x")))
+
+	recs := readLog(t, path)
+	want := []events.FileChange{{Path: "a.py", Hunks: [][]string{{" a = 1", "+BETA = one", "-beta = one"}}}}
+	if !reflect.DeepEqual(recs[2].Changes, want) {
+		t.Errorf("changes = %+v, want %+v", recs[2].Changes, want)
+	}
+	if recs[3].Changes != nil || recs[3].Snapshot != "" {
+		t.Errorf("the fallback's record = %+v", recs[3])
+	}
+	sessions := map[string]*report.Session{}
+	report.Fold(sessions, recs, "")
+	if s := sessions["s"]; len(s.Edits) != 2 || !reflect.DeepEqual(s.Edits[0].Hunks, want[0].Hunks) || s.EditsUnrecorded != 0 || s.ShellEdits() != 0 {
+		t.Errorf("edits = %+v", s.Edits)
+	}
+}
+
+// grokTool is a grok CLI payload for a tool call; extra holds further fields.
+func grokTool(event, tool, id, input, extra string) string {
+	return fmt.Sprintf(`{"hookEventName":"x","session_id":"s","hook_event_name":%q,"timestamp":"2026-12-22T15:31:04Z","tool_name":%q,"tool_use_id":%q,"tool_input":%s%s}`,
+		event, tool, id, input, extra)
+}
+
+func foldLog(t *testing.T, path string) *report.Session {
+	t.Helper()
+	sessions := map[string]*report.Session{}
+	report.Fold(sessions, readLog(t, path), "")
+	if sessions["s"] == nil {
+		t.Fatal("no session")
+	}
+	return sessions["s"]
+}
+
+// Lines the agent replaced itself don't count as its lines any more.
+func TestLogHookGrokRewritesItsOwnLine(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	writeFile(t, file, "x = 0\nhuman = 1\n")
+	for i := range 5 {
+		id := fmt.Sprint("u", i)
+		in := fmt.Sprintf(`{"file_path":%s,"old_string":"x = %d","new_string":"x = %d"}`, quoted(file), i, i+1)
+		logEvent(t, grokTool("PreToolUse", "search_replace", id, in, ""))
+		writeFile(t, file, fmt.Sprintf("x = %d\nhuman = 1\n", i+1))
+		logEvent(t, grokTool("PostToolUse", "search_replace", id, in, `,"tool_response":{"EditsApplied":{"absolute_path":`+quoted(file)+`}}`))
+	}
+	if n := foldLog(t, path).AILines(); n != 1 {
+		t.Errorf("AI lines = %d, want 1", n)
+	}
+}
+
+func TestLogHookGrokReplaceAll(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	between := strings.Repeat("human\n", 20)
+	writeFile(t, file, "a old\n"+between+"b old\n")
+	in := `{"file_path":` + quoted(file) + `,"old_string":"old","new_string":"new","replace_all":true}`
+	logEvent(t, grokTool("PreToolUse", "search_replace", "u", in, ""))
+	writeFile(t, file, "a new\n"+between+"b new\n")
+	logEvent(t, grokTool("PostToolUse", "search_replace", "u", in, `,"tool_response":{"EditsApplied":{"absolute_path":`+quoted(file)+`}}`))
+
+	// The log has what the edit replaced once; the session has it with each hunk.
+	h := readLog(t, path)[1].Changes[0].Hunks
+	if len(h) != 2 || !strings.Contains(strings.Join(h[0], "|"), "-a old|-b old") || strings.Contains(strings.Join(h[1], "|"), "-") {
+		t.Errorf("logged hunks = %q", h)
+	}
+	s := foldLog(t, path)
+	if s.AILines() != 2 || len(s.Edits) != 1 || !strings.HasSuffix(strings.Join(s.Edits[0].Hunks[1], "|"), "-a old|-b old") {
+		t.Errorf("%d AI lines, edits = %+v", s.AILines(), s.Edits)
+	}
+}
+
+// Content that differs from the file's in its line endings leaves the other lines alone.
+func TestLogHookCursorWriteLineEndings(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	writeFile(t, file, "human = 1\r\nb = 1\r\n")
+	after := "human = 1\nb = 2\n"
+	logEvent(t, desktopWrite("preToolUse", "u", file, after))
+	writeFile(t, file, after)
+	logEvent(t, desktopWrite("postToolUse", "u", file, after))
+	if n := foldLog(t, path).AILines(); n != 1 {
+		t.Errorf("AI lines = %d, want 1", n)
+	}
+}
+
+// What can't be recorded whole is counted, and report says so.
+func TestLogHookCursorUnrecordedEdits(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	large := strings.Repeat("human = 1\n", 1<<17)
+	for i, tc := range []struct{ before, after, tool, input, extra string }{
+		{large + "v = f(alpha, 1)\n", large + "v = f(BETA, 1)\n", "search_replace", `{"file_path":FILE,"old_string":"alpha","new_string":"BETA"}`,
+			`,"tool_response":{"EditsApplied":{"old_string":"alpha","new_string":"BETA","line_prefix":"v = f(","absolute_path":FILE}}`},
+		{"x\n", "x\x00\n", "Write", `{"file_path":FILE,"content":"x\u0000\n"}`, `,"cursor_version":"3"`},
+		{"x\n", large, "Write", `{"file_path":FILE,"content":` + quoted(large) + `}`, `,"cursor_version":"3"`},
+	} {
+		writeFile(t, file, tc.before)
+		fill := strings.NewReplacer("FILE", quoted(file))
+		id := fmt.Sprint("u", i)
+		logEvent(t, grokTool("PreToolUse", tc.tool, id, fill.Replace(tc.input), ""))
+		writeFile(t, file, tc.after)
+		logEvent(t, grokTool("PostToolUse", tc.tool, id, fill.Replace(tc.input), fill.Replace(tc.extra)))
+		if s := foldLog(t, path); s.EditsUnrecorded != i+1 || len(s.Edits) != 0 {
+			t.Errorf("case %d: %d unrecorded, %d edits", i, s.EditsUnrecorded, len(s.Edits))
+		}
+	}
+	if out := runReportFor(t, false); !strings.Contains(out, "3 edit(s) weren't recorded") {
+		t.Errorf("report = %s", out)
+	}
+}
+
+// A failed edit is no edit.
+func TestLogHookCursorFailedEdits(t *testing.T) {
+	for name, tc := range map[string]struct{ start, end, status string }{
+		"desktop write": {desktopWrite("preToolUse", "u", "FILE", "y\n"), strings.Replace(desktopWrite("postToolUse", "u", "FILE", "y\n"), `\"success\":true`, `\"success\":false`, 1), "failed"},
+		"CLI replace": {grokTool("PreToolUse", "search_replace", "u", `{"file_path":"FILE","old_string":"x","new_string":"y"}`, ""),
+			grokTool("PostToolUse", "search_replace", "u", `{"file_path":"FILE","old_string":"x","new_string":"y"}`, `,"tool_response":"Not found"`), "failed"},
+	} {
+		repo, path := cursorLab(t)
+		file := filepath.Join(repo, "a.py")
+		writeFile(t, file, "x\n")
+		logEvent(t, strings.ReplaceAll(tc.start, "FILE", file))
+		logEvent(t, strings.ReplaceAll(tc.end, "FILE", file))
+		s := foldLog(t, path)
+		if len(s.Edits) != 0 || s.EditsUnrecorded != 0 || len(s.Tools) != 1 || s.Tools[0].Status != tc.status {
+			t.Errorf("%s: edits %+v, %d unrecorded, tools %+v", name, s.Edits, s.EditsUnrecorded, s.Tools)
+		}
+	}
+}
+
+// An edit in another repository, named through a symlink, is placed there.
+func TestLogHookCursorEditInAnotherRepository(t *testing.T) {
+	_, path := cursorLab(t)
+	other := initRepo(t)
+	file := filepath.Join(other, "a.py")
+	writeFile(t, file, "human\n")
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(other, link); err != nil {
+		t.Skip(err)
+	}
+	logEvent(t, desktopWrite("preToolUse", "u", filepath.Join(link, "a.py"), "human\nagent\n"))
+	writeFile(t, file, "human\nagent\n")
+	logEvent(t, desktopWrite("postToolUse", "u", file, "human\nagent\n"))
+	if s := foldLog(t, path); len(s.Edits) != 1 || s.Edits[0].Root != other || s.AILines() != 1 {
+		t.Errorf("edits = %+v", s.Edits)
+	}
+}
+
+// If the record can't be appended, another copy of the hook finds the saved content.
+func TestLogHookCursorAppendFails(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.py")
+	writeFile(t, file, "human\n")
+	end := desktopWrite("postToolUse", "u", file, "human\nagent\n")
+	logEvent(t, desktopWrite("preToolUse", "u", file, "human\nagent\n"))
+	writeFile(t, file, "human\nagent\n")
+	aside := path + ".aside"
+	if err := os.Rename(path, aside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := runLogHook(strings.NewReader(end)); err == nil {
+		t.Fatal("no error for a log that can't be written")
+	}
+	if err := errors.Join(os.Remove(path), os.Rename(aside, path)); err != nil {
+		t.Fatal(err)
+	}
+	logEvent(t, end)
+	if s := foldLog(t, path); s.AILines() != 1 || s.EditsUnrecorded != 0 {
+		t.Errorf("%d AI lines, %d unrecorded", s.AILines(), s.EditsUnrecorded)
+	}
+}

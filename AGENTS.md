@@ -17,7 +17,7 @@ The Go version is pinned in `go.mod` only; `mise.toml` reads it from there. Chan
 
 ## Architecture
 
-A Go CLI that hooks into coding agents (Claude Code, Codex, GitHub Copilot), records what the agent writes, works out locally which committed lines came from which session, and — only if a token is configured — sends line ranges and session metadata to Swarmia. No source code leaves the machine.
+A Go CLI that hooks into coding agents (Claude Code, Codex, GitHub Copilot, Grok Build), records what the agent writes, works out locally which committed lines came from which session, and — only if a token is configured — sends line ranges and session metadata to Swarmia. No source code leaves the machine.
 
 The pipeline is **capture → attribute → deliver**:
 

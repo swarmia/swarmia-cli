@@ -7,10 +7,10 @@ import (
 )
 
 func TestLookup(t *testing.T) {
-	if Lookup("codex") != Codex || Lookup("claude-code") != ClaudeCode || Lookup("copilot") != Copilot || Lookup("cursor") != nil {
+	if Lookup("codex") != Codex || Lookup("claude-code") != ClaudeCode || Lookup("copilot") != Copilot || Lookup("gemini-cli") != nil {
 		t.Error("Lookup")
 	}
-	if OfRecord("") != ClaudeCode || OfRecord("codex") != Codex || OfRecord("cursor") != nil {
+	if OfRecord("") != ClaudeCode || OfRecord("codex") != Codex || OfRecord("gemini-cli") != nil {
 		t.Error("OfRecord")
 	}
 }

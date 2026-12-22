@@ -188,6 +188,9 @@ func TestInstallSkipsWhenNoClaudeDir(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo, ".claude", "settings.json")); !os.IsNotExist(err) {
 		t.Errorf("settings.json should not have been created")
 	}
+	if bytes.Contains(out.Bytes(), []byte("Grok Build")) {
+		t.Errorf("mentions Grok Build without a sign of it: %s", out.String())
+	}
 	if !bytes.Contains(out.Bytes(), []byte("No supported coding agents detected")) {
 		t.Errorf("expected no-agents message, got: %s", out.String())
 	}
@@ -1243,5 +1246,19 @@ func TestInstallRemovesClaudeStatusMessage(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "already configured") {
 		t.Errorf("second install should be a no-op, got: %s", out.String())
+	}
+}
+
+func TestInstallMentionsGrokBuild(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".cursor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runInstall(&out, repo, installOpts{binaryRef: "swarmia-cli"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "create a .claude directory") {
+		t.Errorf("doesn't say what to do: %s", out.String())
 	}
 }

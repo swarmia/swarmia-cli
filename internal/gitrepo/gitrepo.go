@@ -106,6 +106,21 @@ func Canonical(path string) (string, error) {
 	return resolved, nil
 }
 
+// ResolveExisting makes the longest part of path that exists canonical (see
+// Canonical).
+func ResolveExisting(path string) string {
+	rest := ""
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if resolved, err := Canonical(dir); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+	}
+}
+
 // State is a worktree's position: where HEAD points.
 type State struct {
 	Head   string // commit sha; empty on an unborn branch

@@ -265,6 +265,29 @@ func TestPruneFindsSnapshotsClaimedWhileItReads(t *testing.T) {
 	}
 }
 
+func TestPruneRemovesOldReceipts(t *testing.T) {
+	f := newFixture(t)
+	old := time.Now().Add(-48 * time.Hour)
+	for _, dir := range []string{"copilot-receipts", "cursor-receipts"} {
+		dir = filepath.Join(f.store.Dir, dir)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"old", "new"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chtimes(filepath.Join(dir, "old"), old, old); err != nil {
+			t.Fatal(err)
+		}
+		f.prune(nil)
+		if left, _ := os.ReadDir(dir); len(left) != 1 || left[0].Name() != "new" {
+			t.Errorf("%s: left %v, want new alone", dir, left)
+		}
+	}
+}
+
 func TestPruneRemovesStalePendingSnapshots(t *testing.T) {
 	f := newFixture(t)
 	if err := f.store.Save("stale", Pending{}); err != nil {

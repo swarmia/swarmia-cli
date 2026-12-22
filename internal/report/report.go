@@ -171,7 +171,13 @@ type Session struct {
 	// when the session ends, as a command's end can be logged after the
 	// session's. Older binaries drop it, which can only count a command twice.
 	ShellUnrecordedRecent []UnrecordedCommand `json:"shell_unrecorded_recent,omitempty"`
-	Attribution           *Attribution        `json:"attribution,omitempty"`
+	// EditsUnrecorded counts edits left out because what they replaced isn't
+	// known (see events.SnapshotNoOriginal).
+	EditsUnrecorded int `json:"edits_unrecorded,omitempty"`
+	// GrokEvents identifies the latest Grok Build events folded in, so one that two
+	// hooks logged counts once (see addGrokEvent).
+	GrokEvents  []string     `json:"grok_events,omitempty"`
+	Attribution *Attribution `json:"attribution,omitempty"`
 	// AgentWrapper is the app the agent runs in.
 	// The first one seen wins, as for Model.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`
@@ -555,7 +561,8 @@ func sortedSessions(m map[string]*Session) []*Session {
 // needed. Records identical to one already seen in the same call are skipped:
 // that's an event logged twice by overlapping hooks. If recs contain a
 // session's LastRecord, that session's records up to and including it are
-// skipped too: an earlier call folded them in.
+// skipped too: an earlier call folded them in. A Grok Build event that an older
+// version logged as Claude Code's is skipped if this one logged it as well.
 //
 // An edit tool's file is placed in the worktree it is in, whichever repository
 // that is; a shell command's changes, in the worktree they were snapshotted
@@ -638,6 +645,9 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if s.AILinesByRoot == nil {
 				s.AILinesByRoot = map[string]map[string]int{}
 			}
+			if ag == agent.Cursor && !s.addGrokEvent(rec) {
+				return
+			}
 			if at.Before(s.StartedAt) {
 				s.StartedAt = at
 			}
@@ -663,6 +673,15 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				s.Root = root
 			}
 			s.countUnrecorded(ev.Tool.UseID, rec.Snapshot)
+			if rec.Snapshot == events.SnapshotNoOriginal {
+				s.EditsUnrecorded++
+			}
+			if ev.Usage != nil {
+				if s.Usage == nil {
+					s.Usage = &usage.Tracker{}
+				}
+				s.Usage.Report(*ev.Usage)
+			}
 			// The model the session started with: the first one an event reports
 			// (Claude Code's SessionStart, any of Codex's events). A resumed
 			// session's SessionStart reports the model it's resumed with.
@@ -697,7 +716,10 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			case "SessionEnd":
 				s.Ended = true
 			case "PostToolUse", "PostToolUseFailure":
-				edits := ag.Edits(rec.Event, loc.locateIn(s))
+				var edits []attribution.Edit
+				if !ev.Tool.Edits || len(rec.Changes) == 0 && rec.Snapshot != events.SnapshotNoOriginal { // else log-hook found the edit
+					edits = ag.Edits(rec.Event, loc.locateIn(s))
+				}
 				tool := Tool{At: at, Name: ev.Tool.Name, File: ev.Tool.File, Command: ev.Tool.Command,
 					Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode}
 				if tool.File == "" && len(edits) > 0 { // e.g. a patch, which names its files inside
@@ -715,12 +737,19 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				for _, e := range edits {
 					s.addEdit(Edit{At: at, Root: e.Root, Path: e.Path, Hunks: encode(e.Hunks)}, e.After, e.AfterKnown)
 				}
-				for _, fc := range rec.Changes { // what a shell command authored
+				after, afterKnown := "", ev.Tool.Content != nil
+				if afterKnown {
+					after = *ev.Tool.Content
+				}
+				for _, fc := range rec.Changes { // what a shell command authored, or an edit
 					r := root
 					if fc.Root != "" {
 						r = fc.Root
 					}
-					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: true}, "", false)
+					if !ev.Tool.Shell {
+						fc.Hunks = events.SpreadReplaced(fc.Hunks)
+					}
+					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: ev.Tool.Shell}, after, afterKnown)
 				}
 			}
 			s.LastRecord = keys[i]
@@ -749,6 +778,29 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		sessions[id] = s
 	}
 	return failed
+}
+
+// maxGrokEvents caps Session.GrokEvents: hooks log copies of an event within moments.
+const maxGrokEvents = 64
+
+// addGrokEvent notes that a Grok Build event is folded in. It returns false if a copy
+// was already: logged by a second hook when no receipt could be written.
+func (s *Session) addGrokEvent(rec events.Record) bool {
+	key := grokEventKey(rec)
+	if slices.Contains(s.GrokEvents, key) {
+		return false
+	}
+	s.GrokEvents = append(s.GrokEvents, key)
+	if n := len(s.GrokEvents) - maxGrokEvents; n > 0 {
+		s.GrokEvents = s.GrokEvents[n:]
+	}
+	return true
+}
+
+// grokEventKey identifies a Grok Build event: every hook gets the same payload.
+func grokEventKey(rec events.Record) string {
+	sum := sha256.Sum256(rec.Event)
+	return hex.EncodeToString(sum[:8])
 }
 
 // maxShellUnrecordedRecent caps Session.ShellUnrecordedRecent: commands
@@ -828,14 +880,14 @@ func newLocator() *locator {
 // locateIn is an attribution.Locator for the files of s.
 func (l *locator) locateIn(s *Session) attribution.Locator {
 	return func(path string) (string, string, bool) {
-		path = resolveExisting(path)
+		path = gitrepo.ResolveExisting(path)
 		return attribution.Within(l.rootIn(s, filepath.Dir(path)))(path)
 	}
 }
 
 // dirRoot is the worktree a directory s worked in is in, "" if none.
 func (l *locator) dirRoot(s *Session, dir string) string {
-	return l.rootIn(s, resolveExisting(filepath.Clean(dir)))
+	return l.rootIn(s, gitrepo.ResolveExisting(filepath.Clean(dir)))
 }
 
 func (l *locator) rootIn(s *Session, dir string) string {
@@ -873,21 +925,6 @@ func (l *locator) rootOf(dir string) string {
 func insideDir(dir, path string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-// resolveExisting makes the longest part of path that exists canonical (see
-// gitrepo.Canonical).
-func resolveExisting(path string) string {
-	rest := ""
-	for dir := path; ; dir = filepath.Dir(dir) {
-		if resolved, err := gitrepo.Canonical(dir); err == nil {
-			return filepath.Join(resolved, rest)
-		}
-		if parent := filepath.Dir(dir); parent == dir {
-			return path
-		}
-		rest = filepath.Join(filepath.Base(dir), rest)
-	}
 }
 
 // addEdit records an edit and updates the file's AI line count. With the
@@ -1246,10 +1283,14 @@ func UpdateUsage(sessions []*Session, now time.Time) {
 			continue
 		}
 		before, _ := json.Marshal(s.Usage)
-		if !s.Try(FailedUsage, func() { _ = s.Usage.Update(ag.Transcript, s.TranscriptPath, s.StartedAt) }) {
+		var err error
+		if !s.Try(FailedUsage, func() { err = s.Usage.Update(ag.Transcript, s.TranscriptPath, s.StartedAt) }) {
 			// A half-done update could count some lines twice once retried.
 			s.Usage = &usage.Tracker{}
 			_ = json.Unmarshal(before, s.Usage)
+		}
+		if err != nil && ag == agent.Cursor {
+			errlog.Error("usage_unreadable", s.ID, err)
 		}
 		for i := range s.Turns {
 			t := &s.Turns[i]

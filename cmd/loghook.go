@@ -98,7 +98,7 @@ func init() {
 	logHookCmd.Flags().StringVar(&logFile, "file", "", "path to the JSONL log file (overrides $SWARMIA_LOG_FILE and the default)")
 	logHookCmd.Flags().BoolVar(&logSkipIfProjectHooks, strings.TrimPrefix(skipIfProjectHooksFlag, "--"), false,
 		"do nothing if the project's own agent settings run swarmia-cli log-hook (set by user-scope installs)")
-	logHookCmd.Flags().StringVar(&logAgent, "agent", agent.ClaudeCode.Name, "the agent sending the payloads: claude-code, codex or copilot")
+	logHookCmd.Flags().StringVar(&logAgent, "agent", agent.ClaudeCode.Name, "the agent sending the payloads: claude-code, codex, copilot or cursor")
 	logHookCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		fmt.Fprintf(os.Stderr, "swarmia-cli log-hook: %v\n", err)
 		logHookFailure(func() { errlog.Error("log_hook_flags", "", err) })
@@ -123,13 +123,19 @@ func runLogHook(stdin io.Reader) error {
 		// Nothing to log; don't write a blank line.
 		return nil
 	}
-	// The grok CLI runs a repository's Claude Code hooks too, and its payloads
-	// carry a timestamp as Copilot's do. It sets GROK_HOOK_EVENT for every hook.
-	if ag == agent.ClaudeCode && os.Getenv("GROK_HOOK_EVENT") == "" && agent.IsCopilotPayload(payload) {
-		ag = agent.Copilot
+	// Other agents run a repository's Claude Code hooks too. The grok CLI's payloads
+	// have a timestamp as Copilot's do, so Grok Build is checked for first.
+	if ag == agent.ClaudeCode {
+		switch {
+		case agent.IsCursorPayload(payload):
+			ag = agent.Cursor
+		case agent.IsCopilotPayload(payload):
+			ag = agent.Copilot
+		}
 	}
 	ev, _ := ag.Parse(payload)
-	if logSkipIfProjectHooks && ag != agent.Copilot && projectHasLogHook(ag, dir, repo.Root, ev) {
+	claimEvent := eventClaims[ag] // set if several hooks may deliver one event
+	if logSkipIfProjectHooks && claimEvent == nil && projectHasLogHook(ag, dir, repo.Root, ev) {
 		return nil // the project's own hook logs this event
 	}
 
@@ -157,10 +163,10 @@ func runLogHook(stdin io.Reader) error {
 	store := snapshot.Store{Dir: filepath.Join(filepath.Dir(path), snapshotsDir)}
 	var receipt *os.File
 	var receiptErr error
-	if ag == agent.Copilot {
+	if claimEvent != nil {
 		var release func()
 		var recorded bool
-		receipt, release, recorded, receiptErr = claimCopilotEvent(store.Dir, filepath.Base(path), payload)
+		receipt, release, recorded, receiptErr = claimEvent(store.Dir, filepath.Base(path), payload)
 		if recorded {
 			return nil
 		}
@@ -184,7 +190,7 @@ func runLogHook(stdin io.Reader) error {
 		ev.Cwd = dir // Claude Code's project directory, or where Codex runs hooks
 	}
 	touchWorkingSet(store, ev)
-	settle := snapshotShellCommand(store, ev, &rec)
+	settle := recordChanges(store, ev, &rec)
 	rec.PromptsOff = promptsOff(ag, ev, rec)
 	logged := false
 	defer func() { settle(logged) }()
@@ -198,7 +204,7 @@ func runLogHook(stdin io.Reader) error {
 	logged = err == nil
 	if err == nil && receipt != nil {
 		if _, werr := receipt.WriteString("1"); werr != nil {
-			receiptErr = fmt.Errorf("marking Copilot event recorded: %w", werr)
+			receiptErr = fmt.Errorf("marking %s event recorded: %w", ag.Title, werr)
 		}
 	}
 	// Even if that failed: on a full disk, the background run is what frees space.
@@ -453,12 +459,32 @@ func promptsOff(ag *agent.Agent, ev agent.Event, rec events.Record) map[string]s
 	return off
 }
 
+// recordChanges records on rec what a tool call changed, for those whose payloads
+// don't say. The caller calls settle once the record is logged or not.
+func recordChanges(store snapshot.Store, ev agent.Event, rec *events.Record) (settle func(logged bool)) {
+	if ev.Tool.SaveBefore {
+		return snapshotEdit(store, ev, rec)
+	}
+	return snapshotShellCommand(store, ev, rec)
+}
+
+// settleClaimed is the settle of a hook that claimed what was saved for id.
+func settleClaimed(store snapshot.Store, id string) func(logged bool) {
+	return func(logged bool) {
+		if logged {
+			store.Discard(id)
+		} else {
+			store.Unclaim(id)
+		}
+	}
+}
+
 // snapshotShellCommand brackets a shell tool call: before it runs, it
 // snapshots the dirty files of each worktree the call may write in (see
 // snapshot.Scope); when it finishes (successfully or not), it records on rec
 // what the command authored in them. Edits through the agent's own edit tools
-// are in their payloads already, so only shell calls need this, and not
-// read-only ones. Errors just mean changes go unrecorded in that worktree —
+// are in their payloads or found by snapshotEdit, so only shell calls need this,
+// and not read-only ones. Errors just mean changes go unrecorded in that worktree —
 // logging the event matters more — and rec.Snapshot says so.
 //
 // When a shell outlives its tool call, discard its snapshot: a later diff
@@ -472,13 +498,7 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 	if !ev.Tool.Shell || ev.Tool.UseID == "" {
 		return
 	}
-	claimed := func(logged bool) {
-		if logged {
-			store.Discard(ev.Tool.UseID)
-		} else {
-			store.Unclaim(ev.Tool.UseID)
-		}
-	}
+	claimed := settleClaimed(store, ev.Tool.UseID)
 	if ev.Tool.Running {
 		if _, ok := store.Load(ev.Tool.UseID); ok {
 			rec.Snapshot = events.SnapshotBackground

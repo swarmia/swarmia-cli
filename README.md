@@ -3,14 +3,15 @@
 The Swarmia Agent CLI answers a question coding-agent analytics can't: **which
 lines of which commits came from an AI coding agent, and from which session?**
 
-It hooks into your coding agent (Claude Code, Codex or GitHub Copilot), records what the agent
-writes, works out on your machine which committed lines those edits became,
-and — once configured — sends Swarmia line numbers and session metadata.
+It hooks into your coding agent (Claude Code, Codex, GitHub Copilot or
+Grok Build, formerly Cursor), records what the agent writes, works out on your
+machine which committed lines those edits became, and — once configured —
+sends Swarmia line numbers and session metadata.
 Never your source code.
 
 > **Status:** early, but end-to-end tested against real Claude Code, Codex and
-> Copilot CLI releases. Cursor and Gemini CLI are planned. Without a token
-> configured, nothing leaves your machine.
+> Copilot CLI releases. Grok Build support is new and not in those tests yet.
+> Gemini CLI is planned. Without a token configured, nothing leaves your machine.
 
 ## How it works
 
@@ -87,9 +88,13 @@ as a budget:
   failure can't block or derail a tool call. A failure is written to the
   state directory's `errors.log` instead; the hook only opens that file when
   something failed.
-- GitHub Copilot runs a repository's Claude Code hooks as well as its own, so
-  its hooks also take a receipt per event, a small file and its lock, and an
-  event delivered to both is logged once.
+- GitHub Copilot and Grok Build run a repository's Claude Code hooks as well as
+  their own, so their hooks also take a receipt per event, a small file and its
+  lock, and an event delivered to both is logged once.
+- Grok Build's edit tools don't always say which lines they changed, so their
+  hooks also save the file's content before and compare it after. For a
+  1,000-line file that takes under 1 ms each, or ~2 ms after a call that changes
+  every line; for one close to the 1 MB limit, 7–13 ms.
 - A user-scope hook first reads the project's hook settings, to stand down if
   the project runs swarmia-cli itself. If those run it from `$PATH`, it also
   looks it up there once: ~10–30 µs.
@@ -260,6 +265,12 @@ Then activate them:
   Claude Code hooks, so a repository with only those already captures Copilot
   sessions, as Copilot's; with both installed, events are logged once. See
   [docs/copilot.md](docs/copilot.md) for what is and isn't covered.
+- **Grok Build** (formerly Cursor; its desktop app and the `grok` CLI) has no
+  hooks of its own to install: it runs a repository's Claude Code hooks, and its
+  sessions are logged as Grok Build's. Create a `.claude` directory if the
+  repository has none, so that `install` adds them. In the CLI, trust the folder
+  with `/hooks-trust`. See [docs/cursor.md](docs/cursor.md) for what is and isn't
+  covered.
 
 ### 3. See what it captured
 
@@ -379,6 +390,10 @@ inputs, subagents, background shells, the turn's reply) is in
 Code hooks: `log-hook` recognizes its payloads there and logs them as
 Copilot's, deduplicating events delivered by more than one hook.
 
+Grok Build runs them too, with payloads of its own that differ between its
+desktop app and the `grok` CLI. `log-hook` logs them as agent `cursor`; how
+they are read is in [docs/cursor.md](docs/cursor.md).
+
 Around each Bash call, `log-hook` snapshots the worktree's dirty files before
 the command and, when it finishes (`PostToolUse` or `PostToolUseFailure`),
 diffs what changed and stores it as `changes` on that record. Only lines the
@@ -407,11 +422,16 @@ twice as long, up to 10 minutes. A stale index is the usual cause: after
 files are copied or touched, `git status` re-reads all of them until a command
 that may write the index, such as your own `git status`, refreshes it.
 
+Grok Build's edit tools get a snapshot of the one file they edit, with the same
+size limit, as their payloads may not say what they replaced. If the file's
+earlier content isn't known, the edit's record is marked `snapshot:
+no-original`, which `report` counts.
+
 The log file is `--file`, else `$SWARMIA_LOG_FILE`, else the state directory's
 `events.jsonl`. Appends are serialized with a file lock. User-scope hooks run
 `log-hook --skip-if-project-hooks`. For Claude Code and Codex they stand down
-when the project has its own matching hooks; for Copilot the first hook to
-record the event wins, regardless of scope.
+when the project has its own matching hooks; for Copilot and Grok Build the
+first hook to record the event wins, regardless of scope.
 
 ### State directory
 
@@ -425,10 +445,11 @@ common dir, so all worktrees of a clone share it:
 | Linux | `$XDG_STATE_HOME/swarmia/repos/<id>/` (default `~/.local/state/…`) |
 
 It holds `events.jsonl`, `sessions/` (one JSON record per session),
-`snapshots/` (for shell commands), `errors.log` (what failed; see
+`snapshots/` (for shell commands and Grok Build's edits), `errors.log` (what failed; see
 Troubleshooting) and `repo.json` (which repository it is).
 Around a shell command, `log-hook` copies the text files that differ from
-`HEAD`, up to 1 MB each, to `snapshots/`. Each background run deletes the
+`HEAD`, up to 1 MB each, to `snapshots/`, and before a Grok Build edit the file
+it edits. Each background run deletes the
 copies over 10 minutes old that nothing needs any more, so those of a
 repository's last session stay until an agent works there again.
 Files are owner-only (`0600`). A session file that can't be parsed is renamed
@@ -449,7 +470,9 @@ and their records in the log, wait for a newer version to process them.
 - **Usage:** token counts are read incrementally from the agent's transcript
   (usage fields only), counting each API response once. Codex records running
   totals, so each response is the difference between consecutive ones.
-  Copilot records each request's usage in its session's `events.jsonl`.
+  Copilot records each request's usage in its session's `events.jsonl`, and the
+  `grok` CLI each turn's in its session's `usage.json`. The Grok Build desktop
+  app's hooks report each turn's.
 - **Attribute:** see below. Results are cached per session and recomputed only
   when its edits or candidate commits change.
 - **Prune:** sessions inactive for 30 days are deleted.
@@ -562,7 +585,7 @@ cmd/               the commands (cobra): install, log-hook, process, report,
 internal/
   events/          the local event log format
   gitrepo/         finds the repository and reads HEAD and reflogs without spawning git
-  snapshot/        what shell commands changed in the worktree
+  snapshot/        what shell commands and Grok Build's edits changed
   attribution/     matching agent edits to committed files (golden cases in testdata/)
   report/          folding the log into sessions; attributing them to commits
   errlog/          the local error log
