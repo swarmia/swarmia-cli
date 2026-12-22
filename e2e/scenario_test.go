@@ -34,6 +34,9 @@ func TestCodex(t *testing.T) { runScenario(t, codex{}) }
 // TestCopilot runs the scenario in docs/e2e.md against GitHub Copilot CLI.
 func TestCopilot(t *testing.T) { runScenario(t, copilot{}) }
 
+// TestGrokBuild runs the scenario in docs/e2e.md against Grok Build's CLI.
+func TestGrokBuild(t *testing.T) { runScenario(t, grokBuild{}) }
+
 // runScenario runs the scenario against the agent if E2E_AGENT selects it
 // (claude-code by default).
 func runScenario(t *testing.T, ag agent) {
@@ -126,8 +129,8 @@ func runScenario(t *testing.T, ag agent) {
 		e.run(e.repo, nil, "git", "push", "-q", "origin", "main")
 	}
 
-	// 6. Claude Code only: S1 is forked into S3, which starts with a copy of S1's
-	//    transcript. S3 must count only its own usage.
+	// 6. Claude Code and Grok Build only: S1 is forked into S3, which starts with a copy
+	//    of S1's history. S3 must count only its own usage.
 	fk, forks := ag.(forker)
 	var run4 agentRun
 	if forks {
@@ -213,8 +216,8 @@ func runScenario(t *testing.T, ag agent) {
 				t.Errorf("%s: repos = %+v, want e2e.example/acme/ufo alone", c.name, c.p.Repos)
 			}
 		}
-		if !hasTool(p2, "Bash") {
-			t.Errorf("S2 has no Bash call; the rename should have been a shell command")
+		if !hasShellCall(p2) {
+			t.Errorf("S2 has no shell call; the rename should have been a shell command")
 		}
 	})
 
@@ -252,7 +255,7 @@ func runScenario(t *testing.T, ag agent) {
 		p3 := findPayload(t, payloads, run4.SessionID)
 		want, copied := fk.forkOutputTokens(t, run4.Transcript, []string{run1.Transcript})
 		if copied == 0 {
-			t.Logf("S3: the fork's transcript has none of S1's responses; Claude Code no longer copies them")
+			t.Logf("S3: the fork's transcript has none of S1's responses")
 		}
 		var got int64
 		for _, u := range p3.Usage {
@@ -409,7 +412,7 @@ func runScenario(t *testing.T, ag agent) {
 }
 
 // forker is an agent that can fork a session into a new one that starts with
-// a copy of its history: Claude Code (a Codex fork only points to its parent).
+// a copy of its history: Claude Code, Grok Build (a Codex fork only points to its parent).
 type forker interface {
 	fork(e *env, step, parentID, prompt string) agentRun
 	// forkOutputTokens counts the output tokens of the fork's responses that
@@ -564,11 +567,12 @@ func changedLines(before, after map[string]string) []string {
 }
 
 // editOrShellTools are the tools whose calls attribution needs.
-var editOrShellTools = map[string]bool{"Write": true, "Edit": true, "MultiEdit": true, "Bash": true, "apply_patch": true}
+var editOrShellTools = map[string]bool{"Write": true, "Edit": true, "MultiEdit": true, "Bash": true, "apply_patch": true,
+	"write": true, "search_replace": true, "run_terminal_command": true}
 
-func hasTool(p payload, name string) bool {
+func hasShellCall(p payload) bool {
 	for _, t := range p.Tools {
-		if t.Name == name {
+		if t.Name == "Bash" || t.Name == "run_terminal_command" {
 			return true
 		}
 	}

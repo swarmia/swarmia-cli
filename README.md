@@ -10,7 +10,7 @@ sends Swarmia line numbers and session metadata.
 Never your source code.
 
 > **Status:** early, but end-to-end tested against real Claude Code, Codex and
-> Copilot CLI releases. Grok Build support is new and not in those tests yet.
+> Copilot CLI releases. Grok Build support is new: its end-to-end tests haven't run with a real model yet.
 > Gemini CLI is planned. Without a token configured, nothing leaves your machine.
 
 ## How it works
@@ -124,9 +124,8 @@ size of the repository's working tree.
   git repositories (partial commits, amends, squashes, rebases onto a
   teammate's commits). CI enforces minimum precision and recall.
 - **An end-to-end suite** ([docs/e2e.md](docs/e2e.md)) that runs real Claude
-  Code, Codex and Copilot CLI releases (each on two release channels) nightly on an
-  open-source TypeScript repository: the agent
-  writes code, a script formats, tweaks, commits, rebases, squashes and
+  Code, Codex, Copilot CLI and `grok` CLI releases (each on two release channels)
+  nightly on an open-source TypeScript repository: the agent writes code, a script formats, tweaks, commits, rebases, squashes and
   pushes, and the suite checks capture, attribution, token usage and payload
   privacy against an independent oracle.
 
@@ -565,6 +564,7 @@ make fmt           # gofmt -w
 make e2e           # end-to-end with a real Claude Code release (docs/e2e.md)
 make e2e E2E_AGENT=codex   # ... or Codex
 make e2e E2E_AGENT=copilot # ... or Copilot CLI
+make e2e E2E_AGENT=cursor  # ... or Grok Build's CLI
 make npm-pack VERSION=1.2.3   # build the npm packages into dist/npm
 make npm-smoke-test VERSION=1.2.3   # ... and install them with npm and pnpm
 ```

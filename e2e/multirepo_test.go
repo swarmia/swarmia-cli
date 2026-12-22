@@ -24,6 +24,9 @@ func TestCodexMultiRepo(t *testing.T) { runMultiRepoScenario(t, codex{}) }
 // Copilot CLI.
 func TestCopilotMultiRepo(t *testing.T) { runMultiRepoScenario(t, copilot{}) }
 
+// TestGrokBuildMultiRepo runs the multi-repository scenario against Grok Build's CLI.
+func TestGrokBuildMultiRepo(t *testing.T) { runMultiRepoScenario(t, grokBuild{}) }
+
 // newRepo creates the repository workspace/<name> with files in one commit,
 // published as acme/<name>.
 func (e *env) newRepo(name string, files map[string]string) string {
@@ -132,8 +135,8 @@ func runMultiRepoScenario(t *testing.T, ag agent) {
 		if len(run.HookErrors) > 0 {
 			t.Errorf("hooks reported errors: %v", run.HookErrors)
 		}
-		if !hasTool(p, "Bash") {
-			t.Error("no Bash call; client/src/hosts.ts should have been written by a shell command")
+		if !hasShellCall(p) {
+			t.Error("no shell call; client/src/hosts.ts should have been written by a shell command")
 		}
 		for _, u := range p.Usage {
 			m.OutputTokens += u.OutputTokens

@@ -7,7 +7,7 @@ open-source repository with swarmia-cli's hooks installed, while a script plays
 the developer — formatting, editing, committing, rebasing, pushing. Then the
 suite checks what swarmia-cli captured, attributed and would send.
 
-It runs against Claude Code, Codex and GitHub Copilot CLI. It answers questions the fuzzers can't:
+It runs against Claude Code, Codex, GitHub Copilot CLI and Grok Build's CLI (`cursor`; its desktop app can't be driven by a script). It answers questions the fuzzers can't:
 did a new agent release change its hook payloads or transcripts; do hooks fire and stay quiet; does the
 packaged CLI install and run; does attribution hold up on code an agent
 actually wrote and prettier actually reformatted.
@@ -19,11 +19,12 @@ make e2e                                  # Claude Code "latest"
 make e2e E2E_CLAUDE_VERSION=stable        # or a dist-tag / exact version
 make e2e E2E_AGENT=codex                  # Codex "latest" (E2E_CODEX_VERSION=alpha, …)
 make e2e E2E_AGENT=copilot                # Copilot CLI "latest" (E2E_COPILOT_VERSION=prerelease, …)
+make e2e E2E_AGENT=cursor                 # grok CLI "latest" (E2E_GROK_VERSION=alpha, …)
 E2E_ARTIFACTS=/tmp/e2e make e2e           # keep logs, transcripts, payloads
 ```
 
 `E2E_MODEL` picks Claude Code's model (default `sonnet`), `E2E_CODEX_MODEL`
-Codex's and `E2E_COPILOT_MODEL` Copilot's (default: the agent's own; e.g.
+Codex's, `E2E_COPILOT_MODEL` Copilot's and `E2E_GROK_MODEL` grok's (default: the agent's own; e.g.
 `gpt-5.6-sol` has Copilot edit with patches instead of `edit`/`create`).
 
 Claude Code's credentials, first match wins (nothing else from your
@@ -48,8 +49,11 @@ Copilot's: a GitHub token of an account with a Copilot seat,
 e2e E2E_AGENT=copilot`; in CI, a fine-grained token with the Copilot Requests
 permission.
 
+Grok Build's: `XAI_API_KEY`. A `grok login` isn't used: the suite has its own
+`HOME`.
+
 Without credentials the suite still sets everything up (installs, fixture,
-hooks, and for Codex the trust check below) and then skips the agent steps,
+hooks, and for Codex and Grok Build the hook checks below) and then skips the agent steps,
 which checks the setup on its own.
 
 Everything runs in a temporary directory with its own `HOME`,
@@ -67,8 +71,9 @@ finding one fails the run.
 1. Build swarmia-cli from the working tree.
 2. Install the agent from npm into the temporary directory:
    `@anthropic-ai/claude-code@<version>` (`latest`, `stable`, or exact),
-   `@openai/codex@<version>` (`latest`, `alpha`, or exact) or
-   `@github/copilot@<version>` (`latest`, `prerelease`, or exact).
+   `@openai/codex@<version>` (`latest`, `alpha`, or exact),
+   `@github/copilot@<version>` (`latest`, `prerelease`, or exact) or
+   `@xai-official/grok@<version>` (`latest`, `alpha`, or exact).
 3. Fixture: `unjs/ufo` (MIT, TypeScript, prettier, vitest), fetched at a pinned
    commit and published as `ssh://git@e2e.example/acme/ufo.git`; a teammate
    clone pushes to it. Remotes look hosted, so payloads name their
@@ -83,6 +88,8 @@ finding one fails the run.
    app-server`, `hooks/list`, no model involved) whether it loads all six
    swarmia-cli hooks and trusts them. Codex skips untrusted hooks silently, so
    a trust hash that no longer matches a new release fails here, by name.
+6. Grok Build only: ask grok (`grok inspect`, no model involved) whether it loads
+   every hook in `.claude/settings.json`.
 
 ## Scenario
 
@@ -94,7 +101,7 @@ finding one fails the run.
 | "Rename it by running this `perl` command" (session S2) | agent | shell snapshots |
 | teammate pushes; fetch, rebase, squash the last two, amend, push | script | reflog/author filter, reachability, rewrites |
 | resume S1: "add `isInsecureURL` with a test"; commit, push | agent | resumed sessions |
-| Claude Code only: fork S1 into S3 (`--fork-session`): "name the function you added last" | agent | a session that starts with a copy of its parent's transcript |
+| Claude Code and Grok Build only: fork S1 into S3 (`--fork-session`): "name the function you added last" | agent | a session that starts with a copy of its parent's transcript |
 
 Claude Code runs as `claude -p --output-format stream-json --verbose
 --include-hook-events --permission-mode bypassPermissions --setting-sources
@@ -108,7 +115,10 @@ continue) with `COPILOT_ALLOW_ALL=true`, which trusts the fixture's folder (so
 Copilot runs its hooks) and allows every tool. Its own home is the sandbox's
 `~/.copilot`; its session events, `session-state/<id>/events.jsonl`, are the
 transcript, and hook failures come from their `hook.end` records. Copilot has
-no fork step either.
+no fork step either. Grok Build runs as `grok -p --output-format
+streaming-messages-json --permission-mode bypassPermissions --trust`, with
+`--session-id` or `--resume`; it picks a fork's id itself. Its output stream
+serves as the transcript, and doesn't report hook failures.
 
 ## Multi-repository scenario
 
@@ -140,7 +150,7 @@ snapshots:
 2. **Usage**: swarmia-cli's output tokens are non-zero and equal an
    independent count over the session's transcripts (Claude Code: each
    response once; Codex: the rollout's last running total; Copilot: the sum of
-   its usage records). For the fork S3, the count leaves out responses whose
+   its usage records; Grok Build: the sum its stream ends each run with). For the fork S3, the count leaves out responses whose
    message and request ids are also in S1's transcript, and S1's own count
    must not change.
 3. **Attribution**, per session: a session's lines are the union of its
@@ -180,17 +190,18 @@ channels, which separates "the agent changed" from "we broke something":
 | Claude Code | `latest` | `stable` |
 | Codex | `alpha` | `latest` |
 | Copilot CLI | `prerelease` | `latest` |
+| Grok Build CLI | `alpha` | `latest` |
 
 Jobs run in the `e2e` GitHub environment, which only `main` may deploy to and
 which holds the `ANTHROPIC_*` federation variables, the `OPENAI_API_KEY`
-secret (a dedicated OpenAI project with a spend cap) and the
-`COPILOT_GITHUB_TOKEN` secret (without it, Copilot jobs check the setup and
-skip the agent steps). The Anthropic federation
+secret (a dedicated OpenAI project with a spend cap), and the
+`COPILOT_GITHUB_TOKEN` and `XAI_API_KEY` secrets (without them, Copilot and
+Grok Build jobs check the setup and skip the agent steps). The Anthropic federation
 rule accepts only that environment's OIDC subject,
 `repo:swarmia/swarmia-cli:environment:e2e`, so pull requests, forks and other
 branches can't obtain Anthropic credentials. Only Codex jobs get the OpenAI
-key, and only Copilot jobs the GitHub token; before uploading artifacts, a
-workflow step checks them for both once more and withholds them if one is
+key, only Copilot jobs the GitHub token and only Grok Build jobs the xAI key;
+before uploading artifacts, a workflow step checks them for all three once more and withholds them if one is
 there.
 
 ## Phases
@@ -207,4 +218,6 @@ there.
 4. Copilot CLI, on both channels, with the same scenario and oracle. Its first
    local run (1.0.112): precision, recall and class agreement 1.000 for both
    sessions.
-5. Install through the npm package; delivery to a fake `hook`; macOS.
+5. Grok Build CLI, on both channels, with the same scenario and oracle. So far
+   only the setup has run, without credentials.
+6. Install through the npm package; delivery to a fake `hook`; macOS.
