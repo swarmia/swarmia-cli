@@ -281,6 +281,31 @@ func TestAILinesExcludesSelfReplacedLines(t *testing.T) {
 	}
 }
 
+// A shell command that reformats the agent's lines doesn't take them off the count.
+func TestShellReformatKeepsAILines(t *testing.T) {
+	s := &Session{AILinesByRoot: map[string]map[string]int{}}
+	add := func(shell bool, hunk ...string) {
+		s.addEdit(Edit{Root: "/r", Path: "a.js", Hunks: [][]string{hunk}, ViaShell: shell}, "", false)
+	}
+	add(false, "+a=1", "+b=1")
+	add(true, " a = 1;", " b = 1;", "+extra = 1;", "-a=1", "-b=1")
+	if n := s.AILines(); n != 3 {
+		t.Errorf("AI lines = %d, want 3", n)
+	}
+	add(false, "+extra = 2;", "-extra = 1;")
+	if n := s.AILines(); n != 3 {
+		t.Errorf("after the agent replaced one: %d, want 3", n)
+	}
+	add(false, "+a = 2;", "-a = 1;") // as the formatter left it
+	if n := s.AILines(); n != 3 {
+		t.Errorf("after the agent replaced a reformatted one: %d, want 3", n)
+	}
+	add(false, "+a = 3;", "-a = 2;", "-human = 1")
+	if n := s.AILines(); n != 3 {
+		t.Errorf("after the agent replaced its own and another's: %d, want 3", n)
+	}
+}
+
 func TestRanges(t *testing.T) {
 	in := []attribution.LineMatch{
 		{Line: 1, Class: attribution.Exact}, {Line: 2, Class: attribution.Exact},
@@ -709,6 +734,23 @@ func TestLocateInRemovedWorktree(t *testing.T) {
 	} {
 		if root, _, _ := newLocator().locateIn(s)(file); root != want {
 			t.Errorf("%s is in %q, want %q", file, root, want)
+		}
+	}
+}
+
+// The counts kept during a fold are those the stored edits give.
+func TestAddEditCountsAsStored(t *testing.T) {
+	kept := &Session{AILinesByRoot: map[string]map[string]int{}}
+	fresh := &Session{AILinesByRoot: map[string]map[string]int{}}
+	for i := range 60 {
+		e := Edit{Root: "/r", Path: fmt.Sprintf("f%d", i%2), ViaShell: i%7 == 0, Hunks: [][]string{
+			{" x", fmt.Sprintf("+line %d", i), fmt.Sprintf("+line %d", i%5), fmt.Sprintf("-line %d", i-2), fmt.Sprintf("-line %d ", i%5)}}}
+		after, known := fmt.Sprintf("line %d\r\nline %d\r\n", i, i%5), i%11 == 0
+		kept.addEdit(e, after, known)
+		fresh.own = nil
+		fresh.addEdit(e, after, known)
+		if !reflect.DeepEqual(kept.AILinesByRoot, fresh.AILinesByRoot) {
+			t.Fatalf("after edit %d: %v, want %v", i, kept.AILinesByRoot, fresh.AILinesByRoot)
 		}
 	}
 }

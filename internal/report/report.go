@@ -198,6 +198,10 @@ type Session struct {
 	// Partial is set when the session's earlier file couldn't be parsed and
 	// was set aside, so the session lacks what that file held. It isn't sent.
 	Partial bool `json:"partial,omitempty"`
+
+	// own counts, per file, the lines the agent added and hasn't replaced since, by
+	// their normalized text: a formatter may have changed them (see applyOwn).
+	own map[fileKey]map[string]int
 }
 
 // Worktree is what is needed to know about a worktree, also once it is removed.
@@ -889,8 +893,11 @@ func resolveExisting(path string) string {
 // addEdit records an edit and updates the file's AI line count. With the
 // file's content after the edit, the count is recomputed: the agent's added
 // lines (across all its edits to the file) still present, each occurrence
-// used once. Without it (shell changes), the edit's added lines are added on.
+// used once. Without it, the edit's added lines are added on, and those it
+// replaced that the agent had added are taken off. Not for a shell change: its
+// replaced lines include those the command only reformatted.
 func (s *Session) addEdit(e Edit, after string, afterKnown bool) {
+	replaced := s.applyOwn(e, !afterKnown)
 	s.Edits = append(s.Edits, e)
 	byPath := s.AILinesByRoot[e.Root]
 	if byPath == nil {
@@ -898,7 +905,7 @@ func (s *Session) addEdit(e Edit, after string, afterKnown bool) {
 		s.AILinesByRoot[e.Root] = byPath
 	}
 	if !afterKnown {
-		byPath[e.Path] += len(addedLines(e))
+		byPath[e.Path] = max(byPath[e.Path]+len(addedLines(e))-replaced, 0)
 		return
 	}
 	present := map[string]int{}
@@ -918,6 +925,66 @@ func (s *Session) addEdit(e Edit, after string, afterKnown bool) {
 		}
 	}
 	byPath[e.Path] = n
+}
+
+// fileKey identifies a file by its worktree and its path there.
+type fileKey struct{ root, path string }
+
+// applyOwn applies an edit about to be added to the counts in s.own, and returns how
+// many of the agent's own lines it replaced. Without needed, it only updates counts
+// that exist, and otherwise leaves them to be made from s.Edits.
+func (s *Session) applyOwn(e Edit, needed bool) (replaced int) {
+	key := fileKey{e.Root, e.Path}
+	own := s.own[key]
+	if own == nil {
+		if !needed {
+			return 0
+		}
+		own = map[string]int{}
+		for _, prev := range s.Edits {
+			if prev.Root == e.Root && prev.Path == e.Path {
+				applyEdit(own, prev)
+			}
+		}
+		if s.own == nil {
+			s.own = map[fileKey]map[string]int{}
+		}
+		s.own[key] = own
+	}
+	return applyEdit(own, e)
+}
+
+func applyEdit(own map[string]int, e Edit) (replaced int) {
+	if !e.ViaShell {
+		for _, l := range replacedLines(e) {
+			if l = attribution.Normalize(l); own[l] > 0 {
+				own[l]--
+				replaced++
+			}
+		}
+	}
+	for _, l := range addedLines(e) {
+		own[attribution.Normalize(l)]++
+	}
+	return replaced
+}
+
+// replacedLines are the lines an edit removed. Every hunk of one diff lists them all.
+func replacedLines(e Edit) []string {
+	var out, last []string
+	for _, h := range e.Hunks {
+		i := slices.IndexFunc(h, func(l string) bool { return strings.HasPrefix(l, "-") })
+		if i < 0 {
+			continue
+		}
+		if !slices.Equal(h[i:], last) {
+			for _, l := range h[i:] {
+				out = append(out, l[1:])
+			}
+		}
+		last = h[i:]
+	}
+	return out
 }
 
 func addedLines(e Edit) []string {
