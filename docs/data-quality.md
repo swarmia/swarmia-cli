@@ -88,9 +88,11 @@ couldn't be made, that file's changes are left out (`snapshot: failed`).
 **Skews:** `ai_lines_generated` and `ai_lines_committed` up.
 
 Some of Grok Build's edit tools have payloads that don't say what they changed. The
-file is then compared with its content from before the call, so lines that a
-formatter or the developer saved in the meantime count as the agent's. See
-[cursor.md](cursor.md#other-edit-tools).
+file is then compared with its content from before the call, so new lines that the
+developer or another tool saved in the meantime count as the agent's. So they do for
+Copilot's `edit` and grok's `search_replace` if the text they replace isn't in the
+saved content. Lines that a formatter only reformatted don't count, nor do those the
+agent itself only re-indented. See [cursor.md](cursor.md#other-edit-tools).
 
 ### Other recording gaps
 

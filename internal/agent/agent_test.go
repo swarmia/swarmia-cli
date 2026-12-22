@@ -98,7 +98,7 @@ func TestParse(t *testing.T) {
 			Event{Name: "UserPromptSubmit", SessionID: "s", Cwd: "/r", Prompt: "fix it"}},
 		{"copilot edit: its file is in path", Copilot,
 			`{"hook_event_name":"PostToolUse","session_id":"s","timestamp":"t","cwd":"/r","tool_use_id":"toolu_1","tool_name":"Edit","tool_input":{"path":"/r/a.txt","old_str":"a","new_str":"b"},"tool_result":{"result_type":"success","text_result_for_llm":"File /r/a.txt updated with changes."}}`,
-			Event{Name: "PostToolUse", SessionID: "s", Cwd: "/r", Tool: Tool{Name: "Edit", UseID: "toolu_1", File: "/r/a.txt", Edits: true, Status: StatusOK}}},
+			Event{Name: "PostToolUse", SessionID: "s", Cwd: "/r", Tool: Tool{Name: "Edit", UseID: "toolu_1", File: "/r/a.txt", Edits: true, SaveBefore: true, Replace: &Replacement{Old: "a", New: "b"}, Status: StatusOK}}},
 		{"copilot patch: a bare string", Copilot,
 			`{"hook_event_name":"PostToolUse","session_id":"s","timestamp":"t","tool_use_id":"call_1","tool_name":"Edit","tool_input":"*** Begin Patch\n*** Add File: e.txt\n+sub\n*** End Patch\n","tool_result":{"result_type":"success"}}`,
 			Event{Name: "PostToolUse", SessionID: "s", Tool: Tool{Name: "Edit", UseID: "call_1", Edits: true, Status: StatusOK}}},

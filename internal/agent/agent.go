@@ -249,7 +249,7 @@ type Tool struct {
 	// are free text, like a prompt.
 	Skill string
 	// Edits is set for the agent's file-editing tools. Their payloads carry the
-	// edits (see Agent.Edits), except for some of Grok Build's (see SaveBefore).
+	// edits (see Agent.Edits), but some lack whole lines or the old text (see SaveBefore).
 	Edits bool
 	// SaveBefore is set for tools that edit files, or may, whose payloads may not say
 	// which lines changed: log-hook finds them by the file's content from before the call.
@@ -347,6 +347,9 @@ func (a *Agent) Parse(payload []byte) (ev Event, ok bool) {
 		}
 	}
 	if a.copilot {
+		if in := p.ToolInput; ev.Tool.Edits && in.OldStr != "" {
+			ev.Tool.SaveBefore, ev.Tool.Replace = true, &Replacement{Old: string(in.OldStr), New: string(in.NewStr)}
+		}
 		parseCopilot(&ev, p.ToolInput.Mode == "async", p.ToolResult, p.ParentAgentID, p.Timestamp)
 	}
 	return ev, true
@@ -358,8 +361,10 @@ type toolInput struct {
 	Command  textOrNone `json:"command"`
 	Skill    textOrNone `json:"skill"`
 	// Copilot's
-	Path string `json:"path"`
-	Mode string `json:"mode"`
+	Path   string     `json:"path"`
+	Mode   string     `json:"mode"`
+	OldStr textOrNone `json:"old_str"`
+	NewStr textOrNone `json:"new_str"`
 }
 
 // UnmarshalJSON reads a tool input that isn't an object (Copilot sends a

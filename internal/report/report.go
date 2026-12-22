@@ -586,8 +586,12 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 	// By session id: the index after the first copy of its LastRecord, as a
 	// refolded batch comes first in the log.
 	skipUntil := map[string]int{}
+	withChanges := map[string]bool{} // by the key a copy without them has
 	for i, rec := range recs {
 		keys[i] = recordKey(rec)
+		if len(rec.Changes) > 0 {
+			withChanges[recordKey(events.Record{LoggedAt: rec.LoggedAt, Event: rec.Event})] = true
+		}
 		if id, ok := marked[keys[i]]; ok {
 			if _, found := skipUntil[id]; !found {
 				skipUntil[id] = i + 1
@@ -625,10 +629,13 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				return
 			}
 			seen[keys[i]] = true
+			if ev.Tool.Edits && len(rec.Changes) == 0 && withChanges[keys[i]] {
+				return // of an edit's copies, only the one that claimed the saved file has them
+			}
+			s, ok := sessions[ev.SessionID]
 			if i < skipUntil[ev.SessionID] {
 				return
 			}
-			s, ok := sessions[ev.SessionID]
 			if _, saved := before[ev.SessionID]; !saved {
 				before[ev.SessionID] = nil
 				if ok {

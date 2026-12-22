@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1277,5 +1278,78 @@ func TestCopilotReplyReadByProcess(t *testing.T) {
 	}
 	if turn := res.Sessions[0].Turns[0]; turn.Response != "Fixed." || turn.ReplyKey != "" {
 		t.Errorf("after: %+v", turn)
+	}
+}
+
+// Copilot's edit names the replaced text only, which may be part of a line.
+func TestLogHookCopilotEditPartOfLine(t *testing.T) {
+	repo, path := cursorLab(t)
+	logAgent = agent.Copilot.Name
+	t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+	file := filepath.Join(repo, "a.py")
+	call := func(event, id, old, replacement string) string {
+		return fmt.Sprintf(`{"hook_event_name":%q,"session_id":"s","timestamp":"2026-12-22T15:31:04Z","cwd":%s,"tool_name":"Edit","tool_use_id":%q,"tool_input":{"path":%s,"old_str":%q,"new_str":%q}}`,
+			event, quoted(repo), id, quoted(file), old, replacement)
+	}
+	writeFile(t, file, "a = 1\nbeta = one\n")
+	logEvent(t, call("PreToolUse", "u1", "beta", "BETA"))
+	writeFile(t, file, "a = 1\nBETA = one\n")
+	logEvent(t, call("PostToolUse", "u1", "beta", "BETA"))
+	// Without the content from before, the payload has to do.
+	logEvent(t, call("PostToolUse", "u2", "a = 1", "a = 2"))
+
+	recs := readLog(t, path)
+	sessions := map[string]*report.Session{}
+	report.Fold(sessions, recs, "")
+	s := sessions["s"]
+	want := [][][]string{{{" a = 1", "+BETA = one", "-beta = one"}}, {{"+a = 2", "-a = 1"}}}
+	if len(s.Edits) != 2 || !reflect.DeepEqual(s.Edits[0].Hunks, want[0]) || !reflect.DeepEqual(s.Edits[1].Hunks, want[1]) {
+		t.Errorf("edits = %+v", s.Edits)
+	}
+	if s.EditsUnrecorded != 0 || s.ShellEdits() != 0 {
+		t.Errorf("%d unrecorded, %d by a shell", s.EditsUnrecorded, s.ShellEdits())
+	}
+}
+
+func copilotEdit(event, file, old, text string) string {
+	return fmt.Sprintf(`{"hook_event_name":%q,"session_id":"s","timestamp":"2026-12-22T15:31:04Z","tool_name":"Edit","tool_use_id":"u","tool_input":{"path":%s,"old_str":%q,"new_str":%q},"tool_result":{"result_type":"success"}}`,
+		event, quoted(file), old, text)
+}
+
+// The hook can run before the edit is in the file. If the text it replaces isn't in the
+// saved content as written either, the payload is all there is.
+func TestLogHookCopilotEditNotInFileYet(t *testing.T) {
+	repo, path := cursorLab(t)
+	file := filepath.Join(repo, "a.js")
+	writeFile(t, file, "x\r\na\r\nb\nz\r\n") // mixed line endings
+	logEvent(t, copilotEdit("PreToolUse", file, "a\nb\n", "a\nb\nc\n"))
+	logEvent(t, copilotEdit("PostToolUse", file, "a\nb\n", "a\nb\nc\n"))
+	if s := foldLog(t, path); len(s.Edits) != 1 || s.AILines() != 1 {
+		t.Errorf("edits %+v, %d AI lines, want c", s.Edits, s.AILines())
+	}
+}
+
+// Of two hooks that can't write receipts, only one finds an edit's changes. That one's
+// record counts.
+func TestFoldCopiesOfAnEdit(t *testing.T) {
+	const at = "2026-12-22T15:31:04Z"
+	for name, event := range map[string]string{
+		"copilot": copilotEdit("PostToolUse", "/r/a.js", "one", "two"),
+		"cursor":  desktopWrite("postToolUse", "u", "/r/a.js", "foo(two)\n"),
+	} {
+		with := events.Record{LoggedAt: at, Agent: name, Format: 3, Event: json.RawMessage(event),
+			Changes: []events.FileChange{{Path: "a.js", Hunks: [][]string{{"+foo(two)"}}}}}
+		without := with
+		without.Changes = nil
+		if name == "cursor" {
+			without.Snapshot = events.SnapshotNoOriginal
+		}
+		for _, recs := range [][]events.Record{{with, without}, {without, with}} {
+			sessions := map[string]*report.Session{}
+			report.Fold(sessions, recs, "/r")
+			if s := sessions["s"]; len(s.Tools) != 1 || len(s.Edits) != 1 || s.AILines() != 1 || s.EditsUnrecorded != 0 {
+				t.Errorf("%s: %d tool calls, %d unrecorded, edits %+v", name, len(s.Tools), s.EditsUnrecorded, s.Edits)
+			}
+		}
 	}
 }
