@@ -1184,8 +1184,9 @@ func statusMessagesFor(t *testing.T, doc map[string]any, event string) []string 
 	return msgs
 }
 
-// Installed hooks carry a name, so agents don't list them as unnamed.
-func TestInstallNamesHooks(t *testing.T) {
+// grok runs Claude Code's hooks too, and reports an error for each that has a
+// statusMessage.
+func TestInstallClaudeHooksHaveNoStatusMessage(t *testing.T) {
 	repo := t.TempDir()
 	if err := os.Mkdir(filepath.Join(repo, ".claude"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1194,42 +1195,46 @@ func TestInstallNamesHooks(t *testing.T) {
 	if err := runInstall(&out, repo, installOpts{binaryRef: "swarmia-cli"}); err != nil {
 		t.Fatal(err)
 	}
-	doc := readSettings(t, repo)
-	for _, s := range claudeHookSpecs {
-		if got := statusMessagesFor(t, doc, s.event); !reflect.DeepEqual(got, []string{hookStatusMessage}) {
-			t.Errorf("%s statusMessage = %q", s.event, got)
-		}
+	data, err := os.ReadFile(filepath.Join(repo, ".claude", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "log-hook") || strings.Contains(string(data), "statusMessage") {
+		t.Errorf("settings = %s", data)
 	}
 }
 
-// Re-running install on hooks from a version that didn't name them names
-// them, leaving unrelated hooks and a message someone set themselves alone.
-func TestInstallNamesExistingHooks(t *testing.T) {
+// Re-running install removes the statusMessage that earlier versions gave our
+// hooks, leaving unrelated hooks and a message someone set themselves alone.
+func TestInstallRemovesClaudeStatusMessage(t *testing.T) {
+	const released = "Swarmia: log session activity" // by 0.3.2 to 0.4.0
 	repo := t.TempDir()
-	named := grp("", pathHook)
-	named["hooks"].([]any)[0].(map[string]any)["statusMessage"] = "my name"
-	hooks := map[string]any{"Stop": []any{named}}
+	withMessage := func(g map[string]any, msg string) map[string]any {
+		g["hooks"].([]any)[0].(map[string]any)["statusMessage"] = msg
+		return g
+	}
+	hooks := map[string]any{"Stop": []any{withMessage(grp("", pathHook), "my name")}}
 	for _, s := range claudeHookSpecs {
 		if s.event != "Stop" {
-			hooks[s.event] = []any{grp(s.matcher, pathHook)}
+			hooks[s.event] = []any{withMessage(grp(s.matcher, pathHook), released)}
 		}
 	}
-	hooks["PreToolUse"] = append(hooks["PreToolUse"].([]any), grp("Bash", "other-tool"))
+	hooks["PreToolUse"] = append(hooks["PreToolUse"].([]any), withMessage(grp("Bash", "other-tool"), released))
 	writeSettings(t, repo, map[string]any{"hooks": hooks})
 
 	var out bytes.Buffer
 	if err := runInstall(&out, repo, installOpts{binaryRef: "swarmia-cli"}); err != nil {
 		t.Fatal(err)
 	}
-	if want := fmt.Sprintf("added 0 hook(s), named %d hook(s)", len(claudeHookSpecs)-1); !strings.Contains(out.String(), want) {
+	if want := fmt.Sprintf("added 0 hook(s), removed the status message of %d hook(s)", len(claudeHookSpecs)-1); !strings.Contains(out.String(), want) {
 		t.Errorf("output doesn't say %q:\n%s", want, out.String())
 	}
 	doc := readSettings(t, repo)
 	if got := statusMessagesFor(t, doc, "Stop"); !reflect.DeepEqual(got, []string{"my name"}) {
 		t.Errorf("Stop statusMessage = %q, want the user's own kept", got)
 	}
-	if got := statusMessagesFor(t, doc, "PreToolUse"); !reflect.DeepEqual(got, []string{hookStatusMessage, ""}) {
-		t.Errorf("PreToolUse statusMessage = %q, want ours and the unrelated hook's untouched", got)
+	if got := statusMessagesFor(t, doc, "PreToolUse"); !reflect.DeepEqual(got, []string{"", released}) {
+		t.Errorf("PreToolUse statusMessage = %q, want ours removed and the unrelated hook's untouched", got)
 	}
 
 	out.Reset()

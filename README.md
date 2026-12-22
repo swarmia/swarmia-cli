@@ -237,7 +237,7 @@ Things to know:
   repositories outside your organization after they've been sent. Prefer
   `project` or `local` scope for work repositories.
 - `install` is idempotent, keeps your other settings and hooks — and their
-  order and formatting, so the diff is just the added hooks — and warns if a
+  order and formatting, so the diff shows only what it changed — and warns if a
   repository would end up with hooks in both of its settings files (every
   event would be logged twice).
 

@@ -84,7 +84,7 @@ func failSafeCommand(cmd, args string) string {
 // field on macOS and Linux. Only bash is set: on Windows, Copilot skips the
 // hook, rather than failing every tool call. A hooks file (as opposed to
 // settings) needs a version.
-func installCopilotHooks(path, command string, _ map[string]string, specs []hookSpec, dryRun bool) (hookChanges, error) {
+func installCopilotHooks(path, command string, _ map[string]string, specs []hookSpec, _ string, dryRun bool) (hookChanges, error) {
 	doc, layout, err := readJSONDocument(path)
 	if err != nil {
 		return hookChanges{}, err

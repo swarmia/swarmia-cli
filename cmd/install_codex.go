@@ -32,9 +32,10 @@ var codexAgent = agentConfig{
 		}
 		return dirExists(filepath.Join(repoDir, agent.Codex.ConfigDir)), "not detected"
 	},
-	inRepo:   codexRootedCommand,
-	hooks:    codexHookSpecs,
-	activate: activateCodex,
+	inRepo:        codexRootedCommand,
+	hooks:         codexHookSpecs,
+	statusMessage: hookStatusMessage,
+	activate:      activateCodex,
 }
 
 // codexRootedCommand runs a repo-relative swarmia-cli from a Codex hook. Codex
