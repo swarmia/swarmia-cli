@@ -222,6 +222,8 @@ type Event struct {
 	Prompt string
 	// Injected is set for a prompt the agent submitted itself, not the person.
 	Injected bool
+	// TurnID identifies the turn a prompt starts or a Stop ends, if the agent says.
+	TurnID string
 	// Response is the agent's final reply in a turn, on a Stop event.
 	Response string
 	// ReplyKey, on a Stop event whose payload doesn't carry the reply,

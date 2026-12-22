@@ -2,8 +2,11 @@ package report
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,6 +77,39 @@ func TestFoldGrokSubagent(t *testing.T) {
 	s := sessions["s"]
 	if len(sessions) != 1 || s == nil || len(s.Turns) != 1 || s.Turns[0].EndedAt != nil || s.Turns[0].Response != "" || s.Ended {
 		t.Errorf("sessions = %+v", s)
+	}
+}
+
+// When a background task ends, grok goes on without a prompt event. Its Stop has the id
+// of a turn of its own; one with the prompt's id again is the same turn, kept going by a hook.
+func TestFoldGrokAutomaticTurn(t *testing.T) {
+	event := func(sec int, name, id, rest string) events.Record {
+		return grokRec(sec, fmt.Sprintf(`{"hookEventName":"x","session_id":"s","hook_event_name":%q,"promptId":%q%s}`, name, id, rest))
+	}
+	stop := func(sec int, id, reply string) events.Record {
+		return event(sec, "Stop", id, `,"reason":"end_turn","last_assistant_message":"`+reply+`"`)
+	}
+	sessions := map[string]*Session{}
+	for _, recs := range [][]events.Record{
+		{event(0, "UserPromptSubmit", "p1", `,"prompt":"one"`), stop(10, "p1", "checking"), stop(20, "p1", "waiting")},
+		{grokRec(60, strings.Replace(grokWrite, `"u"`, `"v"`, 1)), stop(70, "wake1", "seen"), stop(90, "wake2", "seen too")},
+		{event(100, "UserPromptSubmit", "p2", `,"prompt":"two"`), stop(110, "wake3", "late"), stop(120, "p2", "done")},
+	} {
+		if failed := Fold(sessions, recs, ""); len(failed) != 0 {
+			t.Fatal(failed)
+		}
+	}
+	at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
+	end := func(sec int) *time.Time { e := at(sec); return &e }
+	want := []Turn{
+		{At: at(0), Text: "one", ID: "p1", EndedAt: end(20), Response: "waiting"},
+		{At: at(60), Automatic: true, ID: "wake1", EndedAt: end(70), Response: "seen"},
+		{At: at(90), Automatic: true, ID: "wake2", EndedAt: end(90), Response: "seen too"},
+		{At: at(100), Text: "two", ID: "p2", EndedAt: end(120), Response: "done"},
+		{At: at(110), Automatic: true, ID: "wake3", EndedAt: end(110), Response: "late"},
+	}
+	if s := sessions["s"]; !reflect.DeepEqual(s.Turns, want) {
+		t.Errorf("turns = %+v", s.Turns)
 	}
 }
 

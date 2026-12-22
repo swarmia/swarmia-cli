@@ -253,6 +253,7 @@ type Turn struct {
 	// isn't kept.
 	Text      string `json:"text,omitempty"`
 	Automatic bool   `json:"automatic,omitempty"`
+	ID        string `json:"id,omitempty"` // the agent's id for the turn, if it has one
 	// EndedAt is when the agent ended the turn, and Response the text it
 	// ended it with: its final reply, not its narration between tool calls.
 	EndedAt  *time.Time `json:"ended_at,omitempty"`
@@ -703,18 +704,17 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				n := len(s.Turns)
 				switch {
 				case !ev.Injected:
-					s.Turns = append(s.Turns, Turn{At: at, Text: ev.Prompt})
+					s.Turns = append(s.Turns, Turn{At: at, Text: ev.Prompt, ID: ev.TurnID})
 				case n == 0 || s.Turns[n-1].EndedAt != nil:
 					// Something the agent was waiting on (a background task)
 					// starts a turn of its own...
-					s.Turns = append(s.Turns, Turn{At: at, Automatic: true})
+					s.Turns = append(s.Turns, Turn{At: at, Automatic: true, ID: ev.TurnID})
 				}
 				// ...but arriving mid-turn, it's part of that turn.
 			case "Stop":
-				// It ends the latest turn. A stop hook can make the agent go on,
-				// and then the turn ends at the next Stop instead.
-				if n := len(s.Turns); n > 0 {
-					t := &s.Turns[n-1]
+				// A stop hook can make the agent go on, and then the turn ends at
+				// the next Stop instead.
+				if t := s.endingTurn(ev.TurnID, at); t != nil {
 					t.EndedAt = &at
 					if ev.Response != "" {
 						t.Response = ev.Response
@@ -790,6 +790,37 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		sessions[id] = s
 	}
 	return failed
+}
+
+// endingTurn is the turn that a Stop logged at at ends: the one with its id, or the
+// latest if either has none. An id that no prompt had is that of a turn the agent
+// started itself without saying so (grok, when a background task ends), which is added.
+func (s *Session) endingTurn(id string, at time.Time) *Turn {
+	n := len(s.Turns)
+	if id != "" {
+		for i := n - 1; i >= 0; i-- {
+			if s.Turns[i].ID == id {
+				return &s.Turns[i]
+			}
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	last := &s.Turns[n-1]
+	if id == "" || last.ID == "" {
+		return last
+	}
+	start := at // or when it first finished a tool call
+	if last.EndedAt != nil {
+		for _, t := range s.Tools {
+			if t.At.After(*last.EndedAt) && t.At.Before(start) {
+				start = t.At
+			}
+		}
+	}
+	s.Turns = append(s.Turns, Turn{At: start, Automatic: true, ID: id})
+	return &s.Turns[len(s.Turns)-1]
 }
 
 // maxGrokEvents caps Session.GrokEvents: hooks log copies of an event within moments.

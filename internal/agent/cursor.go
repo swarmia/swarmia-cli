@@ -96,6 +96,7 @@ type cursorPayload struct {
 
 	// The CLI's.
 	AgentType       string          `json:"agent_type"` // set in a subagent
+	PromptID        string          `json:"promptId"`
 	LastAssistant   string          `json:"last_assistant_message"`
 	Reason          string          `json:"reason"`
 	ResolvedPath    string          `json:"resolvedPath"`
@@ -220,6 +221,9 @@ func parseGrokCLI(ev *Event, p *cursorPayload) {
 	// Another Stop comes when the session ends, with another reason.
 	if ev.Name == "Stop" && p.Reason != "" && p.Reason != "end_turn" {
 		ev.Name = "SessionStop"
+	}
+	if p.AgentType == "" {
+		ev.TurnID = p.PromptID
 	}
 	t := &ev.Tool
 	switch ev.Name {
