@@ -155,8 +155,8 @@ func relPath(root, path string) (string, bool) {
 // a unified diff. They anchor short changes made of generic lines.
 const diffContext = 3
 
-// maxDiffCells caps the LCS table; beyond it, the changed middle of the file is
-// treated as entirely rewritten.
+// maxDiffCells caps the LCS table; beyond it, lines are compared without regard to
+// their order.
 const maxDiffCells = 4_000_000
 
 // diffHunks diffs two versions of a text by line and returns the new side as
@@ -232,12 +232,17 @@ func addedFlags(before, after string) ([]string, []bool) {
 }
 
 // middleAdded marks each line of b that isn't part of the longest common
-// subsequence with a.
+// subsequence with a, or if they are too long for that, those a has fewer of.
 func middleAdded(a, b []string) []bool {
 	added := make([]bool, len(b))
 	if len(a) == 0 || (len(a)+1)*(len(b)+1) > maxDiffCells {
-		for j := range added {
-			added[j] = true
+		left := map[string]int{}
+		for _, l := range a {
+			left[l]++
+		}
+		for j, l := range b {
+			added[j] = left[l] == 0
+			left[l] = max(left[l]-1, 0)
 		}
 		return added
 	}
