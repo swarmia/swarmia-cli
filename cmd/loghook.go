@@ -583,7 +583,7 @@ func snapshotMarker(err error) string {
 // in a container that is killed) is still delivered while it runs. The last two
 // count from when a run last took the lock (see markRunStarted).
 func shouldProcess(ev agent.Event, logPath string) bool {
-	if ev.Name == "SessionEnd" {
+	if ev.Name == "SessionEnd" && ev.SubagentDir == "" { // a subagent's session is its parent's
 		return true
 	}
 	since := sinceRunStarted(filepath.Dir(logPath), time.Now())

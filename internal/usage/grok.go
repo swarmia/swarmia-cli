@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,9 +42,13 @@ func (t grokTurn) subagent(session string) bool {
 }
 
 // grokUsagePath is a session's usage file, from its transcript's path:
-// <home>/projects/<project>/agent-transcripts/<id>/<id>.jsonl.
+// <home>/projects/<project>/agent-transcripts/<id>/<id>.jsonl, or, in the build without a
+// background service, <home>/sessions/<folder>/<id>/updates.jsonl.
 func grokUsagePath(transcript string) (string, bool) {
 	session := filepath.Dir(transcript)
+	if filepath.IsAbs(transcript) && filepath.Base(transcript) == "updates.jsonl" {
+		return filepath.Join(session, "usage.json"), true
+	}
 	transcripts := filepath.Dir(session)
 	projects := filepath.Dir(filepath.Dir(transcripts))
 	if !filepath.IsAbs(transcript) || filepath.Base(transcripts) != "agent-transcripts" || filepath.Base(projects) != "projects" {
@@ -78,7 +83,16 @@ func (t *Tracker) updateGrok(transcript string, since time.Time) error {
 	if err := json.Unmarshal(data, &file); err != nil {
 		return err
 	}
+	var old *fileState
+	if t.Since.Equal(since) {
+		for _, f := range t.Files { // there is one, by another path if grok moved the session
+			old = f
+		}
+	}
 	var unread error
+	if file.Turns == nil {
+		unread = errors.New("grok's usage file has no turns")
+	}
 	for _, raw := range file.Turns {
 		var turn grokTurn
 		if err := json.Unmarshal(raw, &turn); err != nil {
@@ -98,8 +112,36 @@ func (t *Tracker) updateGrok(transcript string, since time.Time) error {
 				ReasoningOutputTokens:      u.ReasoningTokens})
 		}
 	}
+	if old != nil && st.keepHigher(old) && unread == nil {
+		unread = errors.New("grok's usage file has less usage than before")
+	}
 	t.Files, t.Since = map[string]*fileState{path: st}, since
 	return unread
+}
+
+// keepHigher raises st's counts to those in old where they are lower. It reports whether
+// any was: what was counted before was used, even if the file no longer says so.
+func (st *fileState) keepHigher(old *fileState) (raised bool) {
+	for key, o := range old.Totals {
+		if o == nil {
+			continue
+		}
+		n := st.Totals[key]
+		if n == nil {
+			n = &Totals{Model: o.Model, Speed: o.Speed, Subagent: o.Subagent}
+			st.Totals[key] = n
+		}
+		for _, c := range [][2]*int64{
+			{&n.Requests, &o.Requests}, {&n.InputTokens, &o.InputTokens}, {&n.OutputTokens, &o.OutputTokens},
+			{&n.CacheReadInputTokens, &o.CacheReadInputTokens}, {&n.CacheCreation5mInputTokens, &o.CacheCreation5mInputTokens},
+			{&n.ReasoningOutputTokens, &o.ReasoningOutputTokens},
+		} {
+			if *c[0] < *c[1] {
+				*c[0], raised = *c[1], true
+			}
+		}
+	}
+	return raised
 }
 
 // Report adds usage that a hook reported.

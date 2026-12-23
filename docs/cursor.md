@@ -2,7 +2,7 @@
 
 How swarmia-cli captures Grok Build sessions, and what it doesn't cover. Cursor was renamed Grok Build on 2026-11-30. Its name in session payloads and in this code is `cursor`; text for people says Grok Build.
 
-Verified in December 2026 on macOS against hook payloads captured from the desktop app and from the `grok` CLI 2.0.25. The guide the CLI installs in `~/.grok/docs/user-guide/` is more accurate than the vendor's website.
+Verified in December 2026 on macOS against hook payloads captured from the desktop app and from both builds of the `grok` CLI (see [CLI](#cli)). The guide the CLI installs in `~/.grok/docs/user-guide/` is more accurate than the vendor's website.
 
 ## Hooks
 
@@ -60,6 +60,11 @@ A native `afterFileEdit` hook would get the replaced text, but only from `.curso
 
 ## CLI
 
+There are two builds of the CLI, and both are covered:
+
+- The **standard** build is what the vendor's install script and npm (`@xai-official/grok`) give. It runs without a background service, which its guide calls the "shell route". We tested 1.0.116 with a scripted model on a local endpoint (`[model.<name>]` with a `base_url` in `~/.grok/config.toml`), which needs no account.
+- The **unified** build signs in with a Cursor account and runs a background service, the "daemon route". `grok --version` says `[unified]`. We tested 2.0.25.
+
 Payloads have Claude Code's field names next to grok's own, and grok's tool names.
 
 | Tool | `tool_input` | Captured as |
@@ -72,12 +77,12 @@ Payloads have Claude Code's field names next to grok's own, and grok's tool name
 - **Large edits:** grok drops a tool's result over 128 KiB, and shortens such an input. The edit is then found from the content saved before it, as in the desktop app.
 - **Failures:** a failed edit arrives as `PostToolUse`, with the error as its result. In case a message isn't about an error, the edit is recorded anyway if the file holds exactly what it would have written. A shell command that exits nonzero does too, and is read as `failed` with its exit code, or without a status if a large output pushed the exit code out of the payload.
 - **Background commands** are logged but not compared, as their writes can't be told apart from later work.
-- **Subagents** have a session id of their own. Their transcript's path names the parent, and their events are folded into its session. If the path has another form, they are a session of their own. A subagent's first events have no transcript path yet and are left out.
+- **Subagents** have a session id of their own. In the unified build, their transcript's path names the parent, and their events are folded into its session. A subagent's own subagents are folded into the same session. In the standard build, no payload names it, but the parent's directory has a `subagents/<id>`, which grok creates before the subagent's first event. A background run looks it up once and keeps the answer in the session. If neither names the parent, they are a session of their own. A subagent's first events have no transcript path yet and are left out.
 - **`Execute` cells** run JavaScript that can write files, run commands and start agents. In the unified build, each of these runs the hooks as a call of its own, and is captured like the model's own calls. The results are JSON in a string: `{"file_path":…,"success":true}` or `{"output":…,"exitCode":0}`. A write that fails is a `PostToolUseFailure`.
 - **Line endings:** for a file with CRLF, the payloads have LF. The lines are compared without their endings.
-- **Turns of its own:** when a background task ends, grok goes on without a prompt hook, and only a `Stop` follows. Its `promptId` is one that no prompt had, so it is stored as an automatic turn. When that turn started isn't said: it counts from the first tool call after the turn before, or else from its end.
+- **Turns of its own:** when a background task ends, grok goes on without a prompt hook, and only a `Stop` follows. Its `promptId` is one that no prompt had, so it is stored as an automatic turn. When that turn started isn't said: it counts from the first tool call after the turn before, or else from its end. The standard build does run the prompt hook, with a text in `<system-reminder>`, which makes the turn automatic too.
 - **Turn end:** `Stop` has the reply. A second `Stop` fires when the session ends; only one with `reason: "end_turn"` ends a turn.
-- **Usage** is read from `~/.grok/agent-host/sessions/<id>/usage.json`, turn by turn. In our tests, grok had always written it before the `SessionEnd` hooks ran. The file's session totals include the session a fork was made from. A parent's file has its subagents' turns too. Their `turnId` names the subagent's session (`usage:<session>:…`), where the parent's own is the prompt's id, so their usage is marked as a subagent's.
+- **Usage** is read turn by turn from `usage.json`: in `~/.grok/agent-host/sessions/<id>/`, or, in the standard build, next to the transcript in `~/.grok/sessions/<folder>/<id>/`. In our tests, grok had always written it before the `SessionEnd` hooks ran. The file's session totals include the session a fork was made from. A parent's file has its subagents' turns too. Their `turnId` names the subagent's session (`usage:<session>:…`), where the parent's own is the prompt's id, so their usage is marked as a subagent's. If the file later has less usage than was counted, the higher counts are kept and the error log says so, as it does if the file has no turns in a form we know. The standard build adds a subagent's usage to the parent's turn, so there it counts as the parent's.
 
 ## Other edit tools
 
@@ -87,10 +92,18 @@ Calls that edit the same file at the same time are told apart only by when they 
 
 A tool with a name we don't know is treated the same way if it names a file, but only a change is recorded: without one, it may not be an edit tool. MCP tools are left out.
 
+## Not covered
+
+- **Sandboxed sessions:** under `grok --sandbox workspace` and stricter profiles, hooks can write only to the working directory, some of `~/.grok` and temporary directories. The state directory is in none of these, so nothing is recorded, and the error log can't say so either. We saw this with `workspace` on macOS. `SWARMIA_STATE_DIR` can point to a directory the profile allows.
+- **Fast models:** usage is always sent with the speed `standard`, as neither the payloads nor `usage.json` say otherwise.
+- **Skills:** the skills a session used aren't reported.
+- **Tab completions** and restored checkpoints in the editor have no Claude Code hook.
+
 ## Not yet verified
 
 - The payloads of the other edit tools.
 - Whether the desktop app ever repeats a payload, for example by running the same command twice under one `tool_use_id`. The second would be taken for a copy of the first. None did in our captures.
-- Subagents of subagents in the desktop app, and whether `parent_agent_id` then names the main session.
-- The CLI's older "shell route", which runs without the background service and keeps its sessions elsewhere: its usage isn't read. Its guide says that prompts grok sends itself run the prompt hooks there, so those may count as the developer's.
+- Subagents of subagents in the desktop app. They may become sessions of their own.
+- Which hooks run for what saved workflows and `monitor` commands write. Workflows use the same functions as `Execute` cells, so we expect theirs to be captured.
+- A desktop session that is continued in the CLI. Its usage from the CLI wouldn't be counted.
 - Cloud agents, and Windows.

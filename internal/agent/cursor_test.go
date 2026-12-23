@@ -2,8 +2,11 @@ package agent
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/usage"
 )
@@ -111,6 +114,7 @@ func TestParseGrokCLI(t *testing.T) {
 	} {
 		tc.want.SessionID, tc.want.Cwd = "s", "/r"
 		tc.want.TranscriptPath = "/h/projects/p/agent-transcripts/s/s.jsonl"
+		tc.want.At, _ = time.Parse(time.RFC3339Nano, "2026-12-22T15:31:04.241271+00:00")
 		if got, ok := Cursor.Parse([]byte(tc.payload)); !ok || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s:\n got %+v\nwant %+v", tc.name, got, tc.want)
 		}
@@ -124,7 +128,7 @@ func TestParseCursorDesktopSubagent(t *testing.T) {
 	if !ok || ev.Name != "PreToolUse" || ev.SessionID != "top" || !ev.Subagent || ev.TurnID != "" {
 		t.Errorf("got %+v", ev)
 	}
-	if got := RecordSessionID(Cursor.Name, payload); got != "top" {
+	if got := new(GrokParents).RecordSessionID(Cursor.Name, payload); got != "top" {
 		t.Errorf("RecordSessionID = %q", got)
 	}
 }
@@ -142,7 +146,7 @@ func TestParseGrokSubagent(t *testing.T) {
 		{"PostToolUse", own, "PostToolUse", "top", parent},
 		{"SubagentStop", own, "SubagentStop", "top", parent},
 		{"SessionEnd", own, "SubagentSessionEnd", "top", parent},
-		{"UserPromptSubmit", "", "UserPromptSubmit", "", ""},
+		{"UserPromptSubmit", "", "SubagentUserPromptSubmit", "", ""},
 		{"UserPromptSubmit", "/elsewhere/child.jsonl", "UserPromptSubmit", "child", "/elsewhere/child.jsonl"},
 		{"Stop", "/elsewhere/child.jsonl", "Stop", "child", "/elsewhere/child.jsonl"},
 	} {
@@ -151,10 +155,53 @@ func TestParseGrokSubagent(t *testing.T) {
 		if !ok || ev.Name != tc.name || ev.SessionID != tc.session || ev.TranscriptPath != tc.path || ev.Injected != (tc.event == "UserPromptSubmit") {
 			t.Errorf("%s: got %+v", tc.event, ev)
 		}
-		if got := RecordSessionID(Cursor.Name, payload); got != tc.session {
+		if got := new(GrokParents).RecordSessionID(Cursor.Name, payload); got != tc.session {
 			t.Errorf("%s: RecordSessionID = %q, want %q", tc.event, got, tc.session)
 		}
 	}
+}
+
+// Without its background service, grok names a subagent only in the directory of the
+// session that started it, which can be of another folder.
+func TestParseGrokStoredSubagent(t *testing.T) {
+	sessions := filepath.Join(t.TempDir(), "sessions")
+	for _, dir := range []string{"repo/top/subagents/child", "repo/child/subagents/grandchild", "repo/grandchild",
+		"repo/top/subagents/elsewhere", "worktree/elsewhere", "repo/a/subagents/b", "repo/b/subagents/a", "repo/orphan",
+		"worktree/elsewhere/subagents/nested", "worktree/nested"} {
+		if err := os.MkdirAll(filepath.Join(sessions, filepath.FromSlash(dir)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var parents GrokParents
+	for _, tc := range []struct{ dir, agentType, session string }{
+		{"repo/child", "g", "top"},
+		{"repo/grandchild", "g", "top"},
+		{"worktree/elsewhere", "g", "top"},
+		{"worktree/nested", "g", "top"},
+		{"repo/orphan", "g", "orphan"},
+		{"repo/top", "", "top"},
+	} {
+		own := filepath.Join(sessions, filepath.FromSlash(tc.dir), "updates.jsonl")
+		payload := []byte(fmt.Sprintf(`{"hookEventName":"x","session_id":%q,"agent_type":%q,"hook_event_name":"SessionEnd","transcript_path":%q}`, filepath.Base(tc.dir), tc.agentType, own))
+		name, path := "SessionEnd", own
+		if tc.session != filepath.Base(tc.dir) {
+			name, path = "SubagentSessionEnd", filepath.Join(sessions, "repo", "top", "updates.jsonl")
+		}
+		for range 2 { // the second time from the cache
+			ev, ok := Cursor.Parse(payload)
+			if ev.Name != "SessionEnd" || ev.SessionID != filepath.Base(tc.dir) || (ev.SubagentDir != "") != (tc.agentType != "") {
+				t.Errorf("%s: parsed as %+v", tc.dir, ev)
+			}
+			if parents.Resolve(&ev); !ok || ev.Name != name || ev.SessionID != tc.session || ev.TranscriptPath != path {
+				t.Errorf("%s: got %+v", tc.dir, ev)
+			}
+			if got := parents.RecordSessionID(Cursor.Name, payload); got != tc.session {
+				t.Errorf("%s: RecordSessionID = %q, want %q", tc.dir, got, tc.session)
+			}
+		}
+	}
+	// Sessions that name each other don't loop.
+	parents.top(filepath.Join(sessions, "repo", "a"))
 }
 
 func TestIsCursorPayload(t *testing.T) {

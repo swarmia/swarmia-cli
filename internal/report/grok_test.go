@@ -40,6 +40,31 @@ func checkGrok(t *testing.T, s *Session, turns, tools int, requests int64) {
 	}
 }
 
+// A fork's usage file starts with its parent's turns, and the last may have ended in the
+// second the fork started. The fork's own first turn may end in that second too.
+func TestUsageOfGrokFork(t *testing.T) {
+	session := filepath.Join(t.TempDir(), "sessions", "%2Frepo", "s")
+	if err := os.MkdirAll(session, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	at := func(ms int) string { return t0.Add(time.Duration(ms) * time.Millisecond).Format(time.RFC3339Nano) }
+	turn := func(ms, calls int) string {
+		return fmt.Sprintf(`{"endedAt":%q,"modelUsage":{"g":{"inputTokens":5,"outputTokens":1,"modelCalls":%d}}}`, at(ms), calls)
+	}
+	if err := os.WriteFile(filepath.Join(session, "usage.json"), []byte(`{"turns":[`+turn(25, 100)+`,`+turn(900, 3)+`]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	transcript, _ := json.Marshal(filepath.Join(session, "updates.jsonl"))
+	event := func(name string, ms int) string {
+		return fmt.Sprintf(`{"hookEventName":"x","session_id":"s","hook_event_name":%q,"prompt":"hi","timestamp":%q,"transcript_path":%s}`, name, at(ms), transcript)
+	}
+	// Hooks that run at the same time can log their events in another order.
+	sessions := map[string]*Session{}
+	Fold(sessions, []events.Record{grokRec(0, event("UserPromptSubmit", 500)), grokRec(0, event("SessionStart", 400))}, "")
+	UpdateUsage([]*Session{sessions["s"]}, t0)
+	checkGrok(t, sessions["s"], 1, 0, 3)
+}
+
 // A run killed after it saved sessions leaves the log to be folded again.
 func TestGrokReplayAfterKill(t *testing.T) {
 	dir := t.TempDir()
@@ -130,6 +155,7 @@ func TestFoldCursorDesktopAutomaticTurns(t *testing.T) {
 		{event(0, "beforeSubmitPrompt", "g1", `,"prompt":"one"`), stop(10, "g1", 0), event(10, "beforeSubmitPrompt", "g2", `,"prompt":"go on"`)},
 		{stop(20, "g2", 1), read(30, "child", `,"parent_agent_id":"s"`), read(40, "s", ""), stop(50, "g3", 0)},
 		{event(60, "beforeSubmitPrompt", "g4", `,"prompt":"two"`), event(70, "stop", "g4", `,"status":"aborted","loop_count":0`)},
+		{event(80, "beforeSubmitPrompt", "g5", `,"prompt":"for a subagent","parent_agent_id":"s"`)},
 	} {
 		if failed := Fold(sessions, recs, ""); len(failed) != 0 {
 			t.Fatal(failed)
@@ -154,4 +180,79 @@ func TestFoldGrokEventLoggedTwice(t *testing.T) {
 	sessions := map[string]*Session{}
 	Fold(sessions, []events.Record{grokRec(0, grokPrompt), grokRec(5, grokStop), grokRec(6, grokStop)}, "")
 	checkGrok(t, sessions["s"], 1, 0, 1)
+}
+
+// Which session a subagent's events are in doesn't change: not during a run, not between
+// runs, and not when a killed run's records are folded again.
+func TestGrokSubagentKeepsItsSession(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		before, after  bool // whether grok names the parent before the first run, and after it
+		again          bool // the first run's records are folded again
+		inTop, inChild int
+	}{
+		{"named late", false, true, false, 0, 2},
+		{"parent deleted", true, false, false, 2, 0},
+		{"killed, parent deleted", true, false, true, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			grok, log, st := filepath.Join(dir, "sessions", "repo"), filepath.Join(dir, "events.jsonl"), Store{Dir: filepath.Join(dir, "store")}
+			name := func(named bool) {
+				os.RemoveAll(filepath.Join(grok, "top"))
+				if named {
+					if err := os.MkdirAll(filepath.Join(grok, "top", "subagents", "child"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			line := func(sec int, id, agentType, event, rest string) string {
+				rec := grokRec(sec, fmt.Sprintf(`{"hookEventName":"x","session_id":%q,"agent_type":%q,"hook_event_name":%q,"transcript_path":%q%s}`,
+					id, agentType, event, filepath.Join(grok, id, "updates.jsonl"), rest))
+				data, err := json.Marshal(rec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(data) + "\n"
+			}
+			tool := func(sec int) string {
+				return line(sec, "child", "g", "PostToolUse", fmt.Sprintf(`,"tool_name":"read_file","tool_use_id":"u%d"`, sec))
+			}
+			run := func(records string) map[string]*Session {
+				if err := os.WriteFile(log, []byte(records), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				stored, _, err := st.List()
+				if err != nil {
+					t.Fatal(err)
+				}
+				byID := map[string]*Session{}
+				for _, s := range stored {
+					byID[s.ID] = s
+				}
+				if _, err := foldLog(log, &st, byID, nil, "", t0); err != nil {
+					t.Fatal(err)
+				}
+				return byID
+			}
+			name(tc.before)
+			first := line(0, "top", "", "UserPromptSubmit", `,"prompt":"hi"`) + tool(1)
+			run(first)
+			name(tc.after)
+			second := tool(2)
+			if tc.again {
+				second = first + second
+			}
+			got := run(second)
+			tools := func(id string) int {
+				if s := got[id]; s != nil {
+					return len(s.Tools)
+				}
+				return 0
+			}
+			if tools("top") != tc.inTop || tools("child") != tc.inChild || len(got["top"].Turns) != 1 {
+				t.Errorf("%d and %d tool calls, %d turns; want %d, %d and 1", tools("top"), tools("child"), len(got["top"].Turns), tc.inTop, tc.inChild)
+			}
+		})
+	}
 }

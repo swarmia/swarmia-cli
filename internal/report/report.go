@@ -176,8 +176,13 @@ type Session struct {
 	EditsUnrecorded int `json:"edits_unrecorded,omitempty"`
 	// GrokEvents identifies the latest Grok Build events folded in, so one that two
 	// hooks logged counts once (see addGrokEvent).
-	GrokEvents  []string     `json:"grok_events,omitempty"`
-	Attribution *Attribution `json:"attribution,omitempty"`
+	GrokEvents []string `json:"grok_events,omitempty"`
+	// GrokSubagents are the ids of the subagents whose events are in this session because
+	// grok's stored sessions said so. They stay in it, even if that changes.
+	GrokSubagents []string `json:"grok_subagents,omitempty"`
+	// GrokStartedAt is StartedAt as the grok CLI gave it, with fractions of a second.
+	GrokStartedAt *time.Time   `json:"grok_started_at,omitempty"`
+	Attribution   *Attribution `json:"attribution,omitempty"`
 	// AgentWrapper is the app the agent runs in.
 	// The first one seen wins, as for Model.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`
@@ -575,6 +580,26 @@ func sortedSessions(m map[string]*Session) []*Session {
 // folding again, in order. A session the call created is left with its id,
 // agent and times. failed[""] stands for records without a session id.
 func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot string) (failed map[string]bool) {
+	return fold(sessions, recs, fallbackRoot, grokParents(sessions))
+}
+
+// grokParents finds the sessions of grok's subagents, as it did for the ones in sessions.
+func grokParents(sessions map[string]*Session) *agent.GrokParents {
+	parents := &agent.GrokParents{}
+	for id, s := range sessions {
+		if len(s.GrokEvents) > 0 {
+			parents.Know(id, id)
+		}
+	}
+	for id, s := range sessions {
+		for _, subagent := range s.GrokSubagents {
+			parents.Know(subagent, id)
+		}
+	}
+	return parents
+}
+
+func fold(sessions map[string]*Session, recs []events.Record, fallbackRoot string, parents *agent.GrokParents) (failed map[string]bool) {
 	failed = map[string]bool{}
 	before := map[string][]byte{} // by id; nil for sessions this call creates
 	seen := map[string]bool{}
@@ -605,7 +630,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					id := agent.RecordSessionID(rec.Agent, rec.Event)
+					id := parents.RecordSessionID(rec.Agent, rec.Event)
 					if !failed[id] {
 						errlog.Panic(FailedFold, id, r, debug.Stack())
 					}
@@ -617,6 +642,13 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				return // from a newer swarmia-cli
 			}
 			ev, ok := ag.Parse(rec.Event)
+			subagent := ""
+			if ev.SubagentDir != "" {
+				own := ev.SessionID
+				if parents.Resolve(&ev); ev.Subagent {
+					subagent = own
+				}
+			}
 			if !ok || ev.SessionID == "" {
 				return
 			}
@@ -654,8 +686,16 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if s.AILinesByRoot == nil {
 				s.AILinesByRoot = map[string]map[string]int{}
 			}
-			if ag == agent.Cursor && !s.addGrokEvent(rec) {
-				return
+			if subagent != "" && !slices.Contains(s.GrokSubagents, subagent) {
+				s.GrokSubagents = append(s.GrokSubagents, subagent)
+			}
+			if ag == agent.Cursor {
+				if !s.addGrokEvent(rec) {
+					return
+				}
+				if !ev.At.IsZero() && !ev.Subagent && (s.GrokStartedAt == nil || ev.At.Before(*s.GrokStartedAt)) {
+					s.GrokStartedAt = &ev.At
+				}
 			}
 			if at.Before(s.StartedAt) {
 				s.StartedAt = at
@@ -1338,9 +1378,14 @@ func UpdateUsage(sessions []*Session, now time.Time) {
 		if ag == nil {
 			continue
 		}
+		since := s.StartedAt
+		// A fork's usage has its parent's last turn, which may have ended in the same second.
+		if at := s.GrokStartedAt; at != nil && at.Before(since.Add(time.Second)) {
+			since = *at
+		}
 		before, _ := json.Marshal(s.Usage)
 		var err error
-		if !s.Try(FailedUsage, func() { err = s.Usage.Update(ag.Transcript, s.TranscriptPath, s.StartedAt) }) {
+		if !s.Try(FailedUsage, func() { err = s.Usage.Update(ag.Transcript, s.TranscriptPath, since) }) {
 			// A half-done update could count some lines twice once retried.
 			s.Usage = &usage.Tracker{}
 			_ = json.Unmarshal(before, s.Usage)

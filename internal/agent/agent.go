@@ -226,8 +226,13 @@ type Event struct {
 	TurnID string
 	// FollowUp is set on the end of a turn that a stop hook's reply started.
 	FollowUp bool
+	// At is when the grok CLI sent the event, more exact than the log's whole seconds.
+	At time.Time
 	// Subagent is set on the events of a Grok Build subagent, part of its parent's session.
 	Subagent bool
+	// SubagentDir is set instead if the payload is a subagent's but doesn't name the parent:
+	// where grok stores the subagent's session (see GrokParents).
+	SubagentDir string
 	// Response is the agent's final reply in a turn, on a Stop event.
 	Response string
 	// ReplyKey, on a Stop event whose payload doesn't carry the reply,
@@ -455,7 +460,7 @@ func lastMatch(re *regexp.Regexp, s string) []int {
 // RecordSessionID returns the session a record belongs to, without parsing
 // the rest of the event. Copilot's and grok's subagents belong to their parent
 // session.
-func RecordSessionID(agentName string, payload []byte) string {
+func (g *GrokParents) RecordSessionID(agentName string, payload []byte) string {
 	var p struct {
 		SessionID      string `json:"session_id"`
 		ParentAgentID  string `json:"parent_agent_id"`
@@ -467,7 +472,9 @@ func RecordSessionID(agentName string, payload []byte) string {
 	case Copilot:
 		return copilotSessionID(p.SessionID, p.ParentAgentID)
 	case Cursor:
-		return cursorSessionID(p.SessionID, p.ParentAgentID, p.AgentType, p.TranscriptPath)
+		ev := cursorSession(p.SessionID, p.ParentAgentID, p.AgentType, p.TranscriptPath)
+		g.Resolve(&ev)
+		return ev.SessionID
 	}
 	return p.SessionID
 }

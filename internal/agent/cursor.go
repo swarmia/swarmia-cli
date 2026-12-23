@@ -5,8 +5,10 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/swarmia/swarmia-cli/internal/attribution"
 	"github.com/swarmia/swarmia-cli/internal/usage"
@@ -99,6 +101,7 @@ type cursorPayload struct {
 
 	// The CLI's.
 	AgentType       string          `json:"agent_type"` // set in a subagent
+	Timestamp       string          `json:"timestamp"`
 	PromptID        string          `json:"promptId"`
 	LastAssistant   string          `json:"last_assistant_message"`
 	Reason          string          `json:"reason"`
@@ -115,7 +118,6 @@ func parseCursor(payload []byte) (Event, bool) {
 	}
 	ev := Event{Name: p.HookEventName, SessionID: p.SessionID, TranscriptPath: p.TranscriptPath,
 		Cwd: p.Cwd, Prompt: PromptText(p.Prompt), Response: p.LastAssistant}
-	ev.Injected = ev.Prompt == "" && p.Prompt != "" || ev.Name == "UserPromptSubmit" && (p.AgentType != "" || p.ParentAgentID != "") // a subagent's
 	if p.ToolName != "" {
 		kind := attribution.CursorToolKind(p.ToolName)
 		ev.Tool = Tool{Name: p.ToolName, UseID: p.ToolUseID, Command: p.ToolInput.Command,
@@ -135,17 +137,23 @@ func parseCursor(payload []byte) (Event, bool) {
 	} else {
 		parseGrokCLI(&ev, &p)
 	}
+	ev.Injected = ev.Prompt == "" && p.Prompt != "" || ev.Name == "UserPromptSubmit" && (p.AgentType != "" || p.ParentAgentID != "") // a subagent's
 	ev.Tool.File = p.file(ev.Cwd)
-	// A subagent's events are part of its parent's session, if they name that.
-	if id := cursorSessionID(p.SessionID, p.ParentAgentID, p.AgentType, p.TranscriptPath); id != p.SessionID {
-		_, ev.TranscriptPath = grokParent(p.TranscriptPath)
-		ev.SessionID, ev.Subagent = id, true
-		switch ev.Name {
-		case "Stop", "SessionStart", "SessionEnd":
-			ev.Name = "Subagent" + ev.Name
-		}
+	if of := cursorSession(p.SessionID, p.ParentAgentID, p.AgentType, p.TranscriptPath); of.Subagent {
+		ev.joinParent(of.SessionID, of.TranscriptPath)
+	} else {
+		ev.SubagentDir = of.SubagentDir
 	}
 	return ev, true
+}
+
+// joinParent makes a subagent's event one of its parent's session.
+func (ev *Event) joinParent(id, transcript string) {
+	ev.SessionID, ev.TranscriptPath, ev.Subagent, ev.SubagentDir = id, transcript, true, ""
+	switch ev.Name {
+	case "UserPromptSubmit", "Stop", "StopCancelled", "SessionStart", "SessionEnd":
+		ev.Name = "Subagent" + ev.Name
+	}
 }
 
 // file is the absolute path of the file a tool call works on, "" if it names none.
@@ -229,6 +237,7 @@ func parseGrokCLI(ev *Event, p *cursorPayload) {
 	if ev.Name == "Stop" && p.Reason != "" && p.Reason != "end_turn" {
 		ev.Name = "SessionStop"
 	}
+	ev.At, _ = time.Parse(time.RFC3339Nano, p.Timestamp)
 	if p.AgentType == "" {
 		ev.TurnID = p.PromptID
 	}
@@ -294,8 +303,8 @@ func orUnknown(model string) string {
 	return model
 }
 
-// grokParent is the session a grok subagent works for, and its transcript. Only the
-// subagent's own transcript path names it: agent-transcripts/<parent>/subagents/…
+// grokParent is the session a grok subagent works for, and its transcript, from the
+// subagent's own transcript path: agent-transcripts/<parent>/subagents/…
 func grokParent(transcript string) (id, path string) {
 	const dir = "/agent-transcripts/"
 	slashed := filepath.ToSlash(transcript)
@@ -310,17 +319,102 @@ func grokParent(transcript string) (id, path string) {
 	return id, filepath.FromSlash(slashed[:i+len(dir)] + id + "/" + id + ".jsonl")
 }
 
-// cursorSessionID is the session parseCursor gives a payload. A subagent's first events in
-// the CLI have no transcript yet, so they get none rather than a session of their own.
-func cursorSessionID(id, parentAgent, agentType, transcript string) string {
-	if parentAgent != "" {
-		return parentAgent
+// grokUpdates is a transcript's name in the build without a background service, which
+// keeps each session in <home>/sessions/<folder>/<id>.
+const grokUpdates = "updates.jsonl"
+
+// GrokParents finds the sessions that grok subagents work for when their payloads don't
+// say (see Event.SubagentDir). It searches grok's stored sessions, so not in a hook, and
+// once per subagent, so every event of one gets the same answer.
+type GrokParents struct {
+	found map[string]string // a session's directory -> its topmost parent's, or its own
+	known map[string]string // a session's id -> the id of the one its events are in
+}
+
+// Know says that the events of a session are in the session named in, whatever grok's
+// stored sessions say now.
+func (g *GrokParents) Know(id, in string) {
+	if g.known == nil {
+		g.known = map[string]string{}
 	}
-	if agentType == "" {
-		return id
+	g.known[id] = in
+}
+
+// Resolve makes a subagent's event one of its parent's session, if it has one.
+func (g *GrokParents) Resolve(ev *Event) {
+	if ev.SubagentDir == "" {
+		return
 	}
-	if parent, _ := grokParent(transcript); parent != "" || transcript == "" {
-		return parent
+	if id, ok := g.known[ev.SessionID]; ok {
+		if id != ev.SessionID {
+			ev.joinParent(id, "")
+		}
+		return
 	}
-	return id
+	if top := g.top(ev.SubagentDir); top != ev.SubagentDir {
+		ev.joinParent(filepath.Base(top), filepath.Join(top, grokUpdates))
+	}
+}
+
+// top is the directory of the topmost session above the one stored in dir, or dir.
+func (g *GrokParents) top(dir string) string {
+	if g.found == nil {
+		g.found = map[string]string{}
+	}
+	if top, ok := g.found[dir]; ok {
+		return top
+	}
+	g.found[dir] = dir // also ends the climb if the directories name each other
+	if spawner := grokSpawner(dir); spawner != "" {
+		g.found[dir] = g.top(spawner)
+	}
+	return g.found[dir]
+}
+
+// grokSpawner is the directory of the session that started the subagent stored in dir,
+// whose subagents/ names it. That can be in another folder, such as a worktree's.
+func grokSpawner(dir string) string {
+	own, subagent := filepath.Split(dir)
+	own = filepath.Clean(own)
+	if spawner := grokSpawnerIn(own, subagent); spawner != "" {
+		return spawner
+	}
+	folders, _ := os.ReadDir(filepath.Dir(own))
+	for _, f := range folders {
+		if folder := filepath.Join(filepath.Dir(own), f.Name()); folder != own {
+			if spawner := grokSpawnerIn(folder, subagent); spawner != "" {
+				return spawner
+			}
+		}
+	}
+	return ""
+}
+
+func grokSpawnerIn(folder, subagent string) string {
+	sessions, _ := os.ReadDir(folder)
+	for _, s := range sessions {
+		dir := filepath.Join(folder, s.Name())
+		if _, err := os.Lstat(filepath.Join(dir, "subagents", subagent)); err == nil && s.Name() != subagent {
+			return dir
+		}
+	}
+	return ""
+}
+
+// cursorSession is an event with only the fields that say which session a payload is part
+// of: a subagent's is its parent's, if it names that. A subagent's first events in the CLI
+// have no transcript yet, so they get none rather than a session of their own.
+func cursorSession(id, parentAgent, agentType, transcript string) Event {
+	ev := Event{SessionID: id, TranscriptPath: transcript}
+	parent, path := grokParent(transcript)
+	switch {
+	case parentAgent != "":
+		ev.joinParent(parentAgent, path)
+	case agentType == "":
+	case parent != "" || transcript == "":
+		ev.joinParent(parent, path)
+	case filepath.IsAbs(transcript) && filepath.Base(transcript) == grokUpdates:
+		ev.SubagentDir = filepath.Dir(transcript)
+	}
+	return ev
 }

@@ -377,6 +377,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 		id    string // its session's
 		leave bool   // for a newer swarmia-cli or a later run to fold
 	}
+	parents := grokParents(byID)
 	var all []logLine
 	var recs []events.Record
 	touched := map[string]bool{}
@@ -390,7 +391,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			}
 			continue
 		}
-		id := agent.RecordSessionID(rec.Agent, rec.Event)
+		id := parents.RecordSessionID(rec.Agent, rec.Event)
 		leave := rec.Newer() || newer[id]
 		if !leave && st.leftInPlace[safeFileName(id)] {
 			if at, err := time.Parse(time.RFC3339, rec.LoggedAt); err == nil && now.Sub(at) > Retention {
@@ -420,7 +421,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			s.LastRecord = ""
 		}
 	}
-	failed := Fold(byID, recs, fallbackRoot)
+	failed := fold(byID, recs, fallbackRoot, parents)
 	for id := range touched {
 		if s, ok := byID[id]; ok && !failed[id] {
 			s.LastBatch = batchID(own[id])

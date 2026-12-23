@@ -56,6 +56,17 @@ func TestGrokUsage(t *testing.T) {
 		t.Errorf("with a malformed turn: %+v", got)
 	}
 
+	// So does a file with less than was counted before, such as one with renamed fields.
+	for _, turns := range []string{first, `{"endedAt":"2026-12-22T15:31:05Z","modelUsage":{"grok-4.7":{"tokensIn":5}}}`} {
+		write(t, path, `{"turns":[`+turns+`]}`)
+		if err := tr.Update(GrokUsage, transcript, since); err == nil {
+			t.Error("no error for a file with less usage")
+		}
+		if got := tr.Totals(); !reflect.DeepEqual(got, []Totals{want}) {
+			t.Errorf("with less usage: %+v", got)
+		}
+	}
+
 	// The counts outlive the file, and one that doesn't parse.
 	write(t, path, `{"turns":[`)
 	if err := tr.Update(GrokUsage, transcript, since); err == nil {
@@ -90,6 +101,24 @@ func TestGrokSubagentUsage(t *testing.T) {
 	}
 }
 
+// Without its background service, grok keeps the file next to the transcript, and its turns
+// have no ids. They include their subagents' usage.
+func TestGrokStoredUsage(t *testing.T) {
+	session := filepath.Join(t.TempDir(), "sessions", "%2Frepo", "s1")
+	write(t, filepath.Join(session, "usage.json"), `{"sessionId":"s1","turns":[
+		{"turnNumber":1,"endedAt":"2026-12-22T17:00:00Z","modelUsage":{"grok-4.6":{"inputTokens":9,"outputTokens":9,"modelCalls":9}}},
+		{"turnNumber":2,"endedAt":"2026-12-22T18:38:01Z","modelUsage":{"grok-4.6":{"inputTokens":4014,"outputTokens":140,"cachedReadTokens":400,"modelCalls":4}}}
+	]}`)
+	var tr Tracker
+	if err := tr.Update(GrokUsage, filepath.Join(session, "updates.jsonl"), time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	want := []Totals{{Model: "grok-4.6", Speed: "standard", Requests: 4, InputTokens: 3614, CacheReadInputTokens: 400, OutputTokens: 140}}
+	if got := tr.Totals(); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
 func TestReportedUsage(t *testing.T) {
 	var tr Tracker
 	tr.Report(Totals{Model: "m", Speed: "standard", Requests: 1, InputTokens: 5, OutputTokens: 1})
@@ -97,5 +126,30 @@ func TestReportedUsage(t *testing.T) {
 	want := []Totals{{Model: "m", Speed: "standard", Requests: 2, InputTokens: 12, OutputTokens: 3}}
 	if got := tr.Totals(); !reflect.DeepEqual(got, want) {
 		t.Errorf("totals = %+v, want %+v", got, want)
+	}
+}
+
+// What was counted isn't lost when a session's file is found by another path, or has
+// another form.
+func TestGrokUsageKept(t *testing.T) {
+	home := t.TempDir()
+	since := time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)
+	turn := func(calls string) string {
+		return `{"turns":[{"endedAt":"2026-12-22T16:00:00Z","modelUsage":{"m":{"inputTokens":10,"modelCalls":` + calls + `}}}]}`
+	}
+	standard := filepath.Join(home, "sessions", "%2Frepo", "s1", "updates.jsonl")
+	unified := filepath.Join(home, "projects", "p", "agent-transcripts", "s1", "s1.jsonl")
+	write(t, filepath.Join(filepath.Dir(standard), "usage.json"), turn("9"))
+	write(t, filepath.Join(home, "sessions", "s1", "usage.json"), turn("1"))
+	var tr Tracker
+	if err := tr.Update(GrokUsage, standard, since); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Update(GrokUsage, unified, since); err == nil || tr.Totals()[0].Requests != 9 {
+		t.Errorf("by another path: %v, %+v", err, tr.Totals())
+	}
+	write(t, filepath.Join(home, "sessions", "s1", "usage.json"), `{"rounds":[]}`)
+	if err := tr.Update(GrokUsage, unified, since); err == nil || tr.Totals()[0].Requests != 9 {
+		t.Errorf("in another form: %v, %+v", err, tr.Totals())
 	}
 }
