@@ -2,7 +2,9 @@ package attribution
 
 import (
 	"fmt"
+	"math/rand"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -340,5 +342,32 @@ func TestMatchLargeFileIsNarrowed(t *testing.T) {
 	m := MatchHunk(hunk(hl...), file(lines...))
 	if m.Survived != len(hl) || m.Lines[len(m.Lines)-1].Line != at+3 {
 		t.Errorf("survived %d/%d, last line %v; want all, ending at %d", m.Survived, len(hl), m.Lines[len(m.Lines)-1], at+3)
+	}
+}
+
+// Finding a hunk's lines verbatim gives what aligning them does.
+func TestMatchVerbatim(t *testing.T) {
+	f := &fuzzer{rng: rand.New(rand.NewSource(1)), corpus: loadCorpus(t)}
+	found := 0
+	for i := range 1500 {
+		base, _ := f.blockFrom(-1, 20, 80)
+		agent, _ := f.blockFrom(-1, 1, 12)
+		at := f.rng.Intn(len(base))
+		after := slices.Concat(base[:at], agent, base[min(at+f.rng.Intn(4), len(base)):])
+		final := slices.Concat(agent[:f.rng.Intn(len(agent))], after) // may have some of the lines twice
+		content := strings.Join(final, "\n") + "\n"
+		file := ParseFile(content)
+		for _, h := range DiffHunks(strings.Join(base, "\n")+"\n", strings.Join(after, "\n")+"\n") {
+			if file.verbatim(hunkLines(h)) != nil {
+				found++
+			}
+			got, want := file.Match(h), (&File{lines: file.lines}).Match(h)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("trial %d: got %+v, want %+v for %+v in\n%s", i, got, want, h, content)
+			}
+		}
+	}
+	if found < 500 {
+		t.Errorf("only %d hunks were found verbatim", found)
 	}
 }

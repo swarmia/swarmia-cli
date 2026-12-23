@@ -1,6 +1,7 @@
 package attribution
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -128,10 +129,45 @@ func fileLines(content string) []line {
 // each. A File is never modified by matching.
 type File struct {
 	lines []line
+	at    map[string][]int // by raw text, the indices in lines
 }
 
 func ParseFile(content string) *File {
-	return &File{lines: fileLines(content)}
+	file := &File{lines: fileLines(content), at: map[string][]int{}}
+	for i, l := range file.lines {
+		file.at[l.raw] = append(file.at[l.raw], i)
+	}
+	return file
+}
+
+// verbatim finds the hunk's lines in the file if they are there unchanged, in one place:
+// aligning them would be slow in a large file, for each of many hunks.
+func (file *File) verbatim(H []line) (pairs []pair) {
+	rarest := 0
+	for i, l := range H {
+		if len(file.at[l.raw]) < len(file.at[H[rarest].raw]) {
+			rarest = i
+		}
+	}
+	found := -1
+	for _, j := range file.at[H[rarest].raw] {
+		start := j - rarest
+		if start < 0 || start+len(H) > len(file.lines) ||
+			!slices.EqualFunc(H, file.lines[start:start+len(H)], func(h, f line) bool { return h.raw == f.raw }) {
+			continue
+		}
+		if found >= 0 {
+			return nil
+		}
+		found = start
+	}
+	if found < 0 {
+		return nil
+	}
+	for i := range H {
+		pairs = append(pairs, pair{h: []int{i}, f: []int{found + i}, class: Exact})
+	}
+	return pairs
 }
 
 // MatchHunk locates the hunk in the committed file content; see File.Match.
@@ -155,7 +191,6 @@ func (file *File) Match(h Hunk) Match {
 	if m.AddedLines == 0 || len(F) == 0 {
 		return m
 	}
-	F = narrow(H, F)
 
 	substantive := 0
 	for _, l := range H {
@@ -164,18 +199,28 @@ func (file *File) Match(h Hunk) Match {
 		}
 	}
 	needEvidence := min(minEvidence, substantive)
-
-	usedH := make([]bool, len(H))
-	usedF := make([]bool, len(F))
-	classes := map[int]Class{}
-	from := map[int][]int{}
-	looseContext := map[int]bool{} // file lines only paired with context by similarity
 	replaced := map[string]bool{}
 	for _, r := range h.Replaced {
 		if n := normalize(r); n != "" {
 			replaced[n] = true
 		}
 	}
+	if pairs := file.verbatim(H); accept(H, pairs, needEvidence) && !slices.ContainsFunc(H, func(l line) bool { return replaced[l.norm] }) {
+		for _, p := range pairs {
+			if l := H[p.h[0]]; l.added {
+				m.Lines = append(m.Lines, LineMatch{Line: F[p.f[0]].num, Class: Exact, From: []int{l.num - 1}})
+			}
+		}
+		m.Survived = m.AddedLines
+		return m
+	}
+
+	F = narrow(H, F)
+	usedH := make([]bool, len(H))
+	usedF := make([]bool, len(F))
+	classes := map[int]Class{}
+	from := map[int][]int{}
+	looseContext := map[int]bool{} // file lines only paired with context by similarity
 	for range maxIterations {
 		pairs := align(H, F, usedH, usedF)
 		if len(replaced) > 0 {
