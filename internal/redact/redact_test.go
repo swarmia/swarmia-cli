@@ -35,6 +35,23 @@ func TestRedactsSecrets(t *testing.T) {
 	}
 }
 
+func TestRedactsWholeSlackWebhooks(t *testing.T) {
+	// The host is split so that secret scanners don't flag this file.
+	const host = "hooks.slack" + ".com"
+	for _, url := range []string{
+		"https://" + host + "/services/T0AAAAAAA/B0AAAAAAA/abcdefghijklmnopqrstuvwx",
+		"https://" + host + "/workflows/T0AAAAAAA/A0AAAAAAA/123456789012345678/abcdefghijklmnopqrstuvwx",
+		"https://" + host + "/triggers/T0AAAAAAA/1234567890123/0123456789abcdef0123456789abcdef",
+		"http://" + host + "/services/T0AAAAAAA/B0AAAAAAA/abcdefghijklmnopqrstuvwx",
+		"HTTPS://" + strings.ToUpper(host) + "/services/T0AAAAAAA/B0AAAAAAA/abcdefghijklmnopqrstuvwx",
+		host + "/services/T0AAAAAAA/B0AAAAAAA/abcdefghijklmnopqrstuvwx",
+	} {
+		if got, want := Text("curl -d '{}' \""+url+"\", then"), `curl -d '{}' "[REDACTED:slack-webhook]", then`; got != want {
+			t.Errorf("Text with %s = %q, want %q", url, got, want)
+		}
+	}
+}
+
 // Ordinary prompts and commands must come through untouched.
 func TestLeavesOrdinaryTextAlone(t *testing.T) {
 	for _, in := range []string{
@@ -48,6 +65,7 @@ func TestLeavesOrdinaryTextAlone(t *testing.T) {
 		"curl -H \"Authorization: Bearer ${API_TOKEN}\" https://api.example.com",
 		"the token budget is fine, keep going",
 		"npm install --save-dev @swarmia/cli",
+		"allow hooks.slack.com and see https://api.slack.com/messaging/webhooks",
 		"github.com/swarmia/swarmia-cli/internal/attribution",
 		"maxTokensPerRequestLimitExceeded2",
 		"jq 'select(.event.tool_use_id==\"toolu_01MoKWsX6PryLphu2XpUjMKB\")'",

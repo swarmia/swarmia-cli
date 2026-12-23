@@ -28,7 +28,7 @@ type pattern struct {
 
 var privateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----.*?(-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|$)`)
 
-var slackWebhook = regexp.MustCompile(`https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+`)
+var slackWebhook = regexp.MustCompile(`(?i)(?:https?://)?hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]+`)
 
 // providerTokens are formats specific enough to redact on sight.
 var providerTokens = []pattern{
