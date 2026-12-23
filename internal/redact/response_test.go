@@ -27,18 +27,18 @@ func TestResponse(t *testing.T) {
 		{"secret inside code is gone with it", "```\nAKIAABCDEFGHIJKLMNOP\n```", "[code omitted: 1 line]"},
 	}
 	for _, c := range cases {
-		if got := Response(c.in); got != c.want {
+		if got := Response(c.in, Text); got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
 		}
 	}
 }
 
 func TestResponseTruncates(t *testing.T) {
-	got := Response(strings.Repeat("word ", 3000))
+	got := Response(strings.Repeat("word ", 3000), Text)
 	if n := len([]rune(got)); n != maxResponse+1 || !strings.HasSuffix(got, "…") {
 		t.Errorf("got %d runes ending %q, want %d and an ellipsis", n, got[len(got)-5:], maxResponse+1)
 	}
-	if got := Response(strings.Repeat("ä", maxResponse+10)); !strings.HasSuffix(got, "ä…") {
+	if got := Response(strings.Repeat("ä", maxResponse+10), Text); !strings.HasSuffix(got, "ä…") {
 		t.Errorf("cut inside a rune: %q", got[len(got)-6:])
 	}
 }

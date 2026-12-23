@@ -194,7 +194,7 @@ func Build(s *report.Session, ctx Context) (Payload, bool) {
 		turn := Turn{StartedAt: t.At, EndedAt: t.EndedAt, Automatic: t.Automatic || text == "" && t.Text != ""}
 		if prompts {
 			turn.Prompt = redact.Prompt(text, masks.text)
-			turn.Response = masks.around(t.Response, redact.Response)
+			turn.Response = redact.Response(t.Response, masks.text)
 		}
 		p.Turns = append(p.Turns, turn)
 	}
@@ -294,14 +294,12 @@ func (ctx Context) masks(roots []string, slugOf func(root string) string) masks 
 	return m
 }
 
-func (m masks) text(s string) string { return m.around(s, redact.Text) }
-
-// around masks s and redacts it with redactText: directories are masked before redaction, so a path
+// text masks and redacts s: directories are masked before redaction, so a path
 // redaction would cut into is still masked, but the user name only after it,
 // so a secret that happens to contain the user name isn't split into pieces
 // redaction no longer recognizes. Each replacement first goes in as a placeholder, so a later one
 // (the user name) never rewrites an earlier one's text (a slug).
-func (m masks) around(s string, redactText func(string) string) string {
+func (m masks) text(s string) string {
 	s = redact.URLs(s)
 	placeholder := func(i int) string { return fmt.Sprintf("\x00%d\x00", i) }
 	for i, r := range m {
@@ -309,7 +307,7 @@ func (m masks) around(s string, redactText func(string) string) string {
 			s = replaceDir(s, r.from, placeholder(i)+redact.SecretWord(r.from))
 		}
 	}
-	s = redactText(s)
+	s = redact.Text(s)
 	for i, r := range m {
 		if r.dir {
 			s = strings.ReplaceAll(s, placeholder(i)+redact.SecretWord(r.from), placeholder(i))

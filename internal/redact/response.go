@@ -29,9 +29,9 @@ const (
 )
 
 // Response returns an agent's reply with fenced code blocks and long code
-// spans replaced by short placeholders, then redacted (see Text), and capped
-// in length.
-func Response(text string) string {
+// spans replaced by short placeholders, then redacted with redactText (Text,
+// or a function that also masks paths), and capped in length.
+func Response(text string, redactText func(string) string) string {
 	text = stripFences(text)
 	text = inlineCode.ReplaceAllStringFunc(text, func(m string) string {
 		sub := inlineCode.FindStringSubmatch(m)
@@ -41,7 +41,7 @@ func Response(text string) string {
 		inner := utf8.RuneCountInString(m) - len(sub[1]) - len(sub[2])
 		return fmt.Sprintf("`[%d chars omitted]`", inner)
 	})
-	text = Text(text)
+	text = redactText(text)
 	return truncate(text, maxResponse)
 }
 

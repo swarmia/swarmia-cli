@@ -156,6 +156,33 @@ func TestBuildLimitsCommandsWithMaskedPaths(t *testing.T) {
 	}
 }
 
+// Replies are limited like commands: by their own text, not by the masks' placeholders.
+func TestBuildLimitsRepliesWithMaskedPaths(t *testing.T) {
+	s := session()
+	s.Root = "/src/some/long/way/down/app"
+	build := func(response string) string {
+		s.Turns = []report.Turn{{At: at, Text: "go", EndedAt: &at, Response: response}}
+		return only(t, s, contextFor(map[string]RepoInfo{s.Root: app})).Turns[0].Response
+	}
+
+	span := strings.TrimSpace(strings.Repeat(s.Root+"/x.go ", 5))
+	if got, want := build("Ran `"+span+"`."), fmt.Sprintf("Ran `[%d chars omitted]`.", len(span)); got != want {
+		t.Errorf("response = %q, want %q", got, want)
+	}
+	// The limit falls before, inside and after the masked root.
+	masked := "<repo:" + app.Slug + ">"
+	for before := 8000 - len(masked) - 2; before <= 8001; before++ {
+		padding := strings.Repeat("a", before)
+		want := string((padding + masked + " and more")[:8000]) + "…"
+		if got := build(padding + s.Root + " and more"); got != want {
+			t.Errorf("root at %d: response ends in %q, want %q", before, got[len(got)-40:], want[len(want)-40:])
+		}
+	}
+	if got := build(strings.Repeat(s.Root+"/x.go\n", 1000)); len(got) != 8000+len("…") {
+		t.Errorf("response of %d bytes, want it cut at 8000", len(got))
+	}
+}
+
 // A worktree root can also occur in a URL, where masking it must not hide a secret.
 func TestBuildRedactsURLSecretsContainingARoot(t *testing.T) {
 	// The webhook is split so that secret scanners don't flag this file.
