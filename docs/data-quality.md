@@ -45,11 +45,22 @@ negatives; neither is done.
 
 **Skews:** `ai_lines_generated` up, so survival down.
 
-For the agent's own edit tools, the count is recomputed from the file's content
-after each edit, so lines it wrote and then replaced don't count. For shell
-commands the file's content isn't kept, so their added lines are only ever
-added on: a debug line written with `sed` and removed again still counts, and
-a line rewritten several times counts once per version.
+For the agent's own edit tools, lines it wrote and then replaced don't count: the
+count is recomputed from the file's content after each edit, or, if the payload
+lacks that (as Codex's and Copilot's do), the replaced lines that were the agent's
+are taken off. An edit that only deletes lines isn't recorded, so it takes
+nothing off.
+
+A replaced line can be someone else's and still equal one of the agent's own, such as
+`return nil`. For Grok Build and Copilot's `edit`, the agent's is therefore only taken
+off if the file has too few copies left. If it was the agent's own line that was
+replaced, the other copy keeps it on the count, for Claude Code too. For Codex and
+Copilot's patches the copies aren't known, so the line is always taken off, and the count
+can be too low.
+
+For shell commands, the added lines are only ever added
+on: a debug line written with `sed` and removed again still counts, and a line
+rewritten several times counts once per version.
 Fixing it means recomputing the count from the worktree after shell commands
 too, which the snapshot already reads.
 
@@ -80,6 +91,17 @@ or until the worktree's index changes (`snapshot: skipped`). A command that leav
 the commit it applies (a `break`) is not recorded on purpose (`snapshot:
 git-operation`). If the copy of a file from before the command is missing or
 couldn't be made, that file's changes are left out (`snapshot: failed`).
+
+### Edits found by comparing the file can include others' lines
+
+**Skews:** `ai_lines_generated` and `ai_lines_committed` up.
+
+Some of Grok Build's edit tools have payloads that don't say what they changed. The
+file is then compared with its content from before the call, so new lines that the
+developer or another tool saved in the meantime count as the agent's. So they do for
+Copilot's `edit` and grok's `search_replace` if the text they replace isn't in the
+saved content. Lines that a formatter only reformatted don't count, nor do those the
+agent itself only re-indented. See [cursor.md](cursor.md#other-edit-tools).
 
 ### Other recording gaps
 

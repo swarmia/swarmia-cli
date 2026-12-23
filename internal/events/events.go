@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+
+	"github.com/swarmia/swarmia-cli/internal/attribution"
 )
 
 // Format is the version of the record format this binary writes and reads.
@@ -21,21 +23,27 @@ import (
 // record without such changes is written as format 1, which every binary
 // reads (see FormatOf).
 //
-// Format 3: records of GitHub Copilot (agent "copilot"), which older binaries would
-// drop as an unknown agent's.
+// Format 3: records of GitHub Copilot and Grok Build (agents "copilot" and
+// "cursor"), which older binaries would drop as an unknown agent's, and changes
+// whose hunks don't repeat what they replaced (see attribution.EncodeHunks).
 const Format = 3
 
 // FormatOf is the format to write rec in: the oldest that holds it.
 func FormatOf(rec Record) int {
-	if rec.Agent == "copilot" {
+	switch rec.Agent {
+	case "copilot", "cursor":
 		return 3
 	}
+	format := 1
 	for _, c := range rec.Changes {
+		if attribution.SharesReplaced(c.Hunks) {
+			return 3
+		}
 		if c.Root != "" {
-			return 2
+			format = 2
 		}
 	}
-	return 1
+	return format
 }
 
 // Record is one line of the log.
@@ -50,10 +58,12 @@ type Record struct {
 	Agent string          `json:"agent,omitempty"`
 	Event json.RawMessage `json:"event"` // the hook payload, verbatim
 	// Changes holds what a shell command authored in the working tree, on the
-	// record of the hook event that ended it (see internal/snapshot).
+	// record of the hook event that ended it (see internal/snapshot). On an edit
+	// tool's, it holds the edit instead of the payload, which may lack part of it.
 	Changes []FileChange `json:"changes,omitempty"`
-	// Snapshot, on a shell command's records, says why its changes weren't
-	// looked for: SnapshotReadOnly, or SnapshotOverBudget / SnapshotSkipped /
+	// Snapshot, on the records of a shell command (or an edit tool, see
+	// SnapshotNoOriginal and SnapshotUnchanged), says why its changes weren't looked for:
+	// SnapshotReadOnly, or SnapshotOverBudget / SnapshotSkipped /
 	// SnapshotFailed / SnapshotGitOperation / SnapshotBackground when they
 	// went unrecorded, all of them or those in some worktree or file. Older
 	// binaries ignore it, losing only that.
@@ -86,15 +96,24 @@ const (
 	// SnapshotBackground: the command outlived its tool call, so its edits
 	// can't be separated from later work.
 	SnapshotBackground = "background"
+	// SnapshotNoOriginal, on an edit tool's record: its payload doesn't say what it
+	// replaced, and the file's content from before isn't known either.
+	SnapshotNoOriginal = "no-original"
+	// SnapshotUnchanged, on an edit tool's record: compared with before, the file has no
+	// new lines, or another call's record already has them.
+	SnapshotUnchanged = "unchanged"
 )
 
-// FileChange is one file a shell command changed: its worktree (Root, empty
-// for the record's own, Git.Root), its path there, and hunks in diff-style
-// lines, "+" for lines it authored, " " for context.
+// FileChange is one file a shell command or an edit tool changed: its worktree
+// (Root, empty for the record's own, Git.Root), its path there, and hunks in
+// diff-style lines (see attribution.EncodeHunks).
 type FileChange struct {
 	Root  string     `json:"root,omitempty"`
 	Path  string     `json:"path"`
 	Hunks [][]string `json:"hunks"`
+	// Left, for an edit tool, counts the copies the file still has of the lines it
+	// replaced (see attribution.Left).
+	Left map[string]int `json:"left,omitempty"`
 }
 
 // Git is the project's repository position when the event was logged.

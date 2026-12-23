@@ -12,8 +12,8 @@ import (
 )
 
 // projectDir is the directory the CLI operates against: $CLAUDE_PROJECT_DIR when
-// set (Claude Code exports it to hook commands, and so does GitHub Copilot),
-// else $COPILOT_PROJECT_DIR (Copilot's own), otherwise the current working
+// set (Claude Code exports it to hook commands, and so do GitHub Copilot and Grok
+// Build), else $COPILOT_PROJECT_DIR (Copilot's own), otherwise the current working
 // directory (where Codex runs hooks: the session's, maybe below the repository
 // root).
 func projectDir() string {

@@ -2,7 +2,10 @@ package attribution
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -110,6 +113,27 @@ func TestClaudeEditIgnoresIrrelevantPayloads(t *testing.T) {
 		if edit, ok := ClaudeEdit(p, Within("/repo")); ok {
 			t.Errorf("%s: extracted %+v", name, edit)
 		}
+	}
+}
+
+// Distant changes in a file too long for a full diff don't take the lines between along.
+func TestDiffHunksOfLongFile(t *testing.T) {
+	var before []string
+	for i := range 2500 {
+		before = append(before, fmt.Sprintf("v%d", i), "}")
+	}
+	after := slices.Clone(before)
+	after[2], after[4990] = "agent1", "agent2"
+	var added []string
+	for _, h := range diffHunks(strings.Join(before, "\n"), strings.Join(after, "\n")) {
+		for _, l := range h.Lines {
+			if l.Added {
+				added = append(added, l.Text)
+			}
+		}
+	}
+	if !slices.Equal(added, []string{"agent1", "agent2"}) {
+		t.Errorf("added %d lines", len(added))
 	}
 }
 

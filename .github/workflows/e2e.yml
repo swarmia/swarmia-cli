@@ -18,13 +18,13 @@ on:
       agent:
         description: "Agent to test"
         type: choice
-        options: [all, claude-code, codex, copilot]
+        options: [all, claude-code, codex, copilot, cursor]
         default: all
       version:
         description: "Version or npm dist-tag (empty: each agent's channels)"
         default: ""
       model:
-        description: "Model for the agent (empty: Claude Code sonnet, Codex's and Copilot's defaults)"
+        description: "Model for the agent (empty: Claude Code sonnet, Grok Build gpt-6.2-sol, the others' defaults)"
         default: ""
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       # Nightly and on merges: each agent's newest release and its other channel (Claude
-      # Code's stable, Codex's alpha, Copilot CLI's prerelease), which separates
+      # Code's stable, Codex's and grok's alpha, Copilot CLI's prerelease), which separates
       # "the agent changed" from "we broke something". On demand: what was asked for.
       - id: plan
         env:
@@ -50,13 +50,14 @@ jobs:
           esac
           entries=""
           add() { entries="$entries{\"agent\":\"$1\",\"version\":\"$2\"},"; }
-          for agent in claude-code codex copilot; do
+          for agent in claude-code codex copilot cursor; do
             [ "$AGENT" = all ] || [ "$AGENT" = "$agent" ] || continue
             if [ -n "$VERSION" ]; then add "$agent" "$VERSION"; continue; fi
             case $agent in
               claude-code) add claude-code latest; add claude-code stable ;;
               codex) add codex latest; add codex alpha ;;
               copilot) add copilot latest; add copilot prerelease ;;
+              cursor) add cursor latest; add cursor alpha ;;
             esac
           done
           echo "matrix={\"include\":[${entries%,}]}" >> "$GITHUB_OUTPUT"
@@ -95,9 +96,11 @@ jobs:
           E2E_CLAUDE_VERSION: ${{ matrix.version }}
           E2E_CODEX_VERSION: ${{ matrix.version }}
           E2E_COPILOT_VERSION: ${{ matrix.version }}
+          E2E_GROK_VERSION: ${{ matrix.version }}
           E2E_MODEL: ${{ matrix.agent == 'claude-code' && (inputs.model || 'sonnet') || '' }}
           E2E_CODEX_MODEL: ${{ matrix.agent == 'codex' && inputs.model || '' }}
           E2E_COPILOT_MODEL: ${{ matrix.agent == 'copilot' && inputs.model || '' }}
+          E2E_GROK_MODEL: ${{ matrix.agent == 'cursor' && inputs.model || '' }}
           E2E_ARTIFACTS: ${{ runner.temp }}/e2e-artifacts
           # Copilot runs check the setup alone until the environment has a
           # COPILOT_GITHUB_TOKEN.
@@ -106,9 +109,9 @@ jobs:
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
-          # Only Codex runs get the key, and the suite hands it to the agent
-          # process alone.
-          OPENAI_API_KEY: ${{ matrix.agent == 'codex' && secrets.OPENAI_API_KEY || '' }}
+          # Only Codex and Grok Build runs get the key (grok runs an OpenAI model),
+          # and the suite hands it to the agent process alone.
+          OPENAI_API_KEY: ${{ (matrix.agent == 'codex' || matrix.agent == 'cursor') && secrets.OPENAI_API_KEY || '' }}
           # Likewise for Copilot runs: a fine-grained token, with the Copilot
           # Requests permission, of an account with a Copilot seat.
           COPILOT_GITHUB_TOKEN: ${{ matrix.agent == 'copilot' && secrets.COPILOT_GITHUB_TOKEN || '' }}
@@ -120,7 +123,7 @@ jobs:
       - name: Check artifacts for credentials
         if: always()
         env:
-          OPENAI_API_KEY: ${{ matrix.agent == 'codex' && secrets.OPENAI_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ (matrix.agent == 'codex' || matrix.agent == 'cursor') && secrets.OPENAI_API_KEY || '' }}
           COPILOT_GITHUB_TOKEN: ${{ matrix.agent == 'copilot' && secrets.COPILOT_GITHUB_TOKEN || '' }}
           DIR: ${{ runner.temp }}/e2e-artifacts
         run: |

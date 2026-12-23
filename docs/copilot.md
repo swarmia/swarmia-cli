@@ -80,7 +80,7 @@ No payload names the model: it comes from usage.
 | Copilot's tool | Reported as | `tool_input` | Captured as |
 |---|---|---|---|
 | `create` | `Write` | `path`, `file_text` | the whole file: `create` refuses to overwrite one |
-| `edit`, `str_replace_editor` | `Edit` | `path`, `old_str`, `new_str` | `old_str` → `new_str`, diffed on its own |
+| `edit`, `str_replace_editor` | `Edit` | `path`, `old_str`, `new_str` | `old_str` → `new_str`, applied to the file's content before |
 | `apply_patch` (GPT models) | `Edit` | the patch, a bare string; paths absolute or relative to `cwd` | as Codex's patches |
 | `bash` | `Bash` | `command`, `mode`, `shellId` | worktree snapshots, like Claude Code's |
 | `view`, `grep`, `glob`, `task`, … | `Read`, `Grep`, `Glob`, `Agent`, … | | |
@@ -89,6 +89,12 @@ No payload names the model: it comes from usage.
 A shell command that exits nonzero is a successful call: only the result text
 says how it exited (`<shellId: 1 completed with exit code 1>`), which is read
 as `failed` with the exit code.
+
+**Edits inside a line:** `old_str` can be part of a line, and no payload has
+the rest of it. So `log-hook` saves the file's content before an `edit`, and
+logs the whole lines that changed. Without saved content, as for a file over
+1 MiB, `old_str` → `new_str` is diffed on its own, and an edit inside a line
+can't be matched to a commit.
 
 **Background shells** that keep running after `PostToolUse` are logged but
 not diffed. By the time `read_bash` reports completion or `stop_bash` stops
@@ -132,7 +138,9 @@ in the sandbox, usually) they do nothing.
   are expected to be the CLI's (one agent), but haven't been checked. git-ai
   waits 80 ms in VS Code's `PostToolUse`, which could fire before the file is
   written ([vscode#315926](https://github.com/microsoft/vscode/issues/315926));
-  swarmia-cli reads edits from payloads, so that matters only for shell
-  snapshots.
+  swarmia-cli works out edits from payloads and the content saved before them,
+  so that matters for shell snapshots, and for an `edit` whose `old_str` isn't
+  in the saved content as written (a file with mixed line endings, say): if
+  the file doesn't have the edit yet, it is read from the payload alone.
 - Windows (swarmia-cli doesn't ship for it yet).
 - Typed skills (`/skill-name`), which aren't reported for Copilot.

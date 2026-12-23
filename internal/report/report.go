@@ -171,7 +171,18 @@ type Session struct {
 	// when the session ends, as a command's end can be logged after the
 	// session's. Older binaries drop it, which can only count a command twice.
 	ShellUnrecordedRecent []UnrecordedCommand `json:"shell_unrecorded_recent,omitempty"`
-	Attribution           *Attribution        `json:"attribution,omitempty"`
+	// EditsUnrecorded counts edits left out because what they replaced isn't
+	// known (see events.SnapshotNoOriginal).
+	EditsUnrecorded int `json:"edits_unrecorded,omitempty"`
+	// GrokEvents identifies the latest Grok Build events folded in, so one that two
+	// hooks logged counts once (see addGrokEvent).
+	GrokEvents []string `json:"grok_events,omitempty"`
+	// GrokSubagents are the ids of the subagents whose events are in this session. They
+	// stay in it, even if grok's stored sessions no longer say so.
+	GrokSubagents []string `json:"grok_subagents,omitempty"`
+	// GrokStartedAt is StartedAt as the grok CLI gave it, with fractions of a second.
+	GrokStartedAt *time.Time   `json:"grok_started_at,omitempty"`
+	Attribution   *Attribution `json:"attribution,omitempty"`
 	// AgentWrapper is the app the agent runs in.
 	// The first one seen wins, as for Model.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`
@@ -198,6 +209,10 @@ type Session struct {
 	// Partial is set when the session's earlier file couldn't be parsed and
 	// was set aside, so the session lacks what that file held. It isn't sent.
 	Partial bool `json:"partial,omitempty"`
+
+	// own counts, per file, the lines the agent added and hasn't replaced since, by
+	// their normalized text: a formatter may have changed them (see applyOwn).
+	own map[fileKey]map[string]int
 }
 
 // Worktree is what is needed to know about a worktree, also once it is removed.
@@ -243,6 +258,7 @@ type Turn struct {
 	// isn't kept.
 	Text      string `json:"text,omitempty"`
 	Automatic bool   `json:"automatic,omitempty"`
+	ID        string `json:"id,omitempty"` // the agent's id for the turn, if it has one
 	// EndedAt is when the agent ended the turn, and Response the text it
 	// ended it with: its final reply, not its narration between tool calls.
 	EndedAt  *time.Time `json:"ended_at,omitempty"`
@@ -335,10 +351,11 @@ type Tool struct {
 	// Status and ExitCode are as in agent.Tool.
 	Status   string `json:"status,omitempty"`
 	ExitCode *int   `json:"exit_code,omitempty"`
+	Subagent bool   `json:"subagent,omitempty"` // as in agent.Event
 }
 
 // Edit is one change the agent made to a file: the worktree it is in, its
-// path there, and hunks in diff-style lines (see attribution.Hunk.Encode).
+// path there, and hunks in diff-style lines (see attribution.EncodeHunks).
 // ViaShell marks changes a shell command made, found by snapshotting the
 // worktree around it.
 type Edit struct {
@@ -347,6 +364,8 @@ type Edit struct {
 	Path     string     `json:"path"`
 	Hunks    [][]string `json:"hunks"`
 	ViaShell bool       `json:"via_shell,omitempty"`
+	// Left is the event's (see events.FileChange), nil if it isn't known.
+	Left map[string]int `json:"left,omitempty"`
 }
 
 // Attribution is the result of matching a session's edits to commits. Key
@@ -551,7 +570,8 @@ func sortedSessions(m map[string]*Session) []*Session {
 // needed. Records identical to one already seen in the same call are skipped:
 // that's an event logged twice by overlapping hooks. If recs contain a
 // session's LastRecord, that session's records up to and including it are
-// skipped too: an earlier call folded them in.
+// skipped too: an earlier call folded them in. A Grok Build event that an older
+// version logged as Claude Code's is skipped if this one logged it as well.
 //
 // An edit tool's file is placed in the worktree it is in, whichever repository
 // that is; a shell command's changes, in the worktree they were snapshotted
@@ -562,6 +582,26 @@ func sortedSessions(m map[string]*Session) []*Session {
 // folding again, in order. A session the call created is left with its id,
 // agent and times. failed[""] stands for records without a session id.
 func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot string) (failed map[string]bool) {
+	return fold(sessions, recs, fallbackRoot, grokParents(sessions))
+}
+
+// grokParents finds the sessions of grok's subagents, as it did for the ones in sessions.
+func grokParents(sessions map[string]*Session) *agent.GrokParents {
+	parents := &agent.GrokParents{}
+	for id, s := range sessions {
+		if len(s.GrokEvents) > 0 {
+			parents.Know(id, id)
+		}
+	}
+	for id, s := range sessions {
+		for _, subagent := range s.GrokSubagents {
+			parents.Know(subagent, id)
+		}
+	}
+	return parents
+}
+
+func fold(sessions map[string]*Session, recs []events.Record, fallbackRoot string, parents *agent.GrokParents) (failed map[string]bool) {
 	failed = map[string]bool{}
 	before := map[string][]byte{} // by id; nil for sessions this call creates
 	seen := map[string]bool{}
@@ -575,8 +615,12 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 	// By session id: the index after the first copy of its LastRecord, as a
 	// refolded batch comes first in the log.
 	skipUntil := map[string]int{}
+	withChanges := map[string]bool{} // by the key a copy without them has
 	for i, rec := range recs {
 		keys[i] = recordKey(rec)
+		if len(rec.Changes) > 0 {
+			withChanges[recordKey(events.Record{LoggedAt: rec.LoggedAt, Event: rec.Event})] = true
+		}
 		if id, ok := marked[keys[i]]; ok {
 			if _, found := skipUntil[id]; !found {
 				skipUntil[id] = i + 1
@@ -588,7 +632,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					id := agent.RecordSessionID(rec.Agent, rec.Event)
+					id := parents.RecordSessionID(rec.Agent, rec.Event)
 					if !failed[id] {
 						errlog.Panic(FailedFold, id, r, debug.Stack())
 					}
@@ -600,6 +644,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				return // from a newer swarmia-cli
 			}
 			ev, ok := ag.Parse(rec.Event)
+			parents.Resolve(&ev)
 			if !ok || ev.SessionID == "" {
 				return
 			}
@@ -614,10 +659,13 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				return
 			}
 			seen[keys[i]] = true
+			if ev.Tool.Edits && len(rec.Changes) == 0 && withChanges[keys[i]] {
+				return // of an edit's copies, only the one that claimed the saved file has them
+			}
+			s, ok := sessions[ev.SessionID]
 			if i < skipUntil[ev.SessionID] {
 				return
 			}
-			s, ok := sessions[ev.SessionID]
 			if _, saved := before[ev.SessionID]; !saved {
 				before[ev.SessionID] = nil
 				if ok {
@@ -633,6 +681,17 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			}
 			if s.AILinesByRoot == nil {
 				s.AILinesByRoot = map[string]map[string]int{}
+			}
+			if ev.SubagentID != "" && !slices.Contains(s.GrokSubagents, ev.SubagentID) {
+				s.GrokSubagents = append(s.GrokSubagents, ev.SubagentID)
+			}
+			if ag == agent.Cursor {
+				if !s.addGrokEvent(rec) {
+					return
+				}
+				if !ev.At.IsZero() && !ev.Subagent && (s.GrokStartedAt == nil || ev.At.Before(*s.GrokStartedAt)) {
+					s.GrokStartedAt = &ev.At
+				}
 			}
 			if at.Before(s.StartedAt) {
 				s.StartedAt = at
@@ -659,11 +718,24 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				s.Root = root
 			}
 			s.countUnrecorded(ev.Tool.UseID, rec.Snapshot)
+			unchanged := ev.Tool.BeforeUnknown && (rec.Snapshot == "" || rec.Snapshot == events.SnapshotUnchanged) && len(rec.Changes) == 0
+			if rec.Snapshot == events.SnapshotNoOriginal {
+				s.EditsUnrecorded++
+			}
+			if ev.Usage != nil {
+				if s.Usage == nil {
+					s.Usage = &usage.Tracker{}
+				}
+				s.Usage.Report(*ev.Usage)
+			}
 			// The model the session started with: the first one an event reports
 			// (Claude Code's SessionStart, any of Codex's events). A resumed
 			// session's SessionStart reports the model it's resumed with.
 			if s.Model == "" && ev.Model != "" {
 				s.Model = ev.Model
+			}
+			if ev.FollowUp {
+				s.markFollowUp(ev.TurnID)
 			}
 			switch ev.Name {
 			case "SessionStart":
@@ -672,18 +744,17 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				n := len(s.Turns)
 				switch {
 				case !ev.Injected:
-					s.Turns = append(s.Turns, Turn{At: at, Text: ev.Prompt})
+					s.Turns = append(s.Turns, Turn{At: at, Text: ev.Prompt, ID: ev.TurnID})
 				case n == 0 || s.Turns[n-1].EndedAt != nil:
 					// Something the agent was waiting on (a background task)
 					// starts a turn of its own...
-					s.Turns = append(s.Turns, Turn{At: at, Automatic: true})
+					s.Turns = append(s.Turns, Turn{At: at, Automatic: true, ID: ev.TurnID})
 				}
 				// ...but arriving mid-turn, it's part of that turn.
 			case "Stop":
-				// It ends the latest turn. A stop hook can make the agent go on,
-				// and then the turn ends at the next Stop instead.
-				if n := len(s.Turns); n > 0 {
-					t := &s.Turns[n-1]
+				// A stop hook can make the agent go on, and then the turn ends at
+				// the next Stop instead.
+				if t := s.endingTurn(ev.TurnID, at); t != nil {
 					t.EndedAt = &at
 					if ev.Response != "" {
 						t.Response = ev.Response
@@ -693,9 +764,16 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			case "SessionEnd":
 				s.Ended = true
 			case "PostToolUse", "PostToolUseFailure":
-				edits := ag.Edits(rec.Event, loc.locateIn(s))
+				var edits []attribution.Edit
+				compared := len(rec.Changes) > 0 || rec.Snapshot == events.SnapshotNoOriginal || rec.Snapshot == events.SnapshotUnchanged
+				if !ev.Tool.Edits || !compared {
+					edits = ag.Edits(rec.Event, loc.locateIn(s))
+				}
 				tool := Tool{At: at, Name: ev.Tool.Name, File: ev.Tool.File, Command: ev.Tool.Command,
-					Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode}
+					Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode, Subagent: ev.Subagent}
+				if unchanged && ev.Tool.Content == nil || ev.Tool.Edits && tool.Status == agent.StatusFailed && len(rec.Changes) > 0 {
+					tool.Status = "" // it may have failed: the payload doesn't say in a form we know
+				}
 				if tool.File == "" && len(edits) > 0 { // e.g. a patch, which names its files inside
 					tool.File = filepath.Join(edits[0].Root, filepath.FromSlash(edits[0].Path))
 				}
@@ -709,14 +787,18 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				}
 				s.Tools = append(s.Tools, tool)
 				for _, e := range edits {
-					s.addEdit(Edit{At: at, Root: e.Root, Path: e.Path, Hunks: encode(e.Hunks)}, e.After, e.AfterKnown)
+					s.addEdit(Edit{At: at, Root: e.Root, Path: e.Path, Hunks: attribution.EncodeHunks(e.Hunks)}, e.After, e.AfterKnown)
 				}
-				for _, fc := range rec.Changes { // what a shell command authored
+				after, afterKnown := "", ev.Tool.Content != nil
+				if afterKnown {
+					after = *ev.Tool.Content
+				}
+				for _, fc := range rec.Changes { // what a shell command authored, or an edit
 					r := root
 					if fc.Root != "" {
 						r = fc.Root
 					}
-					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: true}, "", false)
+					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: ev.Tool.Shell, Left: fc.Left}, after, afterKnown)
 				}
 			}
 			s.LastRecord = keys[i]
@@ -745,6 +827,69 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 		sessions[id] = s
 	}
 	return failed
+}
+
+// endingTurn is the turn that a Stop logged at at ends: the one with its id, or the
+// latest if either has none. An id that no prompt had is that of a turn the agent
+// started itself without saying so (grok, when a background task ends), which is added.
+func (s *Session) endingTurn(id string, at time.Time) *Turn {
+	n := len(s.Turns)
+	if id != "" {
+		for i := n - 1; i >= 0; i-- {
+			if s.Turns[i].ID == id {
+				return &s.Turns[i]
+			}
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	last := &s.Turns[n-1]
+	if id == "" || last.ID == "" {
+		return last
+	}
+	start := at // or when the agent itself first finished a tool call
+	if last.EndedAt != nil {
+		for _, t := range s.Tools {
+			if !t.Subagent && t.At.After(*last.EndedAt) && t.At.Before(start) {
+				start = t.At
+			}
+		}
+	}
+	s.Turns = append(s.Turns, Turn{At: start, Automatic: true, ID: id})
+	return &s.Turns[len(s.Turns)-1]
+}
+
+// markFollowUp makes the turn with an id an automatic one: its prompt was a stop hook's.
+func (s *Session) markFollowUp(id string) {
+	for i := range s.Turns {
+		if t := &s.Turns[i]; id != "" && t.ID == id {
+			t.Automatic, t.Text = true, ""
+		}
+	}
+}
+
+// maxGrokEvents caps Session.GrokEvents: hooks log copies of an event within moments.
+const maxGrokEvents = 64
+
+// addGrokEvent notes that a Grok Build event is folded in. It returns false if a copy
+// was already: logged by a second hook when no receipt could be written.
+func (s *Session) addGrokEvent(rec events.Record) bool {
+	key := grokEventKey(rec)
+	if slices.Contains(s.GrokEvents, key) {
+		return false
+	}
+	s.GrokEvents = append(s.GrokEvents, key)
+	if n := len(s.GrokEvents) - maxGrokEvents; n > 0 {
+		s.GrokEvents = s.GrokEvents[n:]
+	}
+	return true
+}
+
+// grokEventKey identifies a Grok Build event: every hook gets the same payload.
+func grokEventKey(rec events.Record) string {
+	sum := sha256.Sum256(rec.Event)
+	return hex.EncodeToString(sum[:8])
 }
 
 // maxShellUnrecordedRecent caps Session.ShellUnrecordedRecent: commands
@@ -798,14 +943,6 @@ func recordKey(rec events.Record) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func encode(hunks []attribution.Hunk) [][]string {
-	out := make([][]string, len(hunks))
-	for i, h := range hunks {
-		out[i] = h.Encode()
-	}
-	return out
-}
-
 // locator places files and directories in the worktree of the repository
 // they are in, so edits and tool calls count in any repository, not only the
 // project's. Paths are made canonical first, as worktree roots are (symlinks
@@ -824,14 +961,14 @@ func newLocator() *locator {
 // locateIn is an attribution.Locator for the files of s.
 func (l *locator) locateIn(s *Session) attribution.Locator {
 	return func(path string) (string, string, bool) {
-		path = resolveExisting(path)
+		path = gitrepo.ResolveExisting(path)
 		return attribution.Within(l.rootIn(s, filepath.Dir(path)))(path)
 	}
 }
 
 // dirRoot is the worktree a directory s worked in is in, "" if none.
 func (l *locator) dirRoot(s *Session, dir string) string {
-	return l.rootIn(s, resolveExisting(filepath.Clean(dir)))
+	return l.rootIn(s, gitrepo.ResolveExisting(filepath.Clean(dir)))
 }
 
 func (l *locator) rootIn(s *Session, dir string) string {
@@ -871,26 +1008,14 @@ func insideDir(dir, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// resolveExisting makes the longest part of path that exists canonical (see
-// gitrepo.Canonical).
-func resolveExisting(path string) string {
-	rest := ""
-	for dir := path; ; dir = filepath.Dir(dir) {
-		if resolved, err := gitrepo.Canonical(dir); err == nil {
-			return filepath.Join(resolved, rest)
-		}
-		if parent := filepath.Dir(dir); parent == dir {
-			return path
-		}
-		rest = filepath.Join(filepath.Base(dir), rest)
-	}
-}
-
 // addEdit records an edit and updates the file's AI line count. With the
 // file's content after the edit, the count is recomputed: the agent's added
 // lines (across all its edits to the file) still present, each occurrence
-// used once. Without it (shell changes), the edit's added lines are added on.
+// used once. Without it, the edit's added lines are added on, and those it
+// replaced that the agent had added are taken off. Not for a shell change: its
+// replaced lines include those the command only reformatted.
 func (s *Session) addEdit(e Edit, after string, afterKnown bool) {
+	replaced := s.applyOwn(e, !afterKnown)
 	s.Edits = append(s.Edits, e)
 	byPath := s.AILinesByRoot[e.Root]
 	if byPath == nil {
@@ -898,12 +1023,12 @@ func (s *Session) addEdit(e Edit, after string, afterKnown bool) {
 		s.AILinesByRoot[e.Root] = byPath
 	}
 	if !afterKnown {
-		byPath[e.Path] += len(addedLines(e))
+		byPath[e.Path] = max(byPath[e.Path]+len(addedLines(e))-replaced, 0)
 		return
 	}
 	present := map[string]int{}
 	for _, l := range strings.Split(after, "\n") {
-		present[l]++
+		present[strings.TrimSuffix(l, "\r")]++
 	}
 	n := 0
 	for _, prev := range s.Edits {
@@ -911,13 +1036,79 @@ func (s *Session) addEdit(e Edit, after string, afterKnown bool) {
 			continue
 		}
 		for _, l := range addedLines(prev) {
-			if present[l] > 0 {
+			if l = strings.TrimSuffix(l, "\r"); present[l] > 0 {
 				present[l]--
 				n++
 			}
 		}
 	}
 	byPath[e.Path] = n
+}
+
+// fileKey identifies a file by its worktree and its path there.
+type fileKey struct{ root, path string }
+
+// applyOwn applies an edit about to be added to the counts in s.own, and returns how
+// many of the agent's own lines it replaced. Without needed, it only updates counts
+// that exist, and otherwise leaves them to be made from s.Edits.
+func (s *Session) applyOwn(e Edit, needed bool) (replaced int) {
+	key := fileKey{e.Root, e.Path}
+	own := s.own[key]
+	if own == nil {
+		if !needed {
+			return 0
+		}
+		own = map[string]int{}
+		for _, prev := range s.Edits {
+			if prev.Root == e.Root && prev.Path == e.Path {
+				applyEdit(own, prev)
+			}
+		}
+		if s.own == nil {
+			s.own = map[fileKey]map[string]int{}
+		}
+		s.own[key] = own
+	}
+	return applyEdit(own, e)
+}
+
+// applyEdit takes a replaced line for the agent's own only if the file has too few copies
+// left for all of the agent's. If e.Left isn't known, it assumes there are none.
+func applyEdit(own map[string]int, e Edit) (replaced int) {
+	added := map[string]int{}
+	for _, l := range addedLines(e) {
+		added[attribution.Normalize(l)]++
+	}
+	if !e.ViaShell {
+		for _, l := range replacedLines(e) {
+			if l = attribution.Normalize(l); own[l] > 0 && own[l]+added[l] > e.Left[l] {
+				own[l]--
+				replaced++
+			}
+		}
+	}
+	for l, n := range added {
+		own[l] += n
+	}
+	return replaced
+}
+
+// replacedLines are the lines an edit removed. Every hunk of one diff lists them all.
+func replacedLines(e Edit) []string {
+	var out, last []string
+	for _, h := range e.Hunks {
+		i := slices.IndexFunc(h, func(l string) bool { return strings.HasPrefix(l, "-") })
+		if i < 0 {
+			continue
+		}
+		if !slices.Equal(h[i:], last) {
+			for _, l := range h[i:] {
+				out = append(out, l[1:])
+			}
+		}
+		last = h[i:]
+	}
+	return out
 }
 
 func addedLines(e Edit) []string {
@@ -1178,11 +1369,20 @@ func UpdateUsage(sessions []*Session, now time.Time) {
 		if ag == nil {
 			continue
 		}
+		since := s.StartedAt
+		// A fork's usage has its parent's last turn, which may have ended in the same second.
+		if at := s.GrokStartedAt; at != nil && at.Before(since.Add(time.Second)) {
+			since = *at
+		}
 		before, _ := json.Marshal(s.Usage)
-		if !s.Try(FailedUsage, func() { _ = s.Usage.Update(ag.Transcript, s.TranscriptPath, s.StartedAt) }) {
+		var err error
+		if !s.Try(FailedUsage, func() { err = s.Usage.Update(ag.Transcript, s.TranscriptPath, since) }) {
 			// A half-done update could count some lines twice once retried.
 			s.Usage = &usage.Tracker{}
 			_ = json.Unmarshal(before, s.Usage)
+		}
+		if err != nil && ag == agent.Cursor {
+			errlog.Error("usage_unreadable", s.ID, err)
 		}
 		for i := range s.Turns {
 			t := &s.Turns[i]
@@ -1364,8 +1564,8 @@ func attribute(r *repo, edits []Edit, commits []commit, include func(Edit) bool)
 				if parsed == nil {
 					parsed = attribution.ParseFile(content)
 				}
-				for hi, enc := range e.Hunks {
-					for _, l := range parsed.Match(attribution.DecodeHunk(enc)).Lines {
+				for hi, h := range attribution.DecodeHunks(e.Hunks) {
+					for _, l := range parsed.Match(h).Lines {
 						if introduced[l.Line] && rank[l.Class] > rank[best[l.Line]] {
 							best[l.Line] = l.Class
 							from[l.Line] = nil

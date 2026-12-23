@@ -188,6 +188,9 @@ func writeSessionText(out io.Writer, s *report.Session) {
 			fmt.Fprintf(out, "    %d of them skipped the snapshot, because earlier ones in that worktree took over %v\n", s.ShellSkipped, snapshot.Budget)
 		}
 	}
+	if s.EditsUnrecorded > 0 {
+		fmt.Fprintf(out, "  %d edit(s) weren't recorded: what they replaced isn't known, because the file is too large or binary, the tool didn't name it or a hook didn't run\n", s.EditsUnrecorded)
+	}
 	if s.Usage != nil {
 		if line := usageSummary(s.Usage.Totals()); line != "" {
 			fmt.Fprintf(out, "  %s\n", line)

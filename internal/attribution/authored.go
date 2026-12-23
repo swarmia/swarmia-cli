@@ -1,6 +1,9 @@
 package attribution
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // DiffHunks returns the lines added going from before to after, as hunks with
 // surrounding context (see diffHunks).
@@ -49,6 +52,25 @@ func AuthoredOnly(hunks []Hunk, after string, refs ...string) []Hunk {
 	return out
 }
 
+// Left counts the copies, apart from indentation, that after still has of the lines the
+// hunks of one diff replaced. Its keys are normalized.
+func Left(hunks []Hunk, after string) map[string]int {
+	if len(hunks) == 0 || len(hunks[0].Replaced) == 0 {
+		return nil
+	}
+	replaced := map[string]bool{}
+	for _, l := range hunks[0].Replaced {
+		replaced[strings.TrimSpace(l)] = true
+	}
+	left := map[string]int{}
+	for l := range strings.SplitSeq(after, "\n") {
+		if replaced[strings.TrimSpace(l)] {
+			left[normalize(l)]++
+		}
+	}
+	return left
+}
+
 func countNormalized(text string) map[string]int {
 	counts := map[string]int{}
 	for _, l := range strings.Split(text, "\n") {
@@ -89,6 +111,69 @@ func DecodeHunk(lines []string) Hunk {
 		h.Lines = append(h.Lines, HunkLine{Text: l[1:], Added: l[0] == '+'})
 	}
 	return h
+}
+
+// maxRepeated is how many bytes of replaced lines EncodeHunks may repeat.
+const maxRepeated = 64 << 10
+
+// sameReplaced is a hunk's last encoded line if its replaced lines are those of the
+// hunk before it (see EncodeHunks).
+const sameReplaced = "="
+
+// EncodeHunks renders the hunks of a change (see Encode). All hunks of one diff have the
+// same replaced lines. They are spelled out in each, as every version can read that,
+// unless it takes more than maxRepeated: then only in the first (see SharesReplaced).
+func EncodeHunks(hunks []Hunk) [][]string {
+	same := make([]bool, len(hunks))
+	repeated := 0
+	for i := 1; i < len(hunks); i++ {
+		r, prev := hunks[i].Replaced, hunks[i-1].Replaced
+		if len(r) == 0 || len(r) != len(prev) || &r[0] != &prev[0] && !slices.Equal(r, prev) {
+			continue
+		}
+		same[i] = true
+		for _, l := range r {
+			if repeated += len(l) + 1; repeated > maxRepeated {
+				break
+			}
+		}
+	}
+	out := make([][]string, len(hunks))
+	for i, h := range hunks {
+		if same[i] && repeated > maxRepeated {
+			out[i] = append(Hunk{Lines: h.Lines}.Encode(), sameReplaced)
+		} else {
+			out[i] = h.Encode()
+		}
+	}
+	return out
+}
+
+// SharesReplaced reports whether EncodeHunks left repeated lines out, which swarmia-cli
+// 0.4.0 and older can't read.
+func SharesReplaced(encoded [][]string) bool {
+	return slices.ContainsFunc(encoded, IsSameReplaced)
+}
+
+// IsSameReplaced reports whether an encoded hunk's replaced lines are left out.
+func IsSameReplaced(encoded []string) bool {
+	return len(encoded) > 0 && encoded[len(encoded)-1] == sameReplaced
+}
+
+// DecodeHunks parses hunks produced by EncodeHunks.
+func DecodeHunks(encoded [][]string) []Hunk {
+	out := make([]Hunk, len(encoded))
+	for i, lines := range encoded {
+		if !IsSameReplaced(lines) {
+			out[i] = DecodeHunk(lines)
+			continue
+		}
+		out[i] = DecodeHunk(lines[:len(lines)-1])
+		if i > 0 {
+			out[i].Replaced = out[i-1].Replaced
+		}
+	}
+	return out
 }
 
 // AddedFlags reports, for each line of after, whether it is new relative to

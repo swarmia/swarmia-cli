@@ -100,3 +100,27 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestParseGrokStream(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"system","subtype":"init","session_id":"g","model":"grok-4.7"}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c\nf","name":"search_replace","input":{"file_path":"/r/a","old_string":"a","new_string":"b"}}],"usage":{"output_tokens":0}},"session_id":"g"}`,
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"done","total_cost_usd":0.0,"usage":{"output_tokens":436},"session_id":"g"}`,
+	}, "\n")
+	r := parseGrokStream([]byte(stream))
+	if r.SessionID != "g" || !r.ReachedModel || r.Message != "done" || strings.Join(r.ToolUses, ",") != "search_replace" {
+		t.Errorf("run = %+v", r)
+	}
+	path := filepath.Join(t.TempDir(), "stream.jsonl")
+	os.WriteFile(path, []byte(stream), 0o644)
+	if n := (grokBuild{}).outputTokens(t, []string{path}); n != 436 {
+		t.Errorf("output tokens = %d, want 436", n)
+	}
+	if got := strings.Join((grokBuild{}).writes(t, path), ""); got != "b" {
+		t.Errorf("writes = %q", got)
+	}
+	failed := parseGrokStream([]byte(`{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":""}`))
+	if failed.ReachedModel || !failed.IsError {
+		t.Errorf("failed run = %+v", failed)
+	}
+}

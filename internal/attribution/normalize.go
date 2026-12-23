@@ -40,6 +40,9 @@ func normalize(s string) string {
 	return strings.TrimRight(out, ",;")
 }
 
+// Normalize is the form of a line that formatters can't change (see normalize).
+func Normalize(line string) string { return normalize(line) }
+
 // trivialChars is the minimum number of identifier characters for a line to
 // count as evidence on its own. Lines like `}`, `});` or `fi` occur everywhere,
 // so matching them says nothing about where a hunk landed.

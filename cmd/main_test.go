@@ -15,6 +15,7 @@ import (
 // that need one of these set their own with t.Setenv.
 func TestMain(m *testing.M) {
 	startBackgroundProcess = func(string, bool) {}
+	startDelayedProcess = func(string) {}
 	home, err := os.MkdirTemp("", "swarmia-cli-test-home-")
 	if err != nil {
 		panic(err)
@@ -35,7 +36,6 @@ func TestMain(m *testing.M) {
 		os.Unsetenv(k)
 	}
 	os.Unsetenv("COPILOT_PROJECT_DIR")
-	os.Unsetenv("GROK_HOOK_EVENT")
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

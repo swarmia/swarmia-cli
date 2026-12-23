@@ -31,7 +31,7 @@ const Retention = 30 * 24 * time.Hour
 // an older binary can drop at little cost, such as LastBatch, Failed or
 // ShellUnrecordedRecent, needs no bump, so older binaries keep folding the
 // session.
-const SessionFormat = 9 // 2: tools carry status and exit_code; 3: edits, commits and AI lines carry their worktree; 4: prompts become turns, with their end and the agent's reply; 5: sessions can be partial; 6: usage records the session start it skips lines before; 7: sessions carry their wrapper; 8: deliveries list the CLI versions that sent them; 9: sessions note their worktrees, and can be GitHub Copilot's
+const SessionFormat = 9 // 2: tools carry status and exit_code; 3: edits, commits and AI lines carry their worktree; 4: prompts become turns, with their end and the agent's reply; 5: sessions can be partial; 6: usage records the session start it skips lines before; 7: sessions carry their wrapper; 8: deliveries list the CLI versions that sent them; 9: sessions of GitHub Copilot and Grok Build, whose usage hooks can report and whose edits can be unrecorded, edits whose hunks don't repeat what they replaced, and notes on worktrees
 
 // Store keeps one JSON file per session under Dir. Files are owner-only: they
 // hold prompts and the agent's code.
@@ -377,6 +377,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 		id    string // its session's
 		leave bool   // for a newer swarmia-cli or a later run to fold
 	}
+	parents := grokParents(byID)
 	var all []logLine
 	var recs []events.Record
 	touched := map[string]bool{}
@@ -390,7 +391,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			}
 			continue
 		}
-		id := agent.RecordSessionID(rec.Agent, rec.Event)
+		id := parents.RecordSessionID(rec.Agent, rec.Event)
 		leave := rec.Newer() || newer[id]
 		if !leave && st.leftInPlace[safeFileName(id)] {
 			if at, err := time.Parse(time.RFC3339, rec.LoggedAt); err == nil && now.Sub(at) > Retention {
@@ -420,7 +421,7 @@ func foldLog(path string, st *Store, byID map[string]*Session, newer map[string]
 			s.LastRecord = ""
 		}
 	}
-	failed := Fold(byID, recs, fallbackRoot)
+	failed := fold(byID, recs, fallbackRoot, parents)
 	for id := range touched {
 		if s, ok := byID[id]; ok && !failed[id] {
 			s.LastBatch = batchID(own[id])

@@ -54,6 +54,8 @@ type Agent struct {
 	// copilot is set for GitHub Copilot, whose Claude-shaped payloads differ
 	// in the details (see parseCopilot).
 	copilot bool
+	// parse reads a payload that isn't Claude-shaped, instead of Parse.
+	parse func(payload []byte) (Event, bool)
 }
 
 var ClaudeCode = &Agent{
@@ -138,7 +140,8 @@ func copilotHome() (string, error) {
 
 // IsCopilotPayload reports whether a hook payload came from GitHub Copilot.
 // Copilot runs a repository's Claude Code hooks too, sending them its own
-// payloads, which carry a timestamp that Claude Code's lack.
+// payloads, which carry a timestamp that Claude Code's lack. So do the grok CLI's:
+// check IsCursorPayload first.
 func IsCopilotPayload(payload []byte) bool {
 	var p struct {
 		HookEventName string `json:"hook_event_name"`
@@ -183,7 +186,7 @@ func claudeConfigDir() (string, error) {
 }
 
 // All lists the supported agents.
-var All = []*Agent{ClaudeCode, Codex, Copilot}
+var All = []*Agent{ClaudeCode, Codex, Copilot, Cursor}
 
 // Lookup returns the agent with the given name, or nil.
 func Lookup(name string) *Agent {
@@ -219,12 +222,30 @@ type Event struct {
 	Prompt string
 	// Injected is set for a prompt the agent submitted itself, not the person.
 	Injected bool
+	// TurnID identifies the turn a prompt starts or a Stop ends, if the agent says.
+	TurnID string
+	// FollowUp is set on the end of a turn that a stop hook's reply started.
+	FollowUp bool
+	// At is when the grok CLI sent the event, more exact than the log's whole seconds.
+	At time.Time
+	// Subagent is set on the events of a Grok Build subagent, part of its parent's session.
+	Subagent bool
+	// SubagentID is that subagent's own session id. The parent its payload names, now
+	// SessionID, can be a subagent too (see GrokParents).
+	SubagentID string
+	// SubagentDir is set instead if the payload is a subagent's but doesn't name the parent:
+	// where grok stores the subagent's session (see GrokParents).
+	SubagentDir string
 	// Response is the agent's final reply in a turn, on a Stop event.
 	Response string
 	// ReplyKey, on a Stop event whose payload doesn't carry the reply,
 	// identifies the turn's end in the agent's transcript, where the reply is
 	// found later (see usage.Tracker.TakeReply).
 	ReplyKey string
+	// Usage is what the turn consumed, on the end of one whose payload says so.
+	Usage *usage.Totals
+	// MayBeLast is set on a turn's end in an app that may never report the session's.
+	MayBeLast bool
 	// Tool is the tool call a tool event is about.
 	Tool Tool
 }
@@ -241,9 +262,18 @@ type Tool struct {
 	// e.g. "db-migration" or "plugin:name". Its arguments aren't kept: they
 	// are free text, like a prompt.
 	Skill string
-	// Edits is set for the agent's file-editing tools, whose payloads carry
-	// the edits (see Agent.Edits).
+	// Edits is set for the agent's file-editing tools. Their payloads carry the
+	// edits (see Agent.Edits), but some lack whole lines or the old text (see SaveBefore).
 	Edits bool
+	// SaveBefore is set for tools that edit files, or may, whose payloads may not say
+	// which lines changed: log-hook finds them by the file's content from before the call.
+	SaveBefore bool
+	// Content is the whole file such a tool writes, or Replace the text it replaces.
+	// Both are nil if the payload has them cut short.
+	Content *string
+	Replace *Replacement
+	// BeforeUnknown is set on an edit whose payload doesn't say what it replaced.
+	BeforeUnknown bool
 	// Shell is set for shell tools, whose changes are found by snapshotting
 	// the worktree around the call.
 	Shell bool
@@ -256,6 +286,12 @@ type Tool struct {
 	// reports it. Successful calls have none: an agent may count some
 	// nonzero exits (grep finding nothing) as success.
 	ExitCode *int
+}
+
+// Replacement is a replacement of text in a file: its first occurrence, or All.
+type Replacement struct {
+	Old, New string
+	All      bool
 }
 
 // Tool call statuses.
@@ -271,6 +307,9 @@ var exitCodeRE = regexp.MustCompile(`^Exit code (-?\d+)`)
 
 // Parse reads a hook payload. ok is false if it isn't a JSON object.
 func (a *Agent) Parse(payload []byte) (ev Event, ok bool) {
+	if a.parse != nil {
+		return a.parse(payload)
+	}
 	var p struct {
 		HookEventName  string          `json:"hook_event_name"`
 		SessionID      string          `json:"session_id"`
@@ -322,6 +361,9 @@ func (a *Agent) Parse(payload []byte) (ev Event, ok bool) {
 		}
 	}
 	if a.copilot {
+		if in := p.ToolInput; ev.Tool.Edits && in.OldStr != "" {
+			ev.Tool.SaveBefore, ev.Tool.Replace = true, &Replacement{Old: string(in.OldStr), New: string(in.NewStr)}
+		}
 		parseCopilot(&ev, p.ToolInput.Mode == "async", p.ToolResult, p.ParentAgentID, p.Timestamp)
 	}
 	return ev, true
@@ -333,8 +375,10 @@ type toolInput struct {
 	Command  textOrNone `json:"command"`
 	Skill    textOrNone `json:"skill"`
 	// Copilot's
-	Path string `json:"path"`
-	Mode string `json:"mode"`
+	Path   string     `json:"path"`
+	Mode   string     `json:"mode"`
+	OldStr textOrNone `json:"old_str"`
+	NewStr textOrNone `json:"new_str"`
 }
 
 // UnmarshalJSON reads a tool input that isn't an object (Copilot sends a
@@ -417,15 +461,23 @@ func lastMatch(re *regexp.Regexp, s string) []int {
 }
 
 // RecordSessionID returns the session a record belongs to, without parsing
-// the rest of the event. Copilot subagents belong to their parent session.
-func RecordSessionID(agentName string, payload []byte) string {
+// the rest of the event. Copilot's and grok's subagents belong to their parent
+// session.
+func (g *GrokParents) RecordSessionID(agentName string, payload []byte) string {
 	var p struct {
-		SessionID     string `json:"session_id"`
-		ParentAgentID string `json:"parent_agent_id"`
+		SessionID      string `json:"session_id"`
+		ParentAgentID  string `json:"parent_agent_id"`
+		AgentType      string `json:"agent_type"`
+		TranscriptPath string `json:"transcript_path"`
 	}
 	_ = json.Unmarshal(payload, &p)
-	if agentName == Copilot.Name {
+	switch OfRecord(agentName) {
+	case Copilot:
 		return copilotSessionID(p.SessionID, p.ParentAgentID)
+	case Cursor:
+		ev := cursorSession(p.SessionID, p.ParentAgentID, p.AgentType, p.TranscriptPath)
+		g.Resolve(&ev)
+		return ev.SessionID
 	}
 	return p.SessionID
 }

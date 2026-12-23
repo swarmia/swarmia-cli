@@ -123,6 +123,7 @@ type Outcome struct {
 	// keep their old Delivery, so an unchanged one isn't sent again.
 	Unanswered int
 	Skipped    string // why nothing was attempted, if so
+	BackingOff bool   // it was skipped because of an earlier failure
 }
 
 // state is the backoff bookkeeping kept across runs.
@@ -188,6 +189,7 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 		return out, nil
 	}
 	if !opts.Force && opts.Now.Before(st.NextAttempt) {
+		out.BackingOff = true
 		out.Skipped = fmt.Sprintf("backing off until %s after: %s", st.NextAttempt.Local().Format(time.DateTime), st.LastError)
 		return out, nil
 	}

@@ -40,7 +40,9 @@ var installCmd = &cobra.Command{
 	Long: "install detects which supported coding agents are configured in this repository\n" +
 		"(Claude Code, via a .claude directory; Codex, via a .codex directory; GitHub\n" +
 		"Copilot, via .github/hooks, .github/copilot or .github/copilot-instructions.md)\n" +
-		"and adds the Swarmia hooks to each one's settings.\n\n" +
+		"and adds the Swarmia hooks to each one's settings. Grok Build (formerly Cursor)\n" +
+		"runs Claude Code's hooks, so it needs a .claude directory; in the grok CLI, trust\n" +
+		"the folder with /hooks-trust.\n\n" +
 		"It is idempotent: hooks already present are left alone, and unrelated settings and\n" +
 		"hooks are preserved. Hooks for subcommands that no longer exist (process-logs) are\n" +
 		"removed. Codex hooks installed without a name (statusMessage) get one, and Claude\n" +
@@ -261,6 +263,10 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 
 	if detected == 0 {
 		fmt.Fprintln(out, "No supported coding agents detected in this repo. Nothing to do.")
+		if _, err := os.Stat(filepath.Join(repoDir, agent.Cursor.ConfigDir)); err == nil {
+			fmt.Fprintln(out, "Grok Build (formerly Cursor) runs Claude Code's hooks: create a .claude directory and run install again.\n"+
+				"  In the grok CLI, each developer then trusts the folder with /hooks-trust.")
+		}
 	}
 	for _, rel := range mixedHooks {
 		fmt.Fprintf(out, "Warning: %s runs swarmia-cli from $PATH for some events and another way for others, so where only one works, those events aren't logged.\n"+

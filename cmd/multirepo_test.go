@@ -277,8 +277,21 @@ func TestSendWithTokenInParentDirectory(t *testing.T) {
 	agentWritesAndCommits(t, b, filepath.Join(b, "b.go"), "var b = \"from the agent\"\n")
 	agentWritesAndCommits(t, client, filepath.Join(client, "c.go"), "var c = \"from the agent\"\n")
 
+	opts, _, err := processOptions("", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendDryRun = true
+	t.Cleanup(func() { sendDryRun = false })
+	if err := sendCmd.RunE(sendCmd, nil); err != nil || !resendDue(opts.StateDir, time.Now()) {
+		t.Fatalf("a dry run counts as a run that sent (%v)", err)
+	}
+	sendDryRun = false
 	if err := sendCmd.RunE(sendCmd, nil); err != nil {
 		t.Fatal(err)
+	}
+	if resendDue(opts.StateDir, time.Now()) {
+		t.Error("a run is due right after send, which would hold back the sessions just sent")
 	}
 	want := map[string][]string{dirToken: {"github.com/acme/a,github.com/acme/b,github.com/acme/client"}}
 	if !reflect.DeepEqual(in.got, want) {

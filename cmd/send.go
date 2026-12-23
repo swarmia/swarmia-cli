@@ -47,6 +47,9 @@ var sendCmd = &cobra.Command{
 		if w := cfg.TokenWarning(); w != "" {
 			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s.\n", w)
 		}
+		if !sendDryRun { // as process does: log-hook times a session's resend by it
+			opts.Locked = func() { markRunStarted(opts.StateDir, opts.Now) }
+		}
 		var outcome deliver.Outcome
 		var pending int
 		opts.AfterAttribute = func(sessions []*report.Session) error {
