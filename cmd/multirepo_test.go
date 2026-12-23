@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/swarmia/swarmia-cli/internal/agent"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
@@ -180,7 +182,9 @@ func TestReportOfSessionEditingSibling(t *testing.T) {
 type ingest struct {
 	mu  sync.Mutex
 	got map[string][]string // token -> repos, per session
-	srv *httptest.Server
+	// sent are the payloads, in order.
+	sent []payload.Payload
+	srv  *httptest.Server
 }
 
 func newIngest(t *testing.T) *ingest {
@@ -205,6 +209,7 @@ func newIngest(t *testing.T) *ingest {
 				repos = append(repos, repo.Repo)
 			}
 			in.got[token] = append(in.got[token], strings.Join(repos, ","))
+			in.sent = append(in.sent, s)
 		}
 		w.WriteHeader(http.StatusAccepted)
 	}))
@@ -580,5 +585,381 @@ func TestBackgroundRunLogsBrokenConfigOnce(t *testing.T) {
 	run()
 	if n := strings.Count(run(), " config_unreadable: "); n != 1 {
 		t.Errorf("config_unreadable logged %d times over two runs, want once", n)
+	}
+}
+
+// inBackground makes the test's process runs background ones, and hooks start none.
+func inBackground(t *testing.T) {
+	background := startBackgroundProcess
+	startBackgroundProcess = func(string, bool) {}
+	processBackground = true
+	t.Cleanup(func() {
+		startBackgroundProcess, processBackground = background, false
+		errlog.Setup("", "", "")
+		debug.SetCrashOutput(nil, debug.CrashOptions{})
+	})
+}
+
+// A worktree's repository and its prompt setting are known from before it was removed:
+// what was withheld stays so, and the session keeps what the agent did there.
+func TestSessionOfRemovedWorktrees(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		started, edited string // worktrees: "app" is the main one
+		optedOut        string // whose own configuration withholds prompts
+		withheld        bool
+	}{
+		{"both removed", "w1", "w2", "", false},
+		{"the one it edited in removed", "app", "w2", "", false},
+		{"the one it started in had opted out", "w1", "w1", "w1", true},
+		{"the one it edited in had opted out", "app", "w2", "w2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, base := newIngest(t), tempDir(t)
+			repo := newRepoAt(t, filepath.Join(base, "app"))
+			configure(t, repo, in.srv.URL, "tok")
+			for _, w := range []string{"w1", "w2"} {
+				git(t, repo, "worktree", "add", "-q", filepath.Join(base, w))
+			}
+			if tc.optedOut != "" {
+				writeFile(t, filepath.Join(base, tc.optedOut, ".swarmia.json"), fmt.Sprintf(`{"token":"tok","endpoint":%q,"prompts":false}`, in.srv.URL))
+			}
+			inBackground(t)
+			started, edited := filepath.Join(base, tc.started), filepath.Join(base, tc.edited)
+			projectIn(t, started)
+			hook(t, map[string]any{"session_id": "s", "hook_event_name": "UserPromptSubmit", "cwd": started, "prompt": "the prompt"})
+			file := filepath.Join(edited, "a.go")
+			hook(t, map[string]any{"session_id": "s", "hook_event_name": "PostToolUse", "cwd": started, "tool_name": "Write", "tool_use_id": "u",
+				"tool_input": map[string]any{"file_path": file, "content": "var a = 1\nvar b = 2\n"}, "tool_response": map[string]any{"filePath": file}})
+			hook(t, map[string]any{"session_id": "s", "hook_event_name": "SessionEnd", "cwd": started})
+			run := func() payload.Payload {
+				t.Helper()
+				if err := processCmd.RunE(processCmd, nil); err != nil {
+					t.Fatal(err)
+				}
+				if len(in.sent) == 0 {
+					t.Fatal("nothing sent")
+				}
+				return in.sent[len(in.sent)-1]
+			}
+			run()
+			for _, w := range []string{"w1", "w2"} {
+				git(t, repo, "worktree", "remove", "--force", filepath.Join(base, w))
+			}
+			t.Setenv("CLAUDE_PROJECT_DIR", repo)
+			for _, when := range []string{"before", "after"} { // before and after the session goes on
+				sent := len(in.sent)
+				p := run()
+				if when == "after" && len(in.sent) == sent {
+					t.Error("not sent again")
+				}
+				if len(p.Repos) != 1 || p.Repos[0].AILines != 2 || p.PromptsWithheld != tc.withheld || (p.Turns[0].Prompt == "") != tc.withheld {
+					t.Errorf("%s more events: repos %+v, withheld %v, prompt %q", when, p.Repos, p.PromptsWithheld, p.Turns[0].Prompt)
+				}
+				hook(t, map[string]any{"session_id": "s", "hook_event_name": "UserPromptSubmit", "cwd": repo, "prompt": "another"})
+				hook(t, map[string]any{"session_id": "s", "hook_event_name": "SessionEnd", "cwd": repo})
+			}
+		})
+	}
+}
+
+// endAndRun ends the session in dir, runs process there, and returns what that sent.
+func endAndRun(t *testing.T, in *ingest, dir string) []payload.Payload {
+	t.Helper()
+	t.Setenv("CLAUDE_PROJECT_DIR", dir)
+	sent := len(in.sent)
+	// Unlike any other within the same second, which would count as a copy.
+	hook(t, map[string]any{"hook_event_name": "SessionEnd", "cwd": dir, "reason": fmt.Sprint(time.Now().UnixNano())})
+	if err := processCmd.RunE(processCmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	return in.sent[sent:]
+}
+
+func prompt(t *testing.T, dir, text string) {
+	t.Helper()
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "cwd": dir, "prompt": text})
+}
+
+// writes is the agent writing a file, also in a worktree that is about to be removed.
+func writes(t *testing.T, cwd, file, content string) {
+	t.Helper()
+	hook(t, map[string]any{"hook_event_name": "PostToolUse", "cwd": cwd, "tool_name": "Write",
+		"tool_input": map[string]any{"file_path": file, "content": content}, "tool_response": map[string]any{"filePath": file}})
+}
+
+// A session whose worktree was removed before any run goes on in the main one, and each
+// run sends what is new.
+func TestSessionGoesOnAfterItsWorktreeWasRemoved(t *testing.T) {
+	for _, bare := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bare %v", bare), func(t *testing.T) {
+			in, base := newIngest(t), tempDir(t)
+			repo, first, next := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, "first"), filepath.Join(base, "app")
+			configure(t, repo, in.srv.URL, "tok")
+			if bare {
+				repo, next = filepath.Join(base, "bare"), filepath.Join(base, "next")
+				git(t, base, "clone", "-q", "--bare", filepath.Join(base, "app"), repo)
+				git(t, repo, "remote", "set-url", "origin", "https://github.com/acme/app.git")
+				git(t, repo, "worktree", "add", "-q", next)
+			}
+			git(t, repo, "worktree", "add", "-q", first)
+			inBackground(t)
+			projectIn(t, first)
+			prompt(t, first, "one")
+			writes(t, first, filepath.Join(next, "a.go"), "var a = 1\n")
+			git(t, repo, "worktree", "remove", "--force", first)
+			for n := 1; n <= 3; n++ {
+				p := endAndRun(t, in, next)
+				if len(p) != 1 || len(p[0].Turns) != n || !p[0].PromptsWithheld || len(p[0].Repos) != 1 || p[0].Repos[0].Repo != "github.com/acme/app" {
+					t.Fatalf("run %d sent %+v, want %d turn(s) in one repository, without prompts", n, p, n)
+				}
+				prompt(t, next, "more")
+			}
+		})
+	}
+}
+
+// What the agent rewrote in a worktree inside the clone, after the last run that saw it,
+// counts once.
+func TestEditInRemovedWorktreeInsideTheClone(t *testing.T) {
+	for _, dir := range []string{"app/.claude/worktrees/wt", "wt"} {
+		t.Run(dir, func(t *testing.T) {
+			in, base := newIngest(t), tempDir(t)
+			repo, worktree := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, dir)
+			configure(t, repo, in.srv.URL, "tok")
+			git(t, repo, "worktree", "add", "-q", worktree)
+			inBackground(t)
+			projectIn(t, repo)
+			file := filepath.Join(worktree, "a.go")
+			prompt(t, repo, "write it")
+			writes(t, repo, file, "a := 1\nb := 2\n")
+			endAndRun(t, in, repo)
+			writes(t, repo, file, "a := 1\nb := 2\nc := 3\n")
+			git(t, repo, "worktree", "remove", "--force", worktree)
+			if p := endAndRun(t, in, repo); len(p) != 1 || p[0].Repos[0].AILines != 3 || p[0].Tools[1].File != "a.go" {
+				t.Errorf("sent %+v, want 3 lines", p)
+			}
+		})
+	}
+}
+
+// The developer's own setting applies while it is set, not to a worktree removed later.
+func TestOwnOptOutIsNotTheWorktrees(t *testing.T) {
+	in, base := newIngest(t), tempDir(t)
+	repo, worktree := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, "wt")
+	configure(t, repo, in.srv.URL, "tok")
+	git(t, repo, "worktree", "add", "-q", worktree)
+	inBackground(t)
+	projectIn(t, repo)
+	prompt(t, repo, "the prompt")
+	writes(t, repo, filepath.Join(worktree, "a.go"), "var a = 1\n")
+	t.Setenv("SWARMIA_PROMPTS", "0")
+	if p := endAndRun(t, in, repo); len(p) != 1 || !p[0].PromptsWithheld {
+		t.Errorf("with SWARMIA_PROMPTS=0: %+v", p)
+	}
+	os.Unsetenv("SWARMIA_PROMPTS")
+	git(t, repo, "worktree", "remove", "--force", worktree)
+	if p := endAndRun(t, in, repo); len(p) != 1 || p[0].PromptsWithheld {
+		t.Errorf("without it: %+v", p)
+	}
+}
+
+// A clone's origin can be added after a worktree of it is removed.
+func TestOriginAddedAfterWorktreeRemoved(t *testing.T) {
+	in, base := newIngest(t), tempDir(t)
+	repo, worktree := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, "wt")
+	configure(t, repo, in.srv.URL, "tok")
+	origin := git(t, repo, "remote", "get-url", "origin")
+	git(t, repo, "remote", "remove", "origin")
+	git(t, repo, "worktree", "add", "-q", worktree)
+	inBackground(t)
+	projectIn(t, worktree)
+	prompt(t, worktree, "the prompt")
+	if p := endAndRun(t, in, worktree); len(p) != 0 {
+		t.Errorf("sent %+v without an origin", p)
+	}
+	git(t, repo, "worktree", "remove", "--force", worktree)
+	git(t, repo, "remote", "add", "origin", origin)
+	if p := endAndRun(t, in, repo); len(p) != 1 || p[0].PromptsWithheld || p[0].Repos[0].Repo != "github.com/acme/app" {
+		t.Errorf("sent %+v", p)
+	}
+}
+
+// A file left in the directory of the removed worktree doesn't keep a run there from
+// finding the configuration.
+func TestRunWhereAWorktreeWasRemoved(t *testing.T) {
+	in, base := newIngest(t), tempDir(t)
+	repo, worktree := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, "wt")
+	configure(t, repo, in.srv.URL, "tok")
+	git(t, repo, "worktree", "add", "-q", worktree)
+	inBackground(t)
+	projectIn(t, worktree)
+	prompt(t, worktree, "the prompt")
+	hook(t, map[string]any{"hook_event_name": "SessionEnd", "cwd": worktree})
+	log, err := eventsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "worktree", "remove", "--force", worktree)
+	writeFile(t, filepath.Join(worktree, "server.log"), "")
+	processFile = log
+	t.Cleanup(func() { processFile = "" })
+	if err := processCmd.RunE(processCmd, nil); err != nil || len(in.sent) != 1 {
+		t.Errorf("sent %+v, %v", in.sent, err)
+	}
+}
+
+// Every run notes the worktrees' prompt settings, also one that can't deliver.
+func TestOptOutSeenWhileNotDelivering(t *testing.T) {
+	for _, why := range []string{"backing off", "no token"} {
+		t.Run(why, func(t *testing.T) {
+			in, base := newIngest(t), tempDir(t)
+			repo, worktree := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, "wt")
+			configure(t, repo, in.srv.URL, "tok")
+			git(t, repo, "worktree", "add", "-q", worktree)
+			writeFile(t, filepath.Join(worktree, ".swarmia.json"), fmt.Sprintf(`{"token":"tok","endpoint":%q,"prompts":false}`, in.srv.URL))
+			inBackground(t)
+			projectIn(t, repo)
+			file := filepath.Join(worktree, "a.go")
+			hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "cwd": repo, "prompt": "the prompt"})
+			hook(t, map[string]any{"hook_event_name": "PostToolUse", "cwd": repo, "tool_name": "Write", "tool_use_id": "u",
+				"tool_input": map[string]any{"file_path": file, "content": "var a = 1\n"}, "tool_response": map[string]any{"filePath": file}})
+			hook(t, map[string]any{"hook_event_name": "SessionEnd", "cwd": repo})
+			log, err := eventsPath("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			undo := func() { os.Remove(filepath.Join(filepath.Dir(log), "delivery.json")) }
+			if why == "backing off" {
+				writeFile(t, filepath.Join(filepath.Dir(log), "delivery.json"),
+					fmt.Sprintf(`{"failures":3,"next_attempt":%q,"last_error":"x"}`, time.Now().Add(time.Hour).Format(time.RFC3339)))
+			} else {
+				config, err := os.ReadFile(filepath.Join(repo, ".swarmia.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(repo, ".swarmia.json"), "{}")
+				undo = func() { writeFile(t, filepath.Join(repo, ".swarmia.json"), string(config)) }
+			}
+			run := func() {
+				if err := processCmd.RunE(processCmd, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if run(); len(in.sent) != 0 {
+				t.Fatalf("sent %+v", in.sent)
+			}
+			git(t, repo, "worktree", "remove", "--force", worktree)
+			undo()
+			if run(); len(in.sent) != 1 || !in.sent[0].PromptsWithheld || in.sent[0].Turns[0].Prompt != "" {
+				t.Errorf("sent %+v, want one session with its prompts withheld", in.sent)
+			}
+		})
+	}
+}
+
+// A hook notes that a worktree opted out, as it may be removed before a run sees it.
+func TestOptOutOfWorktreeRemovedBeforeAnyRun(t *testing.T) {
+	for _, tc := range []struct{ tool, in string }{{"Write", "wt"}, {"Read", "wt"}, {"Write", "."}} {
+		t.Run(tc.tool+" with the file in "+tc.in, func(t *testing.T) {
+			tool, base, dir := tc.tool, tempDir(t), tempDir(t)
+			app, lib := newRepoAt(t, filepath.Join(base, "app")), newRepoAt(t, filepath.Join(base, "lib"))
+			projectIn(t, app)
+			worktree := filepath.Join(dir, "wt")
+			git(t, lib, "worktree", "add", "-q", worktree)
+			writeFile(t, filepath.Join(dir, tc.in, ".swarmia.json"), `{"prompts":false}`)
+			hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "cwd": app, "prompt": "the prompt"})
+			hook(t, map[string]any{"hook_event_name": "PostToolUse", "cwd": app, "tool_name": tool, "tool_use_id": "u",
+				"tool_input": map[string]any{"file_path": filepath.Join(worktree, "a.go"), "content": "var a = 1\n"}})
+			git(t, lib, "worktree", "remove", "--force", worktree)
+			if p := reportPayloads(t); len(p) != 1 || !p[0].PromptsWithheld || p[0].Turns[0].Prompt != "" {
+				t.Errorf("payloads %+v", p)
+			}
+		})
+	}
+}
+
+// A patch names its files inside.
+func TestOptOutOfWorktreeAPatchChanges(t *testing.T) {
+	for agentName, input := range map[string]func(patch string) any{
+		"codex":   func(patch string) any { return map[string]any{"command": patch} },
+		"copilot": func(patch string) any { return patch },
+	} {
+		t.Run(agentName, func(t *testing.T) {
+			base := tempDir(t)
+			app, worktree := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, "wt")
+			projectIn(t, app)
+			git(t, app, "worktree", "add", "-q", worktree)
+			writeFile(t, filepath.Join(worktree, ".swarmia.json"), `{"prompts":false}`)
+			logAgent = agentName
+			t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+			tool := map[string]string{"codex": "apply_patch", "copilot": "Edit"}[agentName]
+			hook(t, map[string]any{"hook_event_name": "PostToolUse", "cwd": app, "tool_name": tool, "tool_use_id": "u",
+				"tool_input": input("*** Begin Patch\n*** Add File: ../wt/a.go\n+var a = 1\n*** End Patch\n")})
+			log, err := eventsPath("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			recs, err := events.ReadFile(log)
+			if err != nil || len(recs) != 1 || recs[0].PromptsOff[worktree] == "" {
+				t.Errorf("logged %+v, %v", recs, err)
+			}
+		})
+	}
+}
+
+// What is known about a worktree isn't replaced by what a run sees while it is being removed.
+func TestWorktreeHalfRemoved(t *testing.T) {
+	base := tempDir(t)
+	app, lib := newRepoAt(t, filepath.Join(base, "app")), newRepoAt(t, filepath.Join(base, "lib"))
+	projectIn(t, app)
+	worktree := filepath.Join(base, "wt")
+	git(t, lib, "worktree", "add", "-q", worktree)
+	writeFile(t, filepath.Join(worktree, ".swarmia.json"), `{"prompts":false}`)
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "cwd": app, "prompt": "the prompt"})
+	agentWritesAndCommits(t, app, filepath.Join(app, "app.go"), "var app = \"from the agent\"\n")
+	pushed(t, app)
+	agentWritesAndCommits(t, worktree, filepath.Join(worktree, "lib.go"), "var lib = \"from the agent\"\n")
+	git(t, worktree, "update-ref", "refs/remotes/origin/wt", "HEAD")
+	check := func(when string) {
+		t.Helper()
+		p := reportPayloads(t)
+		if len(p) != 1 || len(p[0].Repos) != 2 || len(p[0].Commits) != 2 || !p[0].PromptsWithheld || p[0].Turns[0].Prompt != "" {
+			t.Errorf("%s: %+v", when, p)
+		}
+	}
+	check("complete")
+	if err := os.Remove(filepath.Join(worktree, ".swarmia.json")); err != nil {
+		t.Fatal(err)
+	}
+	check("its configuration removed")
+	admin := filepath.Join(lib, ".git", "worktrees", "wt")
+	if err := os.Rename(admin, admin+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	check("unreadable for git")
+	if err := os.RemoveAll(worktree); err != nil {
+		t.Fatal(err)
+	}
+	check("removed")
+}
+
+// The developer can opt back in while the worktree is there.
+func TestWorktreeOptsBackIn(t *testing.T) {
+	for _, in := range []string{"app", "."} {
+		t.Run("file in "+in, func(t *testing.T) {
+			base := tempDir(t)
+			repo := newRepoAt(t, filepath.Join(base, "app"))
+			projectIn(t, repo)
+			for _, withheld := range []bool{true, false} {
+				writeFile(t, filepath.Join(base, in, ".swarmia.json"), fmt.Sprintf(`{"prompts":%v}`, !withheld))
+				hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "cwd": repo, "prompt": "the prompt"})
+				hook(t, map[string]any{"hook_event_name": "PostToolUse", "cwd": repo, "tool_name": "Read", "tool_use_id": "u",
+					"tool_input": map[string]any{"file_path": filepath.Join(repo, "a.go")}})
+				if p := reportPayloads(t); len(p) != 1 || p[0].PromptsWithheld != withheld {
+					t.Errorf("withheld should be %v: %+v", withheld, p)
+				}
+			}
+		})
 	}
 }

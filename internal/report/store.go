@@ -31,7 +31,7 @@ const Retention = 30 * 24 * time.Hour
 // an older binary can drop at little cost, such as LastBatch, Failed or
 // ShellUnrecordedRecent, needs no bump, so older binaries keep folding the
 // session.
-const SessionFormat = 9 // 2: tools carry status and exit_code; 3: edits, commits and AI lines carry their worktree; 4: prompts become turns, with their end and the agent's reply; 5: sessions can be partial; 6: usage records the session start it skips lines before; 7: sessions carry their wrapper; 8: deliveries list the CLI versions that sent them; 9: sessions can be GitHub Copilot's
+const SessionFormat = 9 // 2: tools carry status and exit_code; 3: edits, commits and AI lines carry their worktree; 4: prompts become turns, with their end and the agent's reply; 5: sessions can be partial; 6: usage records the session start it skips lines before; 7: sessions carry their wrapper; 8: deliveries list the CLI versions that sent them; 9: sessions note their worktrees, and can be GitHub Copilot's
 
 // Store keeps one JSON file per session under Dir. Files are owner-only: they
 // hold prompts and the agent's code.
@@ -266,7 +266,8 @@ type ProcessOptions struct {
 	Wait bool
 	Now  time.Time
 	// AfterAttribute, if set, runs on the up-to-date sessions while the lock
-	// is still held, before they are saved — delivery hooks in here.
+	// is still held, and what it changes in them is saved — delivery hooks in
+	// here.
 	AfterAttribute func([]*Session) error
 	// Locked, if set, runs as soon as the run holds the lock.
 	Locked func()
@@ -315,12 +316,20 @@ func Process(opts ProcessOptions) (ProcessResult, error) {
 	sessions, res.Pruned = st.Prune(sessions, opts.Now)
 	UpdateUsage(sessions, opts.Now)
 	awaitReplies(sessions, opts.Now)
+	if opts.Worktree != nil {
+		noteWorktrees(sessions, opts.Options)
+	}
 	if err := Attribute(sessions, opts.Options, opts.Now); err != nil {
 		return res, err
 	}
 	res.Sessions = sessions
 	var hookErr error
 	if opts.AfterAttribute != nil {
+		// Once they are sent, the next run can't find out again what they did in a
+		// worktree removed meanwhile.
+		if err := st.Save(sessions...); err != nil {
+			return res, err
+		}
 		hookErr = opts.AfterAttribute(sessions)
 	}
 	saveErr := st.Save(sessions...)

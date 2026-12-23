@@ -62,6 +62,10 @@ type Record struct {
 	// was snapshotted in (see snapshot.Scope): its changes anywhere else went
 	// unrecorded.
 	Snapshotted []string `json:"snapshotted,omitempty"`
+	// PromptsOff has the worktrees the event is about in which prompts are withheld, each
+	// with the file that says so (see config.OptOutFile): one may be removed before a run
+	// sees it. Older binaries ignore it.
+	PromptsOff map[string]string `json:"prompts_off,omitempty"`
 	// AgentWrapper is the app the agent runs in (see agent.Wrapper).
 	// Older binaries ignore it, losing only that.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`

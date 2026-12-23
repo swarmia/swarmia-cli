@@ -81,7 +81,7 @@ func repoKey(dir string) string {
 
 // repoStateDir is <stateBase>/repos/<id> for the repository enclosing dir, where
 // id is a short hash of repoKey. A repo.json inside records which repo it is,
-// for humans browsing the state directory.
+// for humans browsing the state directory and for cloneDir.
 func repoStateDir(dir string) (string, error) {
 	base, err := stateBaseDir()
 	if err != nil {
@@ -90,6 +90,30 @@ func repoStateDir(dir string) (string, error) {
 	key := repoKey(dir)
 	sum := sha256.Sum256([]byte(key))
 	return filepath.Join(base, "repos", hex.EncodeToString(sum[:8])), nil
+}
+
+// cloneDir is the repoKey that stateDir is for, from its repo.json: a clone's git common
+// dir, or a directory that isn't in a repository. "" if it can't be read.
+func cloneDir(stateDir string) string {
+	var meta struct {
+		Repo string `json:"repo"`
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, "repo.json"))
+	if err != nil || json.Unmarshal(data, &meta) != nil {
+		return ""
+	}
+	return meta.Repo
+}
+
+// mainWorktree finds the main worktree of the clone whose state is in stateDir. ok is
+// false if there's none, as for a bare repository.
+func mainWorktree(stateDir string) (repo gitrepo.Repo, ok bool) {
+	dir := cloneDir(stateDir)
+	if filepath.Base(dir) != ".git" {
+		return gitrepo.Repo{}, false
+	}
+	repo, err := gitrepo.Find(filepath.Dir(dir))
+	return repo, err == nil && repo.CommonDir == dir
 }
 
 // ensureRepoStateDir creates the repo's state directory (and its repo.json) if

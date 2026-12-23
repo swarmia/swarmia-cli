@@ -604,3 +604,20 @@ func TestTyped(t *testing.T) {
 		}
 	}
 }
+
+// A session whose worktree was removed before anything was noted about it is sent as the
+// clone's, with its prompts withheld.
+func TestBuildOfRemovedWorktree(t *testing.T) {
+	ctx := contextFor(map[string]RepoInfo{"/src/app": app})
+	ctx.Gone = func(string) bool { return true }
+	s := session()
+	if p, ok := Build(s, ctx); !ok || p.Repos[0].Repo != app.Slug || !p.PromptsWithheld {
+		t.Errorf("sent: %v, %+v", ok, p)
+	}
+	seen := app
+	seen.CommonDir = "/clone/.git"
+	s.Worktrees = map[string]RepoInfo{s.Root: seen}
+	if p, ok := Build(s, ctx); !ok || p.PromptsWithheld {
+		t.Errorf("with the worktree known: sent %v, withheld %v", ok, p.PromptsWithheld)
+	}
+}

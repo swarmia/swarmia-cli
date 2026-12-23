@@ -20,6 +20,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/swarmia/swarmia-cli/internal/agent"
+	"github.com/swarmia/swarmia-cli/internal/config"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
@@ -184,6 +185,7 @@ func runLogHook(stdin io.Reader) error {
 	}
 	touchWorkingSet(store, ev)
 	settle := snapshotShellCommand(store, ev, &rec)
+	rec.PromptsOff = promptsOff(ag, ev, rec)
 	logged := false
 	defer func() { settle(logged) }()
 	rec.Format = events.FormatOf(rec)
@@ -395,14 +397,16 @@ func allLogHookCommandsIn(doc map[string]any) []string {
 	return out
 }
 
-// touchWorkingSet adds the worktrees a tool call works in, its file's and its
-// working directory's, to the session's working set, which later shell
-// commands are snapshotted in (see snapshot.Scope).
+// touchWorkingSet adds the worktrees a tool call works in to the session's working
+// set, which later shell commands are snapshotted in (see snapshot.Scope).
 func touchWorkingSet(store snapshot.Store, ev agent.Event) {
-	if ev.Tool.Name == "" {
-		return
+	if ev.Tool.Name != "" {
+		store.Touch(ev.SessionID, toolWorktrees(ev)...)
 	}
-	var roots []string
+}
+
+// toolWorktrees are the worktrees of a tool call's file and its working directory.
+func toolWorktrees(ev agent.Event) (roots []string) {
 	if filepath.IsAbs(ev.Tool.File) {
 		if repo, err := gitrepo.Find(filepath.Dir(ev.Tool.File)); err == nil {
 			roots = append(roots, repo.Root)
@@ -411,7 +415,42 @@ func touchWorkingSet(store snapshot.Store, ev agent.Event) {
 	if repo, err := gitrepo.Find(ev.Cwd); err == nil {
 		roots = append(roots, repo.Root)
 	}
-	store.Touch(ev.SessionID, roots...)
+	return roots
+}
+
+// promptsOff is Record.PromptsOff for the worktrees that a tool call worked in, or
+// changed files in.
+func promptsOff(ag *agent.Agent, ev agent.Event, rec events.Record) map[string]string {
+	if ev.Tool.Name == "" {
+		return nil
+	}
+	off := map[string]string{}
+	roots := toolWorktrees(ev)
+	for _, c := range rec.Changes {
+		roots = append(roots, c.Root)
+	}
+	if ev.Tool.Edits && ev.Tool.File == "" { // a patch, which names its files inside
+		dirs := map[string]bool{}
+		ag.Edits(rec.Event, func(path string) (root, rel string, ok bool) {
+			dirs[filepath.Dir(path)] = true
+			return "", "", false // so it doesn't compare lines
+		})
+		for dir := range dirs {
+			if repo, err := gitrepo.Find(dir); err == nil {
+				roots = append(roots, repo.Root)
+			}
+		}
+	}
+	slices.Sort(roots)
+	for _, root := range slices.Compact(roots) {
+		if root == "" {
+			continue
+		}
+		if file := config.OptOutFile(root); file != "" {
+			off[root] = file
+		}
+	}
+	return off
 }
 
 // snapshotShellCommand brackets a shell tool call: before it runs, it

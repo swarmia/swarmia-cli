@@ -132,7 +132,7 @@ func TestLocator(t *testing.T) {
 	if err := os.Symlink(outer.root, link); err != nil {
 		t.Fatal(err)
 	}
-	locate := newLocator().locate
+	locate := newLocator().locateIn(&Session{})
 	for _, tc := range []struct {
 		path, root, rel string
 		ok              bool

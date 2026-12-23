@@ -598,3 +598,83 @@ func TestFoldSkipsRecordsSessionsAlreadyHave(t *testing.T) {
 func emailIs(email string) func(string) string {
 	return func(string) string { return email }
 }
+
+// A worktree that can't be described doesn't stop the run for the other sessions.
+func TestNoteWorktreesPanic(t *testing.T) {
+	bad, good := &Session{Root: "/bad"}, &Session{Root: "/good"}
+	noteWorktrees([]*Session{bad, good}, Options{Worktree: func(root string) (Worktree, bool) {
+		if root == "/bad" {
+			panic("no")
+		}
+		return Worktree{Slug: "x"}, true
+	}})
+	if len(bad.Worktrees) != 0 || good.Worktrees["/good"].Slug != "x" {
+		t.Errorf("noted %v and %v", bad.Worktrees, good.Worktrees)
+	}
+}
+
+func TestNoteWorktrees(t *testing.T) {
+	noted := Worktree{CommonDir: "/c/.git", Slug: "h/noted", Prompts: true}
+	for _, tc := range []struct {
+		name   string
+		before *Worktree // noted earlier
+		now    *Worktree // nil if it was removed, or git can't read it
+		optOut string    // read without git
+		origin string    // the clone's
+		want   Worktree
+	}{
+		{name: "first seen", now: &noted, want: noted},
+		{name: "seen again", before: &noted, now: &noted, want: noted},
+		{name: "SSH host not resolved", before: &noted, now: &Worktree{CommonDir: "/c/.git", Slug: "alias/noted", Prompts: true, SlugUnsure: true}, want: noted},
+		{name: "removed", before: &noted, want: noted},
+		{name: "removed, origin changed", before: &noted, origin: "h/new", want: Worktree{CommonDir: "/c/.git", Slug: "h/new", Prompts: true}},
+		{name: "opted out, git can't read it", before: &noted, optOut: "/w/f", want: Worktree{CommonDir: "/c/.git", Slug: "h/noted", OptOut: "/w/f"}},
+		{name: "never seen", want: Worktree{CommonDir: "/clone/.git", Slug: "h/clone"}},
+		{name: "never seen, opted out", before: &Worktree{OptOut: "/w/f"}, want: Worktree{CommonDir: "/clone/.git", Slug: "h/clone", OptOut: "/w/f"}},
+	} {
+		s := &Session{Root: "/w"}
+		if tc.before != nil {
+			s.Worktrees = map[string]Worktree{"/w": *tc.before}
+		}
+		noteWorktrees([]*Session{s}, Options{
+			Worktree: func(string) (Worktree, bool) {
+				if tc.now == nil {
+					return Worktree{OptOut: tc.optOut}, false
+				}
+				return *tc.now, true
+			},
+			Removed: func(string) (Worktree, bool) {
+				return Worktree{CommonDir: "/clone/.git", Slug: "h/clone"}, tc.now == nil
+			},
+			Origin: func(string) string { return tc.origin },
+		})
+		if got := s.Worktrees["/w"]; got != tc.want {
+			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Edits in a removed worktree stay in it, also if it was inside another one.
+func TestLocateInRemovedWorktree(t *testing.T) {
+	app, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-q", app).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	inside, outside, unseen := filepath.Join(app, "wt", "in"), filepath.Join(filepath.Dir(app), "out"), filepath.Join(app, "wt", "unseen")
+	s := &Session{Worktrees: map[string]Worktree{app: {CommonDir: "/c"}, inside: {CommonDir: "/c"}, outside: {CommonDir: "/c"}, unseen: {OptOut: "/f"}}}
+	for file, want := range map[string]string{
+		filepath.Join(app, "a.go"):           app,
+		filepath.Join(inside, "sub", "a.go"): inside,
+		filepath.Join(app, "wt", "in2", "a"): app,
+		filepath.Join(outside, "a.go"):       outside,
+		filepath.Join(unseen, "a.go"):        app,
+		filepath.Join(outside+"-other", "a"): "",
+	} {
+		if root, _, _ := newLocator().locateIn(s)(file); root != want {
+			t.Errorf("%s is in %q, want %q", file, root, want)
+		}
+	}
+}

@@ -76,7 +76,7 @@ as a budget:
 
 | Hook | Typical cost |
 |---|---|
-| Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file, a read of `.git/HEAD` and of a few environment variables, with no `git` process |
+| Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file, a read of `.git/HEAD`, of a few environment variables and, for tool calls, of the `.swarmia.json` files that apply, with no `git` process |
 | Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side, or ~7 ms while a worktree is skipped because its snapshots got nowhere in that time (see below) |
 | Session end, and a turn end at most every 15 minutes | starts the background run and returns immediately |
 
@@ -461,6 +461,19 @@ session that never ends, as in a container that is killed, still delivers), and
 before `report`. A lock keeps it to one run at a time: the run at session end
 waits for one in progress, since that one may have read the log before the
 session's last events, and the others skip.
+
+Every run, whether it delivers or not, notes the repository and the prompt setting of
+each worktree a session worked in, and the session keeps them as they were the last
+time a run saw the worktree. So it is still sent in full, and
+withheld prompts stay withheld, once a worktree is removed. If the one it was started
+in is removed before any run saw it, its prompts are withheld. The hooks also note when
+the `.swarmia.json` of a worktree the agent works in, or of a directory above it,
+withholds prompts, in case the worktree is removed before a run. Once prompts are withheld
+because of a file in a worktree, deleting that file doesn't share those of existing
+sessions; setting `"prompts": true` in it does.
+
+If a worktree is removed, commits made there after the last run that saw it are lost. If no
+run saw it, so are most agents' edits there.
 
 If a step panics on a session, the step is skipped for that session, which is
 marked with a fixed code for the step (`panic_fold`, `panic_usage`,
