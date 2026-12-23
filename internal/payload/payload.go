@@ -193,8 +193,8 @@ func Build(s *report.Session, ctx Context) (Payload, bool) {
 		text := agent.PromptText(t.Text)
 		turn := Turn{StartedAt: t.At, EndedAt: t.EndedAt, Automatic: t.Automatic || text == "" && t.Text != ""}
 		if prompts {
-			turn.Prompt = masks.around(text, redact.Prompt)
-			turn.Response = masks.around(t.Response, redact.Response)
+			turn.Prompt = redact.Prompt(text, masks.text)
+			turn.Response = redact.Response(t.Response, masks.text)
 		}
 		p.Turns = append(p.Turns, turn)
 	}
@@ -217,7 +217,7 @@ func Build(s *report.Session, ctx Context) (Payload, bool) {
 			tool.File = relativePath(tl.Root, tl.File)
 		}
 		if tl.Command != "" {
-			tool.Command = masks.apply(redact.Command(tl.Command))
+			tool.Command = redact.Command(tl.Command, masks.text)
 		}
 		p.Tools = append(p.Tools, tool)
 	}
@@ -272,6 +272,9 @@ type mask struct {
 func (ctx Context) masks(roots []string, slugOf func(root string) string) masks {
 	var m masks
 	for _, root := range roots {
+		if root == "/" {
+			continue // it would match the slashes in URLs
+		}
 		if slug := slugOf(root); slug != "" {
 			m = append(m, mask{root, "<repo:" + slug + ">", true})
 		} else {
@@ -291,24 +294,24 @@ func (ctx Context) masks(roots []string, slugOf func(root string) string) masks 
 	return m
 }
 
-// apply masks s. Each replacement first goes in as a placeholder, so a later
-// one (the user name) never rewrites an earlier one's text (a slug).
-func (m masks) apply(s string) string { return m.around(s, nil) }
-
-// around masks s and redacts it with redact in between: directories are
-// masked before redaction, so a path redaction would cut into is still
-// masked, but the user name only after it, so a secret that happens to
-// contain the user name isn't split into pieces redaction no longer
-// recognizes.
-func (m masks) around(s string, redact func(string) string) string {
+// text masks and redacts s: directories are masked before redaction, so a path
+// redaction would cut into is still masked, but the user name only after it,
+// so a secret that happens to contain the user name isn't split into pieces
+// redaction no longer recognizes. Each replacement first goes in as a placeholder, so a later one
+// (the user name) never rewrites an earlier one's text (a slug).
+func (m masks) text(s string) string {
+	s = redact.URLs(s)
 	placeholder := func(i int) string { return fmt.Sprintf("\x00%d\x00", i) }
 	for i, r := range m {
 		if r.dir {
-			s = replaceDir(s, r.from, placeholder(i))
+			s = replaceDir(s, r.from, placeholder(i)+redact.SecretWord(r.from))
 		}
 	}
-	if redact != nil {
-		s = redact(s)
+	s = redact.Text(s)
+	for i, r := range m {
+		if r.dir {
+			s = strings.ReplaceAll(s, placeholder(i)+redact.SecretWord(r.from), placeholder(i))
+		}
 	}
 	for i, r := range m {
 		if !r.dir {
@@ -545,7 +548,7 @@ func (m masks) skill(name string) string {
 	if !skillName.MatchString(name) {
 		return ""
 	}
-	return m.apply(redact.Text(name))
+	return m.text(name)
 }
 
 // typedSkills marks each skill the developer typed in s on the turn it

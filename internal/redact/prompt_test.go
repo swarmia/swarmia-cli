@@ -32,7 +32,7 @@ func TestPrompt(t *testing.T) {
 			"Use [REDACTED:github-token] [pasted content omitted: 1 line]"},
 	}
 	for _, c := range cases {
-		if got := Prompt(c.in); got != c.want {
+		if got := Prompt(c.in, Text); got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
 		}
 	}

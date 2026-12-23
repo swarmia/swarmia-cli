@@ -15,6 +15,7 @@ func TestResponse(t *testing.T) {
 		{"fenced block", "Here's the fix:\n\n```go\nfunc f() {\n\treturn 1\n}\n```\n\nDone.",
 			"Here's the fix:\n\n[go code omitted: 3 lines]\n\nDone."},
 		{"fence without language", "Run:\n```\nmake test\n```", "Run:\n[code omitted: 1 line]"},
+		{"fence with a path", "```/src/my app/x.go\ncode\n```", "[code omitted: 1 line]"},
 		{"tilde fence", "~~~\na\nb\n~~~\nafter", "[code omitted: 2 lines]\nafter"},
 		{"indented in a list", "1. Change it:\n   ```diff\n   -a\n   +b\n   ```\n2. Test",
 			"1. Change it:\n   [diff code omitted: 2 lines]\n2. Test"},
@@ -26,18 +27,18 @@ func TestResponse(t *testing.T) {
 		{"secret inside code is gone with it", "```\nAKIAABCDEFGHIJKLMNOP\n```", "[code omitted: 1 line]"},
 	}
 	for _, c := range cases {
-		if got := Response(c.in); got != c.want {
+		if got := Response(c.in, Text); got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
 		}
 	}
 }
 
 func TestResponseTruncates(t *testing.T) {
-	got := Response(strings.Repeat("word ", 3000))
+	got := Response(strings.Repeat("word ", 3000), Text)
 	if n := len([]rune(got)); n != maxResponse+1 || !strings.HasSuffix(got, "…") {
 		t.Errorf("got %d runes ending %q, want %d and an ellipsis", n, got[len(got)-5:], maxResponse+1)
 	}
-	if got := Response(strings.Repeat("ä", maxResponse+10)); !strings.HasSuffix(got, "ä…") {
+	if got := Response(strings.Repeat("ä", maxResponse+10), Text); !strings.HasSuffix(got, "ä…") {
 		t.Errorf("cut inside a rune: %q", got[len(got)-6:])
 	}
 }
