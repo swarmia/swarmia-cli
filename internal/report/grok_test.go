@@ -113,6 +113,42 @@ func TestFoldGrokAutomaticTurn(t *testing.T) {
 	}
 }
 
+// The desktop app sends a stop hook's follow-up like a developer's prompt, and none when it
+// goes on after a background task. A background subagent's work comes before such a turn.
+func TestFoldCursorDesktopAutomaticTurns(t *testing.T) {
+	event := func(sec int, name, turn, rest string) events.Record {
+		return grokRec(sec, fmt.Sprintf(`{"session_id":"s","hook_event_name":%q,"generation_id":%q,"cursor_version":"headless"%s}`, name, turn, rest))
+	}
+	stop := func(sec int, turn string, loop int) events.Record {
+		return event(sec, "stop", turn, fmt.Sprintf(`,"status":"completed","loop_count":%d`, loop))
+	}
+	read := func(sec int, session, parent string) events.Record {
+		return grokRec(sec, fmt.Sprintf(`{"session_id":%q,"hook_event_name":"postToolUse","generation_id":"s","cursor_version":"headless","tool_name":"Read","tool_use_id":"u%d","tool_input":{"file_path":"/none/a"}%s}`, session, sec, parent))
+	}
+	sessions := map[string]*Session{}
+	for _, recs := range [][]events.Record{
+		{event(0, "beforeSubmitPrompt", "g1", `,"prompt":"one"`), stop(10, "g1", 0), event(10, "beforeSubmitPrompt", "g2", `,"prompt":"go on"`)},
+		{stop(20, "g2", 1), read(30, "child", `,"parent_agent_id":"s"`), read(40, "s", ""), stop(50, "g3", 0)},
+		{event(60, "beforeSubmitPrompt", "g4", `,"prompt":"two"`), event(70, "stop", "g4", `,"status":"aborted","loop_count":0`)},
+	} {
+		if failed := Fold(sessions, recs, ""); len(failed) != 0 {
+			t.Fatal(failed)
+		}
+	}
+	at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
+	end := func(sec int) *time.Time { e := at(sec); return &e }
+	want := []Turn{
+		{At: at(0), Text: "one", ID: "g1", EndedAt: end(10)},
+		{At: at(10), Automatic: true, ID: "g2", EndedAt: end(20)},
+		{At: at(40), Automatic: true, ID: "g3", EndedAt: end(50)},
+		{At: at(60), Text: "two", ID: "g4"},
+	}
+	s := sessions["s"]
+	if len(sessions) != 1 || s == nil || !reflect.DeepEqual(s.Turns, want) {
+		t.Errorf("%d sessions, s = %+v", len(sessions), s)
+	}
+}
+
 // If no receipt could be written, each hook logs the event. Its usage counts once.
 func TestFoldGrokEventLoggedTwice(t *testing.T) {
 	sessions := map[string]*Session{}

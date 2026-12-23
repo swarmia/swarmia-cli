@@ -224,6 +224,10 @@ type Event struct {
 	Injected bool
 	// TurnID identifies the turn a prompt starts or a Stop ends, if the agent says.
 	TurnID string
+	// FollowUp is set on the end of a turn that a stop hook's reply started.
+	FollowUp bool
+	// Subagent is set on the events of a Grok Build subagent, part of its parent's session.
+	Subagent bool
 	// Response is the agent's final reply in a turn, on a Stop event.
 	Response string
 	// ReplyKey, on a Stop event whose payload doesn't carry the reply,
@@ -463,7 +467,7 @@ func RecordSessionID(agentName string, payload []byte) string {
 	case Copilot:
 		return copilotSessionID(p.SessionID, p.ParentAgentID)
 	case Cursor:
-		return cursorSessionID(p.SessionID, p.AgentType, p.TranscriptPath)
+		return cursorSessionID(p.SessionID, p.ParentAgentID, p.AgentType, p.TranscriptPath)
 	}
 	return p.SessionID
 }

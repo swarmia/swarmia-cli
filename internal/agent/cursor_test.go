@@ -25,7 +25,7 @@ func TestParseCursorDesktop(t *testing.T) {
 		want          Event
 	}{
 		{"prompt", desktop("beforeSubmitPrompt", `,"model":"auto-smart","prompt":"hi","composer_mode":"agent"`),
-			Event{Name: "UserPromptSubmit", Model: "auto-smart", Prompt: "hi"}},
+			Event{Name: "UserPromptSubmit", Model: "auto-smart", Prompt: "hi", TurnID: "g"}},
 		{"read", desktop("preToolUse", `,"model":"headless","tool_name":"Read","tool_use_id":"u","tool_input":{"file_path":"/r/a.py"}`),
 			Event{Name: "PreToolUse", Tool: Tool{Name: "Read", UseID: "u", File: "/r/a.py"}}},
 		{"write starts", desktop("preToolUse", `,"model":"headless","tool_name":"Write","tool_use_id":"u","tool_input":{"file_path":"/r/a.py","content":"new\n"}`),
@@ -39,10 +39,12 @@ func TestParseCursorDesktop(t *testing.T) {
 		{"shell without an exit code is still running", desktop("postToolUse", `,"tool_name":"Shell","tool_use_id":"u","tool_input":{"command":"make"},"tool_output":"{\"output\":\"\"}"`),
 			Event{Name: "PostToolUse", Tool: Tool{Name: "Shell", UseID: "u", Command: "make", Shell: true, Running: true}}},
 		{"turn end", desktop("stop", `,"model":"auto-smart","status":"completed","loop_count":0,"input_tokens":74133,"output_tokens":550,"cache_read_tokens":56064,"cache_write_tokens":1000`),
-			Event{Name: "Stop", MayBeLast: true, Model: "auto-smart", Usage: &usage.Totals{Model: "auto-smart", Speed: "standard", Requests: 1,
+			Event{Name: "Stop", MayBeLast: true, Model: "auto-smart", TurnID: "g", Usage: &usage.Totals{Model: "auto-smart", Speed: "standard", Requests: 1,
 				InputTokens: 74133 - 56064 - 1000, CacheReadInputTokens: 56064, CacheCreation5mInputTokens: 1000, OutputTokens: 550}}},
 		{"stopped turn", desktop("stop", `,"model":"auto-smart","status":"aborted"`),
-			Event{Name: "StopCancelled", MayBeLast: true, Model: "auto-smart"}},
+			Event{Name: "StopCancelled", MayBeLast: true, Model: "auto-smart", TurnID: "g"}},
+		{"end of a turn a stop hook started", desktop("stop", `,"model":"auto-smart","status":"completed","loop_count":1`),
+			Event{Name: "Stop", MayBeLast: true, Model: "auto-smart", TurnID: "g", FollowUp: true}},
 		{"another edit tool", desktop("postToolUse", `,"tool_name":"StrReplace","tool_use_id":"u","tool_input":{"path":"/r/a.py","old_string":"a","new_string":"b"},"tool_output":"{}"`),
 			Event{Name: "PostToolUse", Tool: Tool{Name: "StrReplace", UseID: "u", File: "/r/a.py", Edits: true, SaveBefore: true, BeforeUnknown: true, Status: StatusOK}}},
 		{"a patch as text", desktop("postToolUse", `,"tool_name":"ApplyPatch","tool_use_id":"u","tool_input":"*** Begin Patch","tool_output":"{}"`),
@@ -112,6 +114,18 @@ func TestParseGrokCLI(t *testing.T) {
 		if got, ok := Cursor.Parse([]byte(tc.payload)); !ok || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s:\n got %+v\nwant %+v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// A desktop subagent's tool calls name the session they are part of.
+func TestParseCursorDesktopSubagent(t *testing.T) {
+	payload := []byte(`{"session_id":"child","generation_id":"top","parent_agent_id":"top","hook_event_name":"preToolUse","cursor_version":"headless","model":"headless","tool_name":"Read","tool_use_id":"u","tool_input":{"file_path":"/r/a"},"transcript_path":null}`)
+	ev, ok := Cursor.Parse(payload)
+	if !ok || ev.Name != "PreToolUse" || ev.SessionID != "top" || !ev.Subagent || ev.TurnID != "" {
+		t.Errorf("got %+v", ev)
+	}
+	if got := RecordSessionID(Cursor.Name, payload); got != "top" {
+		t.Errorf("RecordSessionID = %q", got)
 	}
 }
 

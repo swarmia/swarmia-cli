@@ -85,6 +85,9 @@ type cursorPayload struct {
 
 	// The desktop app's.
 	CursorVersion    string   `json:"cursor_version"`
+	GenerationID     string   `json:"generation_id"`
+	ParentAgentID    string   `json:"parent_agent_id"` // set in a subagent
+	LoopCount        int      `json:"loop_count"`
 	WorkspaceRoots   []string `json:"workspace_roots"`
 	Model            string   `json:"model"`
 	Status           string   `json:"status"`
@@ -112,7 +115,7 @@ func parseCursor(payload []byte) (Event, bool) {
 	}
 	ev := Event{Name: p.HookEventName, SessionID: p.SessionID, TranscriptPath: p.TranscriptPath,
 		Cwd: p.Cwd, Prompt: PromptText(p.Prompt), Response: p.LastAssistant}
-	ev.Injected = ev.Prompt == "" && p.Prompt != "" || ev.Name == "UserPromptSubmit" && p.AgentType != "" // a subagent's
+	ev.Injected = ev.Prompt == "" && p.Prompt != "" || ev.Name == "UserPromptSubmit" && (p.AgentType != "" || p.ParentAgentID != "") // a subagent's
 	if p.ToolName != "" {
 		kind := attribution.CursorToolKind(p.ToolName)
 		ev.Tool = Tool{Name: p.ToolName, UseID: p.ToolUseID, Command: p.ToolInput.Command,
@@ -133,10 +136,10 @@ func parseCursor(payload []byte) (Event, bool) {
 		parseGrokCLI(&ev, &p)
 	}
 	ev.Tool.File = p.file(ev.Cwd)
-	// A subagent's events are part of its parent's session, if its transcript names that.
-	if id := cursorSessionID(p.SessionID, p.AgentType, p.TranscriptPath); id != p.SessionID {
+	// A subagent's events are part of its parent's session, if they name that.
+	if id := cursorSessionID(p.SessionID, p.ParentAgentID, p.AgentType, p.TranscriptPath); id != p.SessionID {
 		_, ev.TranscriptPath = grokParent(p.TranscriptPath)
-		ev.SessionID = id
+		ev.SessionID, ev.Subagent = id, true
 		switch ev.Name {
 		case "Stop", "SessionStart", "SessionEnd":
 			ev.Name = "Subagent" + ev.Name
@@ -180,8 +183,12 @@ func parseCursorDesktop(ev *Event, p *cursorPayload) {
 	case ev.Cwd == "" && len(p.WorkspaceRoots) > 0:
 		ev.Cwd = p.WorkspaceRoots[0]
 	}
+	if ev.Name == "Stop" || ev.Name == "UserPromptSubmit" {
+		ev.TurnID = p.GenerationID // a tool call has its session's id there
+	}
 	if ev.Name == "Stop" {
 		ev.MayBeLast = true
+		ev.FollowUp = p.LoopCount > 0
 		if p.InputTokens != 0 || p.OutputTokens != 0 {
 			// input_tokens includes cached ones. How many requests it took isn't said.
 			ev.Usage = &usage.Totals{Model: orUnknown(ev.Model), Speed: "standard", Requests: 1,
@@ -303,9 +310,12 @@ func grokParent(transcript string) (id, path string) {
 	return id, filepath.FromSlash(slashed[:i+len(dir)] + id + "/" + id + ".jsonl")
 }
 
-// cursorSessionID is the session parseCursor gives a payload. A subagent's first events
-// have no transcript yet, so they get none rather than a session apart from the others.
-func cursorSessionID(id, agentType, transcript string) string {
+// cursorSessionID is the session parseCursor gives a payload. A subagent's first events in
+// the CLI have no transcript yet, so they get none rather than a session of their own.
+func cursorSessionID(id, parentAgent, agentType, transcript string) string {
+	if parentAgent != "" {
+		return parentAgent
+	}
 	if agentType == "" {
 		return id
 	}

@@ -28,7 +28,9 @@ Both surfaces set `$CLAUDE_PROJECT_DIR`, which the installed project hooks need 
 
 ## Desktop app
 
-`hook_event_name` is camelCase (`preToolUse`, `beforeSubmitPrompt`, `stop`), also in Claude Code's hooks. Tool events carry a placeholder model, `headless`; prompts and turn ends carry the real one.
+`hook_event_name` is camelCase (`preToolUse`, `beforeSubmitPrompt`, `stop`), also in Claude Code's hooks. Tool events carry a placeholder model, `headless`; prompts and turn ends carry the real one. The editor's own chat panel sends the same payloads as the Agents Window, but its tool events have the real model too.
+
+The app runs a repository's hooks only if the repository's own folder is open. With a parent folder open, nothing is recorded.
 
 | Tool | `tool_input` | Captured as |
 |---|---|---|
@@ -37,13 +39,24 @@ Both surfaces set `$CLAUDE_PROJECT_DIR`, which the installed project hooks need 
 
 A `Write` payload doesn't say what the file held before. Taking all of `content` as the agent's would credit it with lines the developer hasn't committed yet. The app waits for `preToolUse` hooks before it writes. So `log-hook` saves the file's content in the snapshot store then, and at `postToolUse` it logs the changed lines. If either content is missing or can't be compared (over 1 MiB, or binary), the edit isn't recorded, and `report` counts it.
 
+**Turns** are told apart by `generation_id`, which a prompt and its `stop` share. Two kinds of turns are stored as automatic:
+
+- When a stop hook makes the agent go on, the app sends the hook's text like a developer's prompt, as a new turn. The `loop_count` of that turn's `stop` is above 0, and 0 again for the developer's next prompt. Until then, it counts as the developer's.
+- When a background command or subagent ends, the agent goes on without a prompt event, and its `stop` has an id that no prompt had. The turn counts from the agent's first tool call after the turn before, or else from its end.
+
+**Subagents** have a session id of their own. `parent_agent_id` in their tool events names the parent, and the events are folded into its session. Their usage isn't reported, and the parent's doesn't seem to include it.
+
+**Background commands** return a result without an exit code, which is taken as still running. As in the CLI, they are logged but not compared.
+
+**Line endings:** for a file with CRLF, `content` has LF after a replacement and CRLF after a rewrite. The lines are compared without their endings.
+
 **Session end** isn't reported: `sessionEnd` didn't fire in our tests. So at a turn's end, `log-hook` starts a process (`process --delayed`) that does a run once 15 minutes have passed since the last one started, or right away if they have. One waits at a time per state directory. If Swarmia can't be reached, it waits and tries again, up to five times in all. The session is never marked ended.
 
 A native `afterFileEdit` hook would get the replaced text, but only from `.cursor/hooks.json`, and without an id that ties it to its `Write`.
 
 **Usage** comes from `stop`, which has the turn's token counts. `input_tokens` includes cache reads. The counts seem to cover every request of the turn: one with about six requests reported some six times the tokens of a single one. How many requests a turn took isn't reported, so each turn counts as one.
 
-**Replies** aren't captured: only a native `afterAgentResponse` hook gets them.
+**Replies** aren't captured. Only a native `afterAgentResponse` hook gets them. They are also in the session's transcript, but only the editor's payloads name that file.
 
 ## CLI
 
@@ -78,9 +91,6 @@ A tool with a name we don't know is treated the same way if it names a file, but
 
 - The payloads of the other edit tools.
 - Whether the desktop app ever repeats a payload, for example by running the same command twice under one `tool_use_id`. The second would be taken for a copy of the first. None did in our captures.
-- What line endings the desktop app sends for a file with CRLF. If they differ from the file's, only the other differences count.
-- What the desktop app's token counts are if a stop hook makes the agent go on.
-- Background commands and subagents in the desktop app. A `Shell` result without an exit code is taken as still running.
-- `sessionStart` in the desktop app, which didn't fire in our tests.
+- Subagents of subagents in the desktop app, and whether `parent_agent_id` then names the main session.
 - The CLI's older "shell route", which runs without the background service and keeps its sessions elsewhere: its usage isn't read. Its guide says that prompts grok sends itself run the prompt hooks there, so those may count as the developer's.
 - Cloud agents, and Windows.

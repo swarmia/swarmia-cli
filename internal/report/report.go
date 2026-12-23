@@ -346,6 +346,7 @@ type Tool struct {
 	// Status and ExitCode are as in agent.Tool.
 	Status   string `json:"status,omitempty"`
 	ExitCode *int   `json:"exit_code,omitempty"`
+	Subagent bool   `json:"subagent,omitempty"` // as in agent.Event
 }
 
 // Edit is one change the agent made to a file: the worktree it is in, its
@@ -697,6 +698,9 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if s.Model == "" && ev.Model != "" {
 				s.Model = ev.Model
 			}
+			if ev.FollowUp {
+				s.markFollowUp(ev.TurnID)
+			}
 			switch ev.Name {
 			case "SessionStart":
 				s.Ended = false // resumed
@@ -730,7 +734,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 					edits = ag.Edits(rec.Event, loc.locateIn(s))
 				}
 				tool := Tool{At: at, Name: ev.Tool.Name, File: ev.Tool.File, Command: ev.Tool.Command,
-					Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode}
+					Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode, Subagent: ev.Subagent}
 				if unchanged && ev.Tool.Content == nil || ev.Tool.Edits && tool.Status == agent.StatusFailed && len(rec.Changes) > 0 {
 					tool.Status = "" // it may have failed: the payload doesn't say in a form we know
 				}
@@ -811,16 +815,25 @@ func (s *Session) endingTurn(id string, at time.Time) *Turn {
 	if id == "" || last.ID == "" {
 		return last
 	}
-	start := at // or when it first finished a tool call
+	start := at // or when the agent itself first finished a tool call
 	if last.EndedAt != nil {
 		for _, t := range s.Tools {
-			if t.At.After(*last.EndedAt) && t.At.Before(start) {
+			if !t.Subagent && t.At.After(*last.EndedAt) && t.At.Before(start) {
 				start = t.At
 			}
 		}
 	}
 	s.Turns = append(s.Turns, Turn{At: start, Automatic: true, ID: id})
 	return &s.Turns[len(s.Turns)-1]
+}
+
+// markFollowUp makes the turn with an id an automatic one: its prompt was a stop hook's.
+func (s *Session) markFollowUp(id string) {
+	for i := range s.Turns {
+		if t := &s.Turns[i]; id != "" && t.ID == id {
+			t.Automatic, t.Text = true, ""
+		}
+	}
 }
 
 // maxGrokEvents caps Session.GrokEvents: hooks log copies of an event within moments.
