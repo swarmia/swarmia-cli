@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -38,6 +39,96 @@ type Options struct {
 	// (covering other emails). "" considers all. In a busy repository this
 	// keeps other people's commits out of the scan.
 	AuthorEmail func(root string) string
+	// Worktree, if set, describes the worktree at root, or reports false if it was removed
+	// or can't be read. It is called once per root.
+	Worktree func(root string) (Worktree, bool)
+	// Removed, if set, describes what is known of a worktree that no run saw before it was
+	// removed: its clone, with prompts withheld. False if it's still there.
+	Removed func(root string) (Worktree, bool)
+	// Origin, if set, gives the Slug of the clone with a git common dir, "" if unknown.
+	Origin func(commonDir string) string
+}
+
+// noteWorktrees updates what each session knows about its worktrees.
+func noteWorktrees(sessions []*Session, opts Options) {
+	type seen struct {
+		Worktree
+		exists bool
+	}
+	known := map[string]seen{}
+	origins := map[string]string{} // of removed worktrees, by git common dir
+	note := func(s *Session, root string) {
+		if root == "" {
+			return
+		}
+		w, ok := known[root]
+		if !ok {
+			w.Worktree, w.exists = opts.Worktree(root)
+			known[root] = w
+		}
+		before := s.Worktrees[root]
+		if !w.exists && w.OptOut != "" { // only its configuration can be read
+			before.Prompts, before.OptOut = false, w.OptOut
+			s.noteWorktree(root, before)
+		}
+		if !w.exists && before.Seen() && opts.Origin != nil {
+			slug, ok := origins[before.CommonDir]
+			if !ok {
+				slug = opts.Origin(before.CommonDir)
+				origins[before.CommonDir] = slug
+			}
+			if slug != "" {
+				before.Slug = slug
+				s.noteWorktree(root, before)
+			}
+		}
+		if w.exists {
+			now := w.Worktree
+			if now.SlugUnsure && before.Slug != "" {
+				now.Slug = before.Slug
+			}
+			now.SlugUnsure = false
+			if file := before.OptOut; file != "" && now.OptOut == "" && insideDir(root, file) {
+				// Its file may be gone because the worktree is being removed.
+				if _, err := os.Lstat(file); err != nil {
+					now.Prompts, now.OptOut = false, file
+				}
+			}
+			s.noteWorktree(root, now)
+		}
+	}
+	for _, s := range sessions {
+		func() {
+			defer func() { // the payload needs the same, so building it marks the session
+				if r := recover(); r != nil {
+					errlog.Panic(FailedPayload, "", r, debug.Stack())
+				}
+			}()
+			note(s, s.Root)
+			if s.Root != "" && !s.Worktrees[s.Root].Seen() && opts.Removed != nil {
+				if w, ok := opts.Removed(s.Root); ok {
+					w.OptOut = s.Worktrees[s.Root].OptOut
+					s.noteWorktree(s.Root, w)
+				}
+			}
+			for _, t := range s.Tools {
+				note(s, t.Root)
+			}
+			for _, e := range s.Edits {
+				note(s, e.Root)
+			}
+			for root := range s.Worktrees { // some only from hooks
+				note(s, root)
+			}
+		}()
+	}
+}
+
+func (s *Session) noteWorktree(root string, w Worktree) {
+	if s.Worktrees == nil {
+		s.Worktrees = map[string]Worktree{}
+	}
+	s.Worktrees[root] = w
 }
 
 // Session is one agent session: what happened in it, and which committed lines
@@ -90,6 +181,9 @@ type Session struct {
 	// payloads); Usage holds the token counts read from it.
 	TranscriptPath string         `json:"transcript_path,omitempty"`
 	Usage          *usage.Tracker `json:"usage,omitempty"`
+	// Worktrees describes the worktrees the session worked in, by root, as they were the
+	// last time a run saw them (see Options.Worktree).
+	Worktrees map[string]Worktree `json:"worktrees,omitempty"`
 	// Delivery records the last payload sent to Swarmia for this session.
 	Delivery *Delivery `json:"delivery,omitempty"`
 	// Failed holds the codes of the stages that panicked on this session the
@@ -105,6 +199,20 @@ type Session struct {
 	// was set aside, so the session lacks what that file held. It isn't sent.
 	Partial bool `json:"partial,omitempty"`
 }
+
+// Worktree is what is needed to know about a worktree, also once it is removed.
+type Worktree struct {
+	CommonDir   string `json:"common_dir,omitempty"` // see gitrepo.Repo
+	Slug        string `json:"slug,omitempty"`       // see payload.RepoSlug; "" if it can't be identified, and then never sent
+	Prompts     bool   `json:"prompts"`              // its configuration lets prompts and replies be shared
+	AuthorEmail string `json:"author_email,omitempty"`
+	OptOut      string `json:"opt_out,omitempty"` // the file that withholds them (see config.OptOutFile)
+	// SlugUnsure: its remote's SSH host couldn't be resolved, so Slug may have an alias.
+	SlugUnsure bool `json:"-"`
+}
+
+// Seen reports whether a run saw the worktree. If not, only OptOut is known, from a hook.
+func (w Worktree) Seen() bool { return w.CommonDir != "" }
 
 // UnrecordedCommand is a shell command counted in ShellUnrecorded: its tool
 // use id, and whether it's counted in ShellSkipped too.
@@ -538,6 +646,11 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if s.AgentWrapper == "" {
 				s.AgentWrapper = rec.AgentWrapper
 			}
+			for r, file := range rec.PromptsOff {
+				w := s.Worktrees[r]
+				w.Prompts, w.OptOut = false, file
+				s.noteWorktree(r, w)
+			}
 			root := fallbackRoot
 			if rec.Git != nil && rec.Git.Root != "" {
 				root = rec.Git.Root
@@ -580,7 +693,7 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			case "SessionEnd":
 				s.Ended = true
 			case "PostToolUse", "PostToolUseFailure":
-				edits := ag.Edits(rec.Event, loc.locate)
+				edits := ag.Edits(rec.Event, loc.locateIn(s))
 				tool := Tool{At: at, Name: ev.Tool.Name, File: ev.Tool.File, Command: ev.Tool.Command,
 					Skill: ev.Tool.Skill, Status: ev.Tool.Status, ExitCode: ev.Tool.ExitCode}
 				if tool.File == "" && len(edits) > 0 { // e.g. a patch, which names its files inside
@@ -588,9 +701,9 @@ func Fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				}
 				switch {
 				case filepath.IsAbs(tool.File):
-					tool.Root, _, _ = loc.locate(filepath.Clean(tool.File))
+					tool.Root, _, _ = loc.locateIn(s)(filepath.Clean(tool.File))
 				case ev.Cwd != "":
-					tool.Root = loc.dirRoot(ev.Cwd)
+					tool.Root = loc.dirRoot(s, ev.Cwd)
 				default:
 					tool.Root = root
 				}
@@ -697,22 +810,48 @@ func encode(hunks []attribution.Hunk) [][]string {
 // they are in, so edits and tool calls count in any repository, not only the
 // project's. Paths are made canonical first, as worktree roots are (symlinks
 // resolved, spelled as the filesystem has them); the part of a path that no
-// longer exists (a file or directory deleted since) is kept as it is.
+// longer exists (a file or directory deleted since) is kept as it is. A removed
+// worktree that the session has noted still counts, also inside another one.
 type locator struct {
-	roots map[string]string // resolved directory -> its worktree root, "" for none
+	roots   map[string]string // resolved directory -> its worktree root, "" for none
+	removed map[string]bool   // by worktree root
 }
 
-func newLocator() *locator { return &locator{roots: map[string]string{}} }
-
-// locate is an attribution.Locator.
-func (l *locator) locate(path string) (string, string, bool) {
-	path = resolveExisting(path)
-	return attribution.Within(l.rootOf(filepath.Dir(path)))(path)
+func newLocator() *locator {
+	return &locator{roots: map[string]string{}, removed: map[string]bool{}}
 }
 
-// dirRoot is the worktree a directory is in, "" if none.
-func (l *locator) dirRoot(dir string) string {
-	return l.rootOf(resolveExisting(filepath.Clean(dir)))
+// locateIn is an attribution.Locator for the files of s.
+func (l *locator) locateIn(s *Session) attribution.Locator {
+	return func(path string) (string, string, bool) {
+		path = resolveExisting(path)
+		return attribution.Within(l.rootIn(s, filepath.Dir(path)))(path)
+	}
+}
+
+// dirRoot is the worktree a directory s worked in is in, "" if none.
+func (l *locator) dirRoot(s *Session, dir string) string {
+	return l.rootIn(s, resolveExisting(filepath.Clean(dir)))
+}
+
+func (l *locator) rootIn(s *Session, dir string) string {
+	root := l.rootOf(dir)
+	for r, w := range s.Worktrees {
+		if w.Seen() && len(r) > len(root) && insideDir(r, dir) && l.wasRemoved(r) {
+			root = r // the innermost
+		}
+	}
+	return root
+}
+
+func (l *locator) wasRemoved(root string) bool {
+	removed, ok := l.removed[root]
+	if !ok {
+		_, err := os.Lstat(filepath.Join(root, ".git"))
+		removed = errors.Is(err, os.ErrNotExist)
+		l.removed[root] = removed
+	}
+	return removed
 }
 
 func (l *locator) rootOf(dir string) string {
@@ -802,24 +941,25 @@ func addedLines(e Edit) []string {
 // replacements are matched. Pushed status is refreshed every time.
 //
 // A repository that can't be read (its worktrees were removed) keeps the
-// commits it had.
+// commits it had, except that they can still become pushed (see updatePushed).
 func Attribute(sessions []*Session, opts Options, now time.Time) error {
 	repos := map[string]*repoCommits{} // by repository (see repoKeyOf)
-	keyOf := map[string]string{}       // worktree root -> repository
+	known := map[string]string{}       // worktree root -> repository
+	keysOf := map[*Session]map[string]string{}
 	for _, s := range sessions {
+		keyOf := s.repoKeys(known)
+		keysOf[s] = keyOf
 		for _, e := range s.Edits {
 			if e.Root == "" {
 				continue // from a session stored outside any repository
 			}
-			key, ok := keyOf[e.Root]
-			if !ok {
-				key = repoKeyOf(e.Root)
-				keyOf[e.Root] = key
-			}
+			key := keyOf[e.Root]
 			rc := repos[key]
 			if rc == nil {
 				rc = &repoCommits{root: e.Root}
 				repos[key] = rc
+			} else if known[rc.root] != key {
+				rc.root = e.Root // that one was removed
 			}
 			if rc.earliest.IsZero() || e.At.Before(rc.earliest) {
 				rc.earliest = e.At
@@ -829,9 +969,13 @@ func Attribute(sessions []*Session, opts Options, now time.Time) error {
 	for _, rc := range repos {
 		rc.load(opts)
 	}
+	clones := map[string]*repo{} // of removed worktrees, by git common dir
 	for _, s := range sessions {
 		if len(s.Edits) > 0 {
-			s.Try(FailedAttribution, func() { attributeSession(s, repos, keyOf, now) })
+			s.Try(FailedAttribution, func() {
+				attributeSession(s, repos, keysOf[s], now)
+				s.updatePushed(repos, keysOf[s], clones)
+			})
 		}
 	}
 	return nil
@@ -930,9 +1074,20 @@ func attributeSession(s *Session, repos map[string]*repoCommits, keyOf map[strin
 		})
 		s.Attribution = &Attribution{Key: key, ComputedAt: now, Commits: commits, Matched: matched}
 	}
+}
+
+// updatePushed refreshes which of the session's commits are pushed. In a removed worktree,
+// one can only become pushed: the commits that replaced it are no longer matched there.
+func (s *Session) updatePushed(repos map[string]*repoCommits, keyOf map[string]string, clones map[string]*repo) {
 	for i, c := range s.Attribution.Commits {
+		dir := s.Worktrees[c.Root].CommonDir
 		if rc := repos[keyOf[c.Root]]; rc != nil && rc.ok {
 			s.Attribution.Commits[i].Pushed = rc.r.isPushed(c.SHA)
+		} else if !c.Pushed && dir != "" {
+			if clones[dir] == nil {
+				clones[dir] = newRepo(dir)
+			}
+			s.Attribution.Commits[i].Pushed = clones[dir].isPushed(c.SHA)
 		}
 	}
 }
@@ -970,6 +1125,31 @@ func (rc *repoCommits) load(opts Options) {
 		}
 	}
 	rc.commits, rc.ok = commits, true
+}
+
+// repoKeys is repoKeyOf (cached in known) for each worktree the session edited in. A removed
+// one's is its clone if the session also edited in a worktree of it that still exists.
+func (s *Session) repoKeys(known map[string]string) map[string]string {
+	keyOf := map[string]string{}
+	readable := map[string]bool{}
+	for _, e := range s.Edits {
+		if _, ok := keyOf[e.Root]; ok || e.Root == "" {
+			continue
+		}
+		key, ok := known[e.Root]
+		if !ok {
+			key = repoKeyOf(e.Root)
+			known[e.Root] = key
+		}
+		keyOf[e.Root] = key
+		readable[key] = key != e.Root
+	}
+	for root, key := range keyOf {
+		if dir := s.Worktrees[root].CommonDir; key == root && readable[dir] {
+			keyOf[root] = dir
+		}
+	}
+	return keyOf
 }
 
 // repoKeyOf identifies the repository of a worktree, so the worktrees of one

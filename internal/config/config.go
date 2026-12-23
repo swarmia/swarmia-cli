@@ -70,6 +70,20 @@ func UserPath() (string, error) {
 	return filepath.Join(dir, "swarmia", "config.json"), nil
 }
 
+// OptOutFile is the shared file that withholds prompts in the worktree at root, or that
+// can't be read: its own or a directory's above it. "" if there is none.
+func OptOutFile(root string) string {
+	for _, path := range []string{filepath.Join(root, RepoFile), directoryFile(filepath.Dir(root))} {
+		if path == "" {
+			continue
+		}
+		if f, err := readFile(path); err != nil || f.Prompts != nil && !*f.Prompts {
+			return path
+		}
+	}
+	return ""
+}
+
 // Load resolves the configuration for dir: a repository's worktree root, or a
 // directory in no repository (where an agent was started, say), which has no
 // repository layer and whose own .swarmia.json is a directory one.

@@ -123,14 +123,18 @@ func quietIf(background bool, err error) error {
 }
 
 // processOptions resolves the log and state directory for the current
-// project, and its repository: the zero Repo if the project isn't in one (it
-// may hold several), whose sessions are still processed. byAuthor limits each
+// project, and its repository: the clone's main worktree if the project's was
+// removed, and the zero Repo if the project isn't in one (it may hold
+// several), whose sessions are still processed. byAuthor limits each
 // repository's candidate commits to the user's git email there.
 func processOptions(logFlag string, byAuthor, wait bool) (report.ProcessOptions, gitrepo.Repo, error) {
-	repo, _ := gitrepo.Find(projectDir())
+	repo, repoErr := gitrepo.Find(projectDir())
 	logPath, err := eventsPath(logFlag)
 	if err != nil {
 		return report.ProcessOptions{}, repo, err
+	}
+	if repoErr != nil {
+		repo, _ = mainWorktree(filepath.Dir(logPath)) // the worktree was removed since
 	}
 	opts := report.ProcessOptions{
 		Options:  report.Options{FallbackRoot: repo.Root},
@@ -139,8 +143,10 @@ func processOptions(logFlag string, byAuthor, wait bool) (report.ProcessOptions,
 		Wait:     wait,
 		Now:      time.Now(),
 	}
+	opts.Worktree = describeWorktree
+	opts.Removed, opts.Origin = describeRemoved(opts.StateDir), cloneOrigin
 	if byAuthor {
-		opts.AuthorEmail = authorEmail
+		opts.AuthorEmail = func(root string) string { return authorEmail(root) }
 	}
 	return opts, repo, nil
 }

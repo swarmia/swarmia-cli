@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -75,7 +77,7 @@ func runReport(out io.Writer) error {
 	errlog.Setup(errlog.Dir(opts.LogPath), "report", version)
 	var payloads []payload.Payload
 	if reportJSON {
-		// Built before the sessions are saved, so a payload that panics is recorded.
+		// Built before the last save of the sessions, so a payload that panics is recorded.
 		opts.AfterAttribute = func(sessions []*report.Session) error {
 			payloads = buildPayloads(selectSessions(sessions), cfg)
 			return nil
@@ -288,6 +290,73 @@ func buildPayloads(sessions []*report.Session, cfg config.Config) []payload.Payl
 	return payloads
 }
 
+// describeWorktree reads what sessions note about the worktree at root. It spawns git. ok
+// is false if git can't read the worktree, or it is removed.
+func describeWorktree(root string) (w report.Worktree, ok bool) {
+	w.OptOut = config.OptOutFile(root)
+	w.Prompts = w.OptOut == "" // the developer's own settings apply when sending
+	if worktreeGone(root) {
+		return w, false
+	}
+	if repo, err := gitrepo.Find(root); err == nil && repo.Root == root {
+		w.CommonDir, ok = repo.CommonDir, true
+	}
+	w.Slug, w.SlugUnsure = originSlug(root)
+	if w.Slug == "" && gitOutput(root, "rev-parse", "--git-dir") == "" {
+		ok = false // it may have an origin
+	}
+	w.AuthorEmail = authorEmail(root)
+	return w, ok && !worktreeGone(root)
+}
+
+// describeRemoved is report.Options.Removed for sessions in stateDir.
+func describeRemoved(stateDir string) func(root string) (report.Worktree, bool) {
+	clone := sync.OnceValue(func() (w report.Worktree) {
+		dir := cloneDir(stateDir)
+		if _, err := os.Lstat(filepath.Join(dir, "HEAD")); dir == "" || err != nil {
+			return w
+		}
+		w.CommonDir, w.AuthorEmail = dir, authorEmail(dir, inGitDir)
+		w.Slug, _ = originSlug(dir, inGitDir)
+		return w
+	})
+	return func(root string) (report.Worktree, bool) {
+		if !worktreeGone(root) {
+			return report.Worktree{}, false
+		}
+		return clone(), clone().Seen()
+	}
+}
+
+// cloneOrigin is report.Options.Origin.
+func cloneOrigin(commonDir string) string {
+	slug, unsure := originSlug(commonDir, inGitDir)
+	if unsure {
+		return ""
+	}
+	return slug
+}
+
+// inGitDir makes git take the directory it runs in as the git directory.
+const inGitDir = "--git-dir=."
+
+// originSlug is the repository that dir's origin names. unsure is true if its SSH host,
+// which may be an alias, couldn't be resolved.
+func originSlug(dir string, gitFlags ...string) (slug string, unsure bool) {
+	remote := gitOutput(dir, append(gitFlags, "remote", "get-url", "origin")...)
+	slug = payload.RepoSlug(remote, func(alias string) string {
+		host := sshHostName(alias)
+		unsure = host == ""
+		return host
+	})
+	return slug, unsure
+}
+
+func worktreeGone(root string) bool {
+	_, err := os.Lstat(filepath.Join(root, ".git")) // what else was in it may be left
+	return errors.Is(err, os.ErrNotExist)
+}
+
 // payloadContext gathers what payloads need beyond the session itself, sent
 // with the project's configuration cfg: for each worktree, its repository,
 // whether its configuration lets prompts be shared, and the developer's email
@@ -305,19 +374,14 @@ func payloadContext(cfg config.Config) payload.Context {
 	}
 	known := map[string]payload.RepoInfo{} // it spawns git: once per worktree
 	ctx.Repo = func(root string) payload.RepoInfo {
-		if ri, ok := known[root]; ok {
-			return ri
+		ri, ok := known[root]
+		if !ok {
+			ri, _ = describeWorktree(root)
+			known[root] = ri
 		}
-		ri := payload.RepoInfo{
-			Slug:        payload.RepoSlug(gitOutput(root, "remote", "get-url", "origin"), sshHostName),
-			AuthorEmail: authorEmail(root),
-		}
-		if cfg, err := config.Load(root); err == nil {
-			ri.Prompts = cfg.Prompts // a broken config withholds them
-		}
-		known[root] = ri
 		return ri
 	}
+	ctx.Gone = worktreeGone
 	return ctx
 }
 
@@ -326,8 +390,8 @@ func payloadContext(cfg config.Config) payload.Context {
 // It's "" when neither is set rather than the address git would guess from
 // the user and host names, which would only leak the hostname. The name is
 // set to a placeholder: it's unused, and git refuses a missing one too.
-func authorEmail(dir string) string {
-	ident := gitOutput(dir, "-c", "user.useConfigOnly=true", "-c", "user.name=-", "var", "GIT_AUTHOR_IDENT")
+func authorEmail(dir string, gitFlags ...string) string {
+	ident := gitOutput(dir, append(gitFlags, "-c", "user.useConfigOnly=true", "-c", "user.name=-", "var", "GIT_AUTHOR_IDENT")...)
 	start, end := strings.LastIndexByte(ident, '<'), strings.LastIndexByte(ident, '>')
 	if start < 0 || end < start {
 		return ""

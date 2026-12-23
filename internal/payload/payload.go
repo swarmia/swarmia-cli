@@ -94,11 +94,7 @@ type Commit struct {
 }
 
 // RepoInfo is what a payload needs to know about a worktree.
-type RepoInfo struct {
-	Slug        string // see RepoSlug; "" if it can't be identified, and then never sent
-	Prompts     bool   // its configuration lets prompts and replies be shared
-	AuthorEmail string // the developer's commit email there
-}
+type RepoInfo = report.Worktree
 
 // Context is what payloads need beyond the session.
 type Context struct {
@@ -106,8 +102,11 @@ type Context struct {
 	// Prompts is whether the configuration the session is sent with lets
 	// prompts, and the agent's replies to them, be shared.
 	Prompts bool
-	// Repo describes the worktree at root; Build calls it once per root.
+	// Repo describes the worktree at root. Build calls it for those that the session has
+	// no description of (see report.Session.Worktrees).
 	Repo func(root string) RepoInfo
+	// Gone, if set, reports whether the worktree at root was removed.
+	Gone func(root string) bool
 	// ProjectDir is where the agent was started, masked as <project> in free
 	// text where no worktree root covers it.
 	ProjectDir string
@@ -136,9 +135,14 @@ func Build(s *report.Session, ctx Context) (Payload, bool) {
 		if _, ok := info[root]; ok || root == "" {
 			return
 		}
-		info[root] = ctx.Repo(root)
+		if w := s.Worktrees[root]; w.Seen() {
+			info[root] = w
+		} else {
+			info[root] = ctx.Repo(root)
+		}
 		roots = append(roots, root)
 	}
+	unknown := s.Root != "" && !s.Worktrees[s.Root].Seen() && ctx.Gone != nil && ctx.Gone(s.Root)
 	addRoot(s.Root)
 	for _, t := range s.Tools {
 		addRoot(t.Root)
@@ -151,7 +155,10 @@ func Build(s *report.Session, ctx Context) (Payload, bool) {
 	}
 
 	var slugs []string
-	prompts, author := ctx.Prompts, ""
+	prompts, author := ctx.Prompts && !unknown, "" // its configuration may have withheld them
+	for _, w := range s.Worktrees {
+		prompts = prompts && w.OptOut == "" // also one removed before its edits were folded in
+	}
 	for _, root := range roots {
 		ri := info[root]
 		prompts = prompts && ri.Prompts

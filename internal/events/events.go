@@ -20,10 +20,16 @@ import (
 // FileChange.Root), which format 1 readers would place in the record's. A
 // record without such changes is written as format 1, which every binary
 // reads (see FormatOf).
-const Format = 2
+//
+// Format 3: records of GitHub Copilot (agent "copilot"), which older binaries would
+// drop as an unknown agent's.
+const Format = 3
 
 // FormatOf is the format to write rec in: the oldest that holds it.
 func FormatOf(rec Record) int {
+	if rec.Agent == "copilot" {
+		return 3
+	}
 	for _, c := range rec.Changes {
 		if c.Root != "" {
 			return 2
@@ -56,6 +62,10 @@ type Record struct {
 	// was snapshotted in (see snapshot.Scope): its changes anywhere else went
 	// unrecorded.
 	Snapshotted []string `json:"snapshotted,omitempty"`
+	// PromptsOff has the worktrees the event is about in which prompts are withheld, each
+	// with the file that says so (see config.OptOutFile): one may be removed before a run
+	// sees it. Older binaries ignore it.
+	PromptsOff map[string]string `json:"prompts_off,omitempty"`
 	// AgentWrapper is the app the agent runs in (see agent.Wrapper).
 	// Older binaries ignore it, losing only that.
 	AgentWrapper string `json:"agent_wrapper,omitempty"`

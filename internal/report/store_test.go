@@ -1386,3 +1386,45 @@ func TestProcessAwaitsCopilotReply(t *testing.T) {
 		t.Errorf("turn = %+v", turn)
 	}
 }
+
+// A session is stored before it is sent: the run may be killed right after, and a worktree
+// removed before the next.
+func TestProcessSavesBeforeSending(t *testing.T) {
+	dir := t.TempDir()
+	st := Store{Dir: filepath.Join(dir, "sessions")}
+	if err := st.Save(&Session{ID: "s", Agent: "claude-code", Root: "/w", StartedAt: t0, EndedAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	want := Worktree{CommonDir: "/c", Slug: "h/app", Prompts: true}
+	stored := map[string]Worktree{}
+	_, err := Process(ProcessOptions{StateDir: dir, LogPath: filepath.Join(dir, "events.jsonl"), Now: t0,
+		Options: Options{Worktree: func(string) (Worktree, bool) { return want, true }},
+		AfterAttribute: func([]*Session) error {
+			sessions, _, err := (&Store{Dir: st.Dir}).List()
+			if len(sessions) == 1 {
+				stored = sessions[0].Worktrees
+			}
+			return err
+		}})
+	if err != nil || stored["/w"] != want {
+		t.Errorf("stored %+v when sending (%v), want %+v", stored, err, want)
+	}
+}
+
+func TestProcessSendsNothingItCouldNotSave(t *testing.T) {
+	dir := t.TempDir()
+	st := Store{Dir: filepath.Join(dir, "sessions")}
+	if err := st.Save(&Session{ID: "s", Agent: "claude-code", Root: "/w", StartedAt: t0, EndedAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	sent := false
+	_, err := Process(ProcessOptions{StateDir: dir, LogPath: filepath.Join(dir, "events.jsonl"), Now: t0,
+		Options: Options{Worktree: func(string) (Worktree, bool) {
+			os.RemoveAll(st.Dir) // from here on, a file is in the way of the directory
+			return Worktree{CommonDir: "/c"}, os.WriteFile(st.Dir, nil, 0o600) == nil
+		}},
+		AfterAttribute: func([]*Session) error { sent = true; return nil }})
+	if err == nil || sent {
+		t.Errorf("sent: %v, error: %v", sent, err)
+	}
+}
