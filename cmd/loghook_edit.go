@@ -72,7 +72,7 @@ func snapshotEdit(store snapshot.Store, ev agent.Event, rec *events.Record) (set
 	if rec.Git == nil || root != rec.Git.Root {
 		fc.Root = root
 	}
-	fc.Hunks = attribution.EncodeHunks(change.Hunks)
+	fc.Hunks, fc.Left = attribution.EncodeHunks(change.Hunks), change.Left
 	rec.Changes = []events.FileChange{fc}
 	return
 }

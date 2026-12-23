@@ -111,6 +111,9 @@ type FileChange struct {
 	Root  string     `json:"root,omitempty"`
 	Path  string     `json:"path"`
 	Hunks [][]string `json:"hunks"`
+	// Left, for an edit tool, counts the copies the file still has of the lines it
+	// replaced (see attribution.Left).
+	Left map[string]int `json:"left,omitempty"`
 }
 
 // Git is the project's repository position when the event was logged.

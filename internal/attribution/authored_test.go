@@ -68,6 +68,14 @@ func TestAuthoredOnlyMixed(t *testing.T) {
 	}
 }
 
+func TestLeft(t *testing.T) {
+	hunks := []Hunk{{Replaced: []string{"\treturn nil", "x = \"a\"", "gone()"}}, {Replaced: []string{"\treturn nil", "x = \"a\"", "gone()"}}}
+	got := Left(hunks, "return nil\r\n\t\treturn nil\r\nx = \"a\"\r\nother()\r\n")
+	if want := map[string]int{"returnnil": 2, "x='a'": 1}; !reflect.DeepEqual(got, want) {
+		t.Errorf("left = %v, want %v", got, want)
+	}
+}
+
 func TestHunkEncodeRoundTrip(t *testing.T) {
 	h := Hunk{Lines: []HunkLine{{Text: "ctx"}, {Text: "new", Added: true}, {}, {Text: "+literal plus", Added: true}}}
 	if got := DecodeHunk(h.Encode()); !reflect.DeepEqual(got, h) {

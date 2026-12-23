@@ -80,6 +80,8 @@ type Entry struct {
 type Change struct {
 	Path  string
 	Hunks []attribution.Hunk
+	// Left is what attribution.Left gives for an edit tool's change.
+	Left map[string]int
 }
 
 // Store keeps pending snapshots and file contents under Dir.

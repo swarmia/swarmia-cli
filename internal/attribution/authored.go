@@ -52,6 +52,25 @@ func AuthoredOnly(hunks []Hunk, after string, refs ...string) []Hunk {
 	return out
 }
 
+// Left counts the copies, apart from indentation, that after still has of the lines the
+// hunks of one diff replaced. Its keys are normalized.
+func Left(hunks []Hunk, after string) map[string]int {
+	if len(hunks) == 0 || len(hunks[0].Replaced) == 0 {
+		return nil
+	}
+	replaced := map[string]bool{}
+	for _, l := range hunks[0].Replaced {
+		replaced[strings.TrimSpace(l)] = true
+	}
+	left := map[string]int{}
+	for l := range strings.SplitSeq(after, "\n") {
+		if replaced[strings.TrimSpace(l)] {
+			left[normalize(l)]++
+		}
+	}
+	return left
+}
+
 func countNormalized(text string) map[string]int {
 	counts := map[string]int{}
 	for _, l := range strings.Split(text, "\n") {

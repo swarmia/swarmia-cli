@@ -49,7 +49,16 @@ For the agent's own edit tools, lines it wrote and then replaced don't count: th
 count is recomputed from the file's content after each edit, or, if the payload
 lacks that (as Codex's and Copilot's do), the replaced lines that were the agent's
 are taken off. An edit that only deletes lines isn't recorded, so it takes
-nothing off. For shell commands, the added lines are only ever added
+nothing off.
+
+A replaced line can be someone else's and still equal one of the agent's own, such as
+`return nil`. For Grok Build and Copilot's `edit`, the agent's is therefore only taken
+off if the file has too few copies left. If it was the agent's own line that was
+replaced, the other copy keeps it on the count, for Claude Code too. For Codex and
+Copilot's patches the copies aren't known, so the line is always taken off, and the count
+can be too low.
+
+For shell commands, the added lines are only ever added
 on: a debug line written with `sed` and removed again still counts, and a line
 rewritten several times counts once per version.
 Fixing it means recomputing the count from the worktree after shell commands

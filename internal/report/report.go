@@ -364,6 +364,8 @@ type Edit struct {
 	Path     string     `json:"path"`
 	Hunks    [][]string `json:"hunks"`
 	ViaShell bool       `json:"via_shell,omitempty"`
+	// Left is the event's (see events.FileChange), nil if it isn't known.
+	Left map[string]int `json:"left,omitempty"`
 }
 
 // Attribution is the result of matching a session's edits to commits. Key
@@ -796,7 +798,7 @@ func fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 					if fc.Root != "" {
 						r = fc.Root
 					}
-					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: ev.Tool.Shell}, after, afterKnown)
+					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: ev.Tool.Shell, Left: fc.Left}, after, afterKnown)
 				}
 			}
 			s.LastRecord = keys[i]
@@ -1070,17 +1072,23 @@ func (s *Session) applyOwn(e Edit, needed bool) (replaced int) {
 	return applyEdit(own, e)
 }
 
+// applyEdit takes a replaced line for the agent's own only if the file has too few copies
+// left for all of the agent's. If e.Left isn't known, it assumes there are none.
 func applyEdit(own map[string]int, e Edit) (replaced int) {
+	added := map[string]int{}
+	for _, l := range addedLines(e) {
+		added[attribution.Normalize(l)]++
+	}
 	if !e.ViaShell {
 		for _, l := range replacedLines(e) {
-			if l = attribution.Normalize(l); own[l] > 0 {
+			if l = attribution.Normalize(l); own[l] > 0 && own[l]+added[l] > e.Left[l] {
 				own[l]--
 				replaced++
 			}
 		}
 	}
-	for _, l := range addedLines(e) {
-		own[attribution.Normalize(l)]++
+	for l, n := range added {
+		own[l] += n
 	}
 	return replaced
 }

@@ -738,6 +738,37 @@ func TestLocateInRemovedWorktree(t *testing.T) {
 	}
 }
 
+// A replaced line that equals one of the agent's is only taken for it if the file has too
+// few copies left.
+func TestReplacedCopyOfOwnLine(t *testing.T) {
+	const nilLine, errLine = "\treturn nil", "\treturn err"
+	for name, tc := range map[string]struct {
+		left map[string]int
+		want int
+	}{
+		"the agent's is left": {map[string]int{"returnnil": 1}, 2},
+		"none is left":        {nil, 1},
+	} {
+		s := &Session{AILinesByRoot: map[string]map[string]int{}}
+		add := func(left map[string]int, hunk ...string) {
+			s.addEdit(Edit{Root: "/r", Path: "a.go", Hunks: [][]string{hunk}, Left: left}, "", false)
+		}
+		add(nil, "+"+nilLine)
+		add(tc.left, "+"+errLine, "-"+nilLine)
+		if n := s.AILines(); n != tc.want {
+			t.Errorf("%s: %d AI lines, want %d", name, n, tc.want)
+		}
+	}
+
+	// An agent that reindents its own line has written one line, not two.
+	s := &Session{AILinesByRoot: map[string]map[string]int{}}
+	s.addEdit(Edit{Root: "/r", Path: "a.go", Hunks: [][]string{{"+x()"}}}, "", false)
+	s.addEdit(Edit{Root: "/r", Path: "a.go", Hunks: [][]string{{"+\tx()", "-x()"}}, Left: map[string]int{"x()": 1}}, "", false)
+	if n := s.AILines(); n != 1 {
+		t.Errorf("reindented: %d AI lines, want 1", n)
+	}
+}
+
 // The counts kept during a fold are those the stored edits give.
 func TestAddEditCountsAsStored(t *testing.T) {
 	kept := &Session{AILinesByRoot: map[string]map[string]int{}}
@@ -745,6 +776,9 @@ func TestAddEditCountsAsStored(t *testing.T) {
 	for i := range 60 {
 		e := Edit{Root: "/r", Path: fmt.Sprintf("f%d", i%2), ViaShell: i%7 == 0, Hunks: [][]string{
 			{" x", fmt.Sprintf("+line %d", i), fmt.Sprintf("+line %d", i%5), fmt.Sprintf("-line %d", i-2), fmt.Sprintf("-line %d ", i%5)}}}
+		if i%3 == 0 {
+			e.Left = map[string]int{fmt.Sprintf("line%d", i%5): 1}
+		}
 		after, known := fmt.Sprintf("line %d\r\nline %d\r\n", i, i%5), i%11 == 0
 		kept.addEdit(e, after, known)
 		fresh.own = nil

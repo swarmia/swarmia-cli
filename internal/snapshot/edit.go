@@ -91,6 +91,7 @@ func (s Store) Edited(pre Pending, path string, edit func(before string) (after 
 	if read { // a formatter may have changed the file too
 		c.Hunks = attribution.AuthoredOnly(c.Hunks, after, before)
 	}
+	c.Left = attribution.Left(c.Hunks, after)
 	return root, c, nil
 }
 

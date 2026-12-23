@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/swarmia/swarmia-cli/internal/agent"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
@@ -436,6 +437,45 @@ func TestLogHookGrokRewritesItsOwnLine(t *testing.T) {
 	}
 	if n := foldLog(t, path).AILines(); n != 1 {
 		t.Errorf("AI lines = %d, want 1", n)
+	}
+}
+
+// Replacing the developer's copy of a line doesn't take the agent's off the count.
+func TestLogHookReplacesCopyOfOwnLine(t *testing.T) {
+	for _, name := range []string{agent.Cursor.Name, agent.Copilot.Name} {
+		t.Run(name, func(t *testing.T) {
+			repo, path := cursorLab(t)
+			if name == agent.Copilot.Name {
+				logAgent = name
+				t.Cleanup(func() { logAgent = agent.ClaudeCode.Name })
+			}
+			file := filepath.Join(repo, "a.go")
+			content := "func a() {\n}\n\nfunc b() {\n\treturn nil\n}\n"
+			writeFile(t, file, content)
+			for i, r := range [][2]string{
+				{"func a() {\n", "func a() {\n\treturn nil\n"},
+				{"func b() {\n\treturn nil\n", "func b() {\n\treturn err\n"},
+			} {
+				call := func(event string) string {
+					if name == agent.Copilot.Name {
+						return strings.Replace(copilotEdit(event, file, r[0], r[1]), `"tool_use_id":"u"`, fmt.Sprintf(`"tool_use_id":"u%d"`, i), 1)
+					}
+					in := fmt.Sprintf(`{"file_path":%s,"old_string":%s,"new_string":%s}`, quoted(file), quoted(r[0]), quoted(r[1]))
+					extra := ""
+					if event == "PostToolUse" {
+						extra = `,"tool_response":{"EditsApplied":{"absolute_path":` + quoted(file) + `}}`
+					}
+					return grokTool(event, "search_replace", fmt.Sprint("u", i), in, extra)
+				}
+				logEvent(t, call("PreToolUse"))
+				content = strings.Replace(content, r[0], r[1], 1)
+				writeFile(t, file, content)
+				logEvent(t, call("PostToolUse"))
+			}
+			if s := foldLog(t, path); s.AILines() != 2 {
+				t.Errorf("AI lines = %d, want 2; edits = %+v", s.AILines(), s.Edits)
+			}
+		})
 	}
 }
 
