@@ -20,6 +20,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/swarmia/swarmia-cli/internal/agent"
+	"github.com/swarmia/swarmia-cli/internal/attribution"
 	"github.com/swarmia/swarmia-cli/internal/config"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
@@ -549,9 +550,7 @@ func snapshotShellCommand(store snapshot.Store, ev agent.Event, rec *events.Reco
 				if root != own {
 					fc.Root = root
 				}
-				for _, h := range c.Hunks {
-					fc.Hunks = append(fc.Hunks, h.Encode())
-				}
+				fc.Hunks = attribution.EncodeHunks(c.Hunks)
 				rec.Changes = append(rec.Changes, fc)
 			}
 		}

@@ -72,10 +72,7 @@ func snapshotEdit(store snapshot.Store, ev agent.Event, rec *events.Record) (set
 	if rec.Git == nil || root != rec.Git.Root {
 		fc.Root = root
 	}
-	for _, h := range change.Hunks {
-		fc.Hunks = append(fc.Hunks, h.Encode())
-	}
-	fc.Hunks = events.JoinReplaced(fc.Hunks)
+	fc.Hunks = attribution.EncodeHunks(change.Hunks)
 	rec.Changes = []events.FileChange{fc}
 	return
 }

@@ -449,11 +449,6 @@ func TestLogHookGrokReplaceAll(t *testing.T) {
 	writeFile(t, file, "a new\n"+between+"b new\n")
 	logEvent(t, grokTool("PostToolUse", "search_replace", "u", in, `,"tool_response":{"EditsApplied":{"absolute_path":`+quoted(file)+`}}`))
 
-	// The log has what the edit replaced once; the session has it with each hunk.
-	h := readLog(t, path)[1].Changes[0].Hunks
-	if len(h) != 2 || !strings.Contains(strings.Join(h[0], "|"), "-a old|-b old") || strings.Contains(strings.Join(h[1], "|"), "-") {
-		t.Errorf("logged hunks = %q", h)
-	}
 	s := foldLog(t, path)
 	if s.AILines() != 2 || len(s.Edits) != 1 || !strings.HasSuffix(strings.Join(s.Edits[0].Hunks[1], "|"), "-a old|-b old") {
 		t.Errorf("%d AI lines, edits = %+v", s.AILines(), s.Edits)

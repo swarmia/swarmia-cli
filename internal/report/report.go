@@ -355,7 +355,7 @@ type Tool struct {
 }
 
 // Edit is one change the agent made to a file: the worktree it is in, its
-// path there, and hunks in diff-style lines (see attribution.Hunk.Encode).
+// path there, and hunks in diff-style lines (see attribution.EncodeHunks).
 // ViaShell marks changes a shell command made, found by snapshotting the
 // worktree around it.
 type Edit struct {
@@ -791,7 +791,7 @@ func fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				}
 				s.Tools = append(s.Tools, tool)
 				for _, e := range edits {
-					s.addEdit(Edit{At: at, Root: e.Root, Path: e.Path, Hunks: encode(e.Hunks)}, e.After, e.AfterKnown)
+					s.addEdit(Edit{At: at, Root: e.Root, Path: e.Path, Hunks: attribution.EncodeHunks(e.Hunks)}, e.After, e.AfterKnown)
 				}
 				after, afterKnown := "", ev.Tool.Content != nil
 				if afterKnown {
@@ -801,9 +801,6 @@ func fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 					r := root
 					if fc.Root != "" {
 						r = fc.Root
-					}
-					if !ev.Tool.Shell {
-						fc.Hunks = events.SpreadReplaced(fc.Hunks)
 					}
 					s.addEdit(Edit{At: at, Root: r, Path: fc.Path, Hunks: fc.Hunks, ViaShell: ev.Tool.Shell}, after, afterKnown)
 				}
@@ -948,14 +945,6 @@ func recordKey(rec events.Record) string {
 		h.Write(b)
 	}
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-func encode(hunks []attribution.Hunk) [][]string {
-	out := make([][]string, len(hunks))
-	for i, h := range hunks {
-		out[i] = h.Encode()
-	}
-	return out
 }
 
 // locator places files and directories in the worktree of the repository
@@ -1573,8 +1562,8 @@ func attribute(r *repo, edits []Edit, commits []commit, include func(Edit) bool)
 				if parsed == nil {
 					parsed = attribution.ParseFile(content)
 				}
-				for hi, enc := range e.Hunks {
-					for _, l := range parsed.Match(attribution.DecodeHunk(enc)).Lines {
+				for hi, h := range attribution.DecodeHunks(e.Hunks) {
+					for _, l := range parsed.Match(h).Lines {
 						if introduced[l.Line] && rank[l.Class] > rank[best[l.Line]] {
 							best[l.Line] = l.Class
 							from[l.Line] = nil

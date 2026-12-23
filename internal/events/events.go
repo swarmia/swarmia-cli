@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"slices"
-	"strings"
+
+	"github.com/swarmia/swarmia-cli/internal/attribution"
 )
 
 // Format is the version of the record format this binary writes and reads.
@@ -24,7 +24,8 @@ import (
 // reads (see FormatOf).
 //
 // Format 3: records of GitHub Copilot and Grok Build (agents "copilot" and
-// "cursor"), which older binaries would drop as an unknown agent's.
+// "cursor"), which older binaries would drop as an unknown agent's, and changes
+// whose hunks don't repeat what they replaced (see attribution.EncodeHunks).
 const Format = 3
 
 // FormatOf is the format to write rec in: the oldest that holds it.
@@ -33,12 +34,16 @@ func FormatOf(rec Record) int {
 	case "copilot", "cursor":
 		return 3
 	}
+	format := 1
 	for _, c := range rec.Changes {
+		if attribution.SharesReplaced(c.Hunks) {
+			return 3
+		}
 		if c.Root != "" {
-			return 2
+			format = 2
 		}
 	}
-	return 1
+	return format
 }
 
 // Record is one line of the log.
@@ -101,38 +106,11 @@ const (
 
 // FileChange is one file a shell command or an edit tool changed: its worktree
 // (Root, empty for the record's own, Git.Root), its path there, and hunks in
-// diff-style lines, "+" for lines it authored, " " for context. An edit's first
-// hunk also has the lines the whole edit replaced, with "-".
+// diff-style lines (see attribution.EncodeHunks).
 type FileChange struct {
 	Root  string     `json:"root,omitempty"`
 	Path  string     `json:"path"`
 	Hunks [][]string `json:"hunks"`
-}
-
-// JoinReplaced leaves the "-" lines, the same in each hunk of an edit, in the first alone.
-func JoinReplaced(hunks [][]string) [][]string {
-	for i := 1; i < len(hunks); i++ {
-		hunks[i] = hunks[i][:replacedAt(hunks[i])]
-	}
-	return hunks
-}
-
-// SpreadReplaced undoes JoinReplaced.
-func SpreadReplaced(hunks [][]string) [][]string {
-	for i := 1; i < len(hunks); i++ {
-		if replacedAt(hunks[i]) == len(hunks[i]) {
-			hunks[i] = append(slices.Clip(hunks[i]), hunks[0][replacedAt(hunks[0]):]...)
-		}
-	}
-	return hunks
-}
-
-// replacedAt is where a hunk's "-" lines start: they come last.
-func replacedAt(hunk []string) int {
-	if i := slices.IndexFunc(hunk, func(l string) bool { return strings.HasPrefix(l, "-") }); i >= 0 {
-		return i
-	}
-	return len(hunk)
 }
 
 // Git is the project's repository position when the event was logged.

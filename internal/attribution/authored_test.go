@@ -1,6 +1,7 @@
 package attribution
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -71,5 +72,44 @@ func TestHunkEncodeRoundTrip(t *testing.T) {
 	h := Hunk{Lines: []HunkLine{{Text: "ctx"}, {Text: "new", Added: true}, {}, {Text: "+literal plus", Added: true}}}
 	if got := DecodeHunk(h.Encode()); !reflect.DeepEqual(got, h) {
 		t.Errorf("round trip = %+v, want %+v", got, h)
+	}
+}
+
+// All hunks of a diff have the same replaced lines. Many of them are encoded once.
+func TestEncodeHunks(t *testing.T) {
+	var before, after []string
+	for i := range 6000 {
+		l := fmt.Sprintf("a line of the file, number %d", i)
+		before = append(before, l)
+		if i%10 == 0 {
+			l += " changed"
+		}
+		after = append(after, l)
+	}
+	diff := func(n int) []Hunk {
+		return DiffHunks(strings.Join(before[:n], "\n"), strings.Join(after[:n], "\n"))
+	}
+	other := Hunk{Lines: []HunkLine{{Text: "x", Added: true}}}
+	for _, tc := range []struct {
+		name   string
+		hunks  []Hunk
+		shared bool
+	}{
+		{"few", diff(60), false},
+		{"many", append(diff(6000), other, Hunk{Lines: other.Lines, Replaced: []string{"y"}}), true},
+	} {
+		enc := EncodeHunks(tc.hunks)
+		size := 0
+		for _, h := range enc {
+			for _, l := range h {
+				size += len(l)
+			}
+		}
+		if SharesReplaced(enc) != tc.shared || size > 1<<20 {
+			t.Errorf("%s: shares replaced lines: %v; %d bytes", tc.name, !tc.shared, size)
+		}
+		if got := DecodeHunks(enc); !reflect.DeepEqual(got, tc.hunks) {
+			t.Errorf("%s: the hunks changed", tc.name)
+		}
 	}
 }
