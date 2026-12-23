@@ -14,6 +14,7 @@ The Go version is pinned in `go.mod` only; `mise.toml` reads it from there. Chan
 - `make test` — run unit tests (`go test ./...`); single test: `go test ./internal/attribution -run TestName`
 - `make vet` — `go vet`, including the `e2e`-tagged package
 - `make e2e` — end-to-end suite against a real coding agent (slow; see `docs/e2e.md`); `E2E_AGENT=codex` or `copilot` for the others
+- `make compat` — replays scripted sessions with the last release and the working tree sharing one state directory (needs git tags)
 
 ## Architecture
 
