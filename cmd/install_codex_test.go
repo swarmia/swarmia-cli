@@ -156,6 +156,39 @@ func TestInstallCodexScopes(t *testing.T) {
 	}
 }
 
+// A message someone set themselves is kept: changing it would change the hook's
+// trust hash, and Codex would skip the hook until it's approved again.
+func TestInstallCodexKeepsCustomStatusMessage(t *testing.T) {
+	repo := codexRepo(t)
+	path := filepath.Join(repo, ".codex", "hooks.json")
+	var out bytes.Buffer
+	if err := runInstall(&out, repo, installOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := strings.Replace(string(data), hookStatusMessage, "my name", 1)
+	if custom == string(data) {
+		t.Fatalf("statusMessage not found in:\n%s", data)
+	}
+	if err := os.WriteFile(path, []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := runInstall(&out, repo, installOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "already configured") {
+		t.Errorf("output:\n%s", out.String())
+	}
+	if got, _ := os.ReadFile(path); string(got) != custom {
+		t.Errorf("hooks changed to:\n%s", got)
+	}
+}
+
 // Codex hooks are named; naming hooks an earlier version installed changes
 // their trust hash, so install says they need trusting again (and --trust
 // re-trusts them).

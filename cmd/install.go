@@ -43,7 +43,8 @@ var installCmd = &cobra.Command{
 		"and adds the Swarmia hooks to each one's settings.\n\n" +
 		"It is idempotent: hooks already present are left alone, and unrelated settings and\n" +
 		"hooks are preserved. Hooks for subcommands that no longer exist (process-logs) are\n" +
-		"removed, and swarmia-cli hooks installed without a name (statusMessage) get one.\n\n" +
+		"removed. Codex hooks installed without a name (statusMessage) get one, and Claude\n" +
+		"Code hooks lose the one that earlier versions gave them.\n\n" +
 		"--scope picks the settings file:\n" +
 		"  project  .claude/settings.json, .codex/hooks.json, .github/hooks/swarmia.json —\n" +
 		"           committed, so hooks for everyone (default)\n" +
@@ -121,9 +122,12 @@ type agentConfig struct {
 	// differ; install rewrites it to the current one. nil when there's none.
 	legacyInRepo func(rel, args string) string
 	hooks        []hookSpec
+	// statusMessage names the hooks. If it's empty, install removes the one
+	// that versions 0.3.2 to 0.4.0 gave them.
+	statusMessage string
 	// install adds the hooks to the agent's settings file, if not as
 	// installHooks does.
-	install func(path, command string, rewrites map[string]string, specs []hookSpec, dryRun bool) (hookChanges, error)
+	install func(path, command string, rewrites map[string]string, specs []hookSpec, statusMessage string, dryRun bool) (hookChanges, error)
 	// guard makes a hook command that runs a binary outside the repository
 	// do nothing, quietly, if the binary isn't there; nil leaves it as is.
 	guard func(cmd, args string) string
@@ -145,6 +149,7 @@ type hookChanges struct {
 	added   int
 	updated int
 	named   int
+	unnamed int
 	removed int
 	guarded int // bare $PATH hooks guarded rather than updated
 	// pathHooks: some hook runs swarmia-cli from $PATH; mixedHooks: others
@@ -153,12 +158,11 @@ type hookChanges struct {
 }
 
 func (c hookChanges) changed() bool {
-	return c.added > 0 || c.updated > 0 || c.guarded > 0 || c.named > 0 || c.removed > 0
+	return c.added > 0 || c.updated > 0 || c.guarded > 0 || c.named > 0 || c.unnamed > 0 || c.removed > 0
 }
 
-// hookStatusMessage names swarmia-cli's hooks: Codex lists hooks by it in
-// /hooks ("Unnamed hook" without one), and Claude Code shows it while the
-// hook runs.
+// hookStatusMessage names swarmia-cli's hooks in Codex's /hooks. It's also the
+// text to remove from Claude Code's: if it changes, keep removing this one.
 const hookStatusMessage = "Swarmia: log session activity"
 
 var supportedAgents = []agentConfig{claudeCodeAgent, codexAgent, copilotAgent}
@@ -212,7 +216,7 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 		if ag.install != nil {
 			install = ag.install
 		}
-		res, err := install(path, ag.hookCommand(ref, scope), ag.hookRewrites(ref, scope), ag.hooks, opts.dryRun)
+		res, err := install(path, ag.hookCommand(ref, scope), ag.hookRewrites(ref, scope), ag.hooks, ag.statusMessage, opts.dryRun)
 		if err != nil {
 			return fmt.Errorf("%s: %w", ag.Title, err)
 		}
@@ -241,6 +245,9 @@ func runInstall(out io.Writer, repoDir string, opts installOpts) error {
 			}
 			if res.named > 0 {
 				msg += fmt.Sprintf(", named %d hook(s)", res.named)
+			}
+			if res.unnamed > 0 {
+				msg += fmt.Sprintf(", removed the status message of %d hook(s)", res.unnamed)
 			}
 			if res.removed > 0 {
 				msg += fmt.Sprintf(", removed %d obsolete hook(s)", res.removed)
@@ -522,6 +529,8 @@ var claudeCodeAgent = agentConfig{
 		return nil
 	},
 	hooks: claudeHookSpecs,
+	// No statusMessage: grok runs these hooks too, and reports an error for
+	// each that has one.
 }
 
 // hookSpec is one hook to install: log-hook on an event, under a matcher,
@@ -546,7 +555,7 @@ var claudeHookSpecs = []hookSpec{
 // each spec, rewrites hooks as rewrites maps them, and removes
 // obsolete swarmia-cli hooks. The file is only written when something changed,
 // and never in a dry run.
-func installHooks(path, command string, rewrites map[string]string, specs []hookSpec, dryRun bool) (hookChanges, error) {
+func installHooks(path, command string, rewrites map[string]string, specs []hookSpec, statusMessage string, dryRun bool) (hookChanges, error) {
 	doc, layout, err := readJSONDocument(path)
 	if err != nil {
 		return hookChanges{}, err
@@ -560,11 +569,15 @@ func installHooks(path, command string, rewrites map[string]string, specs []hook
 		}
 	}
 	for _, s := range specs {
-		if ensureHook(doc, s, command) {
+		if ensureHook(doc, s, command, statusMessage) {
 			res.added++
 		}
 	}
-	res.named = nameHooks(doc)
+	if statusMessage != "" {
+		res.named = nameHooks(doc, statusMessage)
+	} else {
+		res.unnamed = unnameHooks(doc)
+	}
 	for _, cmd := range allLogHookCommandsIn(doc) {
 		if runsFromPath(cmd) {
 			res.pathHooks = true
@@ -586,7 +599,7 @@ func installHooks(path, command string, rewrites map[string]string, specs []hook
 // when such a hook already exists, matching any swarmia-cli command regardless of
 // how the binary is referenced so re-running with a different --binary won't
 // duplicate. Existing unrelated groups and hooks are preserved.
-func ensureHook(doc map[string]any, spec hookSpec, command string) bool {
+func ensureHook(doc map[string]any, spec hookSpec, command, statusMessage string) bool {
 	event, matcher := spec.event, spec.matcher
 	hooks := childMap(doc, "hooks")
 	arr, _ := hooks[event].([]any)
@@ -601,7 +614,10 @@ func ensureHook(doc map[string]any, spec hookSpec, command string) bool {
 		}
 	}
 
-	newHook := map[string]any{"type": "command", "command": command, "statusMessage": hookStatusMessage}
+	newHook := map[string]any{"type": "command", "command": command}
+	if statusMessage != "" {
+		newHook["statusMessage"] = statusMessage
+	}
 	if spec.timeout > 0 {
 		newHook["timeout"] = spec.timeout
 	}
@@ -646,29 +662,44 @@ func replaceHookCommand(doc map[string]any, from, to string) int {
 	return n
 }
 
-// nameHooks gives swarmia-cli's log-hook hooks that have no statusMessage
-// ours, returning how many it named. Hooks installed by earlier versions had
-// none; a message someone set themselves is left alone.
-func nameHooks(doc map[string]any) int {
+// nameHooks sets the statusMessage of swarmia-cli's log-hook hooks that have
+// none, as before version 0.3.2, and returns how many it named.
+func nameHooks(doc map[string]any, statusMessage string) (n int) {
+	eachLogHook(doc, func(hook map[string]any) {
+		if _, has := hook["statusMessage"]; !has {
+			hook["statusMessage"] = statusMessage
+			n++
+		}
+	})
+	return n
+}
+
+// unnameHooks removes hookStatusMessage from swarmia-cli's log-hook hooks and
+// returns how many had it. Any other message is left alone.
+func unnameHooks(doc map[string]any) (n int) {
+	eachLogHook(doc, func(hook map[string]any) {
+		if hook["statusMessage"] == hookStatusMessage {
+			delete(hook, "statusMessage")
+			n++
+		}
+	})
+	return n
+}
+
+// eachLogHook visits the hooks in matcher groups that run swarmia-cli log-hook.
+func eachLogHook(doc map[string]any, visit func(hook map[string]any)) {
 	hooks, _ := doc["hooks"].(map[string]any)
-	n := 0
 	for _, v := range hooks {
 		groups, _ := v.([]any)
 		for _, g := range groups {
 			gm, _ := g.(map[string]any)
 			for _, h := range asSlice(gm, "hooks") {
-				hm, ok := h.(map[string]any)
-				if !ok || !runsSwarmia(hookCommand(hm), "log-hook") {
-					continue
-				}
-				if _, has := hm["statusMessage"]; !has {
-					hm["statusMessage"] = hookStatusMessage
-					n++
+				if hm, ok := h.(map[string]any); ok && runsSwarmia(hookCommand(hm), "log-hook") {
+					visit(hm)
 				}
 			}
 		}
 	}
-	return n
 }
 
 // obsoleteSubcommands are swarmia-cli subcommands that earlier versions wired
