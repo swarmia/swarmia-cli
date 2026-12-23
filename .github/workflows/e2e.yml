@@ -24,7 +24,7 @@ on:
         description: "Version or npm dist-tag (empty: each agent's channels)"
         default: ""
       model:
-        description: "Model for the agent (empty: Claude Code sonnet, the others' defaults)"
+        description: "Model for the agent (empty: Claude Code sonnet, Grok Build gpt-6.2-sol, the others' defaults)"
         default: ""
 
 permissions:
@@ -102,20 +102,19 @@ jobs:
           E2E_COPILOT_MODEL: ${{ matrix.agent == 'copilot' && inputs.model || '' }}
           E2E_GROK_MODEL: ${{ matrix.agent == 'cursor' && inputs.model || '' }}
           E2E_ARTIFACTS: ${{ runner.temp }}/e2e-artifacts
-          # Copilot and Grok Build runs check the setup alone until the environment
-          # has a COPILOT_GITHUB_TOKEN or an XAI_API_KEY.
-          E2E_REQUIRE_AUTH: ${{ (matrix.agent != 'copilot' || secrets.COPILOT_GITHUB_TOKEN != '') && (matrix.agent != 'cursor' || secrets.XAI_API_KEY != '') && '1' || '' }}
+          # Copilot runs check the setup alone until the environment has a
+          # COPILOT_GITHUB_TOKEN.
+          E2E_REQUIRE_AUTH: ${{ (matrix.agent != 'copilot' || secrets.COPILOT_GITHUB_TOKEN != '') && '1' || '' }}
           ANTHROPIC_FEDERATION_RULE_ID: ${{ matrix.agent == 'claude-code' && vars.ANTHROPIC_FEDERATION_RULE_ID || '' }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
-          # Only Codex runs get the key, and the suite hands it to the agent
-          # process alone.
-          OPENAI_API_KEY: ${{ matrix.agent == 'codex' && secrets.OPENAI_API_KEY || '' }}
+          # Only Codex and Grok Build runs get the key (grok runs an OpenAI model),
+          # and the suite hands it to the agent process alone.
+          OPENAI_API_KEY: ${{ (matrix.agent == 'codex' || matrix.agent == 'cursor') && secrets.OPENAI_API_KEY || '' }}
           # Likewise for Copilot runs: a fine-grained token, with the Copilot
           # Requests permission, of an account with a Copilot seat.
           COPILOT_GITHUB_TOKEN: ${{ matrix.agent == 'copilot' && secrets.COPILOT_GITHUB_TOKEN || '' }}
-          XAI_API_KEY: ${{ matrix.agent == 'cursor' && secrets.XAI_API_KEY || '' }}
         run: make e2e
 
       # Artifacts are public. The suite scrubs every credential it knows of as
@@ -124,13 +123,12 @@ jobs:
       - name: Check artifacts for credentials
         if: always()
         env:
-          OPENAI_API_KEY: ${{ matrix.agent == 'codex' && secrets.OPENAI_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ (matrix.agent == 'codex' || matrix.agent == 'cursor') && secrets.OPENAI_API_KEY || '' }}
           COPILOT_GITHUB_TOKEN: ${{ matrix.agent == 'copilot' && secrets.COPILOT_GITHUB_TOKEN || '' }}
-          XAI_API_KEY: ${{ matrix.agent == 'cursor' && secrets.XAI_API_KEY || '' }}
           DIR: ${{ runner.temp }}/e2e-artifacts
         run: |
           [ -d "$DIR" ] || exit 0
-          for key in "$OPENAI_API_KEY" "$COPILOT_GITHUB_TOKEN" "$XAI_API_KEY"; do
+          for key in "$OPENAI_API_KEY" "$COPILOT_GITHUB_TOKEN"; do
             if [ -n "$key" ] && grep -rqF -- "$key" "$DIR"; then
               rm -rf "$DIR"
               echo "::error::A credential reached the artifacts; they are not uploaded."

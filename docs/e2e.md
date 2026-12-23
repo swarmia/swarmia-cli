@@ -24,8 +24,9 @@ E2E_ARTIFACTS=/tmp/e2e make e2e           # keep logs, transcripts, payloads
 ```
 
 `E2E_MODEL` picks Claude Code's model (default `sonnet`), `E2E_CODEX_MODEL`
-Codex's, `E2E_COPILOT_MODEL` Copilot's and `E2E_GROK_MODEL` grok's (default: the agent's own; e.g.
-`gpt-5.6-sol` has Copilot edit with patches instead of `edit`/`create`).
+Codex's and `E2E_COPILOT_MODEL` Copilot's (default: the agent's own; e.g.
+`gpt-5.6-sol` has Copilot edit with patches instead of `edit`/`create`), and
+`E2E_GROK_MODEL` grok's, an OpenAI model (default `gpt-6.2-sol`).
 
 Claude Code's credentials, first match wins (nothing else from your
 environment leaks in):
@@ -49,8 +50,10 @@ Copilot's: a GitHub token of an account with a Copilot seat,
 e2e E2E_AGENT=copilot`; in CI, a fine-grained token with the Copilot Requests
 permission.
 
-Grok Build's: `XAI_API_KEY`. A `grok login` isn't used: the suite has its own
-`HOME`.
+Grok Build's: `OPENAI_API_KEY`. The suite configures grok to run an OpenAI model
+(`[model.<name>]` in `~/.grok/config.toml`), so it needs no xAI account. What it
+tests is grok's hooks, tools and usage files, which don't depend on whose model
+runs. Grok's own models may use its tools differently.
 
 Without credentials the suite still sets everything up (installs, fixture,
 hooks, and for Codex and Grok Build the hook checks below) and then skips the agent steps,
@@ -195,14 +198,14 @@ channels, which separates "the agent changed" from "we broke something":
 Jobs run in the `e2e` GitHub environment, which only `main` may deploy to and
 which holds the `ANTHROPIC_*` federation variables, the `OPENAI_API_KEY`
 secret (a dedicated OpenAI project with a spend cap), and the
-`COPILOT_GITHUB_TOKEN` and `XAI_API_KEY` secrets (without them, Copilot and
-Grok Build jobs check the setup and skip the agent steps). The Anthropic federation
+`COPILOT_GITHUB_TOKEN` secret (without it, Copilot jobs check the setup and
+skip the agent steps). The Anthropic federation
 rule accepts only that environment's OIDC subject,
 `repo:swarmia/swarmia-cli:environment:e2e`, so pull requests, forks and other
-branches can't obtain Anthropic credentials. Only Codex jobs get the OpenAI
-key, only Copilot jobs the GitHub token and only Grok Build jobs the xAI key;
-before uploading artifacts, a workflow step checks them for all three once more and withholds them if one is
-there.
+branches can't obtain Anthropic credentials. Only Codex and Grok Build jobs get
+the OpenAI key, and only Copilot jobs the GitHub token; before uploading
+artifacts, a workflow step checks them for both once more and withholds them if
+one is there.
 
 ## Phases
 
@@ -219,5 +222,5 @@ there.
    local run (1.0.112): precision, recall and class agreement 1.000 for both
    sessions.
 5. Grok Build CLI, on both channels, with the same scenario and oracle. So far
-   only the setup has run, without credentials.
+   it has passed with scripted model responses, not with a real model.
 6. Install through the npm package; delivery to a fake `hook`; macOS.

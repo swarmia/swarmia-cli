@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +22,7 @@ type grokBuild struct{}
 func (grokBuild) name() string           { return "cursor" }
 func (grokBuild) projectDir() string     { return ".claude" }
 func (grokBuild) versionVar() string     { return "E2E_GROK_VERSION" }
-func (grokBuild) model() string          { return os.Getenv("E2E_GROK_MODEL") }
+func (grokBuild) model() string          { return envOr("E2E_GROK_MODEL", "gpt-6.2-sol") }
 func (grokBuild) installFlags() []string { return nil }
 
 // install installs the grok CLI at the requested version or dist-tag (latest is the
@@ -38,10 +39,27 @@ func (grokBuild) install(e *env, version string) {
 
 var grokEnv = []string{"GROK_DISABLE_AUTOUPDATER=1"}
 
-// prepare checks, without a model, that grok loads every hook: it leaves out those it
-// can't. Folder trust is off for this, as nothing has trusted the folder yet.
-func (grokBuild) prepare(e *env) {
+// grokConfig has grok run an OpenAI model with the caller's key. With Chat Completions,
+// grok's default, OpenAI's reasoning models can't call tools.
+const grokConfig = `[models]
+default = %[1]q
+session_summary = %[1]q
+
+[model.%[1]q]
+model = %[1]q
+base_url = "https://api.openai.com/v1"
+api_backend = "responses"
+env_key = "OPENAI_API_KEY"
+`
+
+// prepare configures grok's model and checks, without calling it, that grok loads every
+// hook: it leaves out those it can't. Folder trust is off for this, as nothing has trusted
+// the folder yet.
+func (g grokBuild) prepare(e *env) {
 	e.t.Helper()
+	config := filepath.Join(e.home, ".grok", "config.toml")
+	must(e.t, os.MkdirAll(filepath.Dir(config), 0o755))
+	must(e.t, os.WriteFile(config, []byte(fmt.Sprintf(grokConfig, g.model())), 0o644))
 	out := e.run(e.workspace, append([]string{"GROK_FOLDER_TRUST=0"}, grokEnv...), e.agentBin, "inspect")
 	e.keepBytes("grok-inspect.txt", []byte(out))
 	data, err := os.ReadFile(filepath.Join(e.workspace, ".claude", "settings.json"))
@@ -60,9 +78,10 @@ func (grokBuild) prepare(e *env) {
 	}
 }
 
+// detectAuth: an OpenAI API key. The suite has no xAI account.
 func (grokBuild) detectAuth() auth {
-	if k := os.Getenv("XAI_API_KEY"); k != "" {
-		return auth{kind: authAPIKey, vars: []string{"XAI_API_KEY=" + k}}
+	if k := os.Getenv("OPENAI_API_KEY"); k != "" {
+		return auth{kind: authAPIKey, vars: []string{"OPENAI_API_KEY=" + k}}
 	}
 	return auth{}
 }
@@ -82,14 +101,11 @@ func (g grokBuild) fork(e *env, step, parentID, prompt string) agentRun {
 }
 
 // exec runs `grok -p`. --trust trusts the fixture's folder, so grok runs its hooks.
-func (grokBuild) exec(e *env, step, prompt string, sessionArgs ...string) agentRun {
+func (g grokBuild) exec(e *env, step, prompt string, sessionArgs ...string) agentRun {
 	e.t.Helper()
 	args := append([]string{"-p", prompt, "--output-format", "streaming-messages-json",
 		"--permission-mode", "bypassPermissions", "--trust", "--no-auto-update",
-		"--max-turns", envOr("E2E_MAX_TURNS", "40")}, sessionArgs...)
-	if m := os.Getenv("E2E_GROK_MODEL"); m != "" {
-		args = append(args, "--model", m)
-	}
+		"--model", g.model(), "--max-turns", envOr("E2E_MAX_TURNS", "40")}, sessionArgs...)
 	cmd := exec.Command(e.agentBin, args...)
 	cmd.Dir = e.workspace
 	cmd.Env = append(append(append([]string{}, e.base...), grokEnv...), e.agentEnv()...)
