@@ -15,6 +15,7 @@ import (
 	"github.com/swarmia/swarmia-cli/internal/agent"
 	"github.com/swarmia/swarmia-cli/internal/attribution"
 	"github.com/swarmia/swarmia-cli/internal/events"
+	"github.com/swarmia/swarmia-cli/internal/gitrepo"
 )
 
 var t0 = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -597,6 +598,39 @@ func TestFoldSkipsRecordsSessionsAlreadyHave(t *testing.T) {
 // emailIs is Options.AuthorEmail for a user with the same email everywhere.
 func emailIs(email string) func(string) string {
 	return func(string) string { return email }
+}
+
+// A removed worktree's edits belong to its clone only in a session that can still read the
+// clone through another worktree. Another session keeps the commits it has.
+func TestRepoKeysOfRemovedWorktree(t *testing.T) {
+	root := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	repo, err := gitrepo.Find(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(t.TempDir(), "gone")
+	noted := map[string]Worktree{gone: {CommonDir: repo.CommonDir}}
+	known := map[string]string{}
+	for _, tc := range []struct {
+		name  string
+		s     Session
+		roots []string
+		want  string
+	}{
+		{"with another worktree", Session{Worktrees: noted}, []string{gone, repo.Root}, repo.CommonDir},
+		{"alone", Session{Worktrees: noted}, []string{gone}, gone},
+		{"not noted", Session{}, []string{gone, repo.Root}, gone},
+	} {
+		for _, r := range tc.roots {
+			tc.s.Edits = append(tc.s.Edits, Edit{Root: r})
+		}
+		if got := tc.s.repoKeys(known)[gone]; got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }
 
 // A worktree that can't be described doesn't stop the run for the other sessions.

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -809,6 +810,51 @@ func TestRunWhereAWorktreeWasRemoved(t *testing.T) {
 	}
 }
 
+// A session that committed in two worktrees of a clone keeps both commits, once each, when
+// one of them is removed, and when the other is too.
+func TestCommitsOfRemovedWorktree(t *testing.T) {
+	for _, order := range [][]string{{"w1", "w2"}, {"w2", "w1"}} {
+		t.Run(order[0]+" removed first", func(t *testing.T) {
+			in, base := newIngest(t), tempDir(t)
+			repo := newRepoAt(t, filepath.Join(base, "app"))
+			configure(t, repo, in.srv.URL, "tok")
+			inBackground(t)
+			projectIn(t, repo)
+			for _, w := range []string{"w1", "w2"} {
+				dir := filepath.Join(base, w)
+				git(t, repo, "worktree", "add", "-q", dir)
+				agentWritesAndCommits(t, dir, filepath.Join(dir, w+".go"), "var "+w+" = \"from the agent\"\n")
+				git(t, dir, "update-ref", "refs/remotes/origin/"+w, "HEAD")
+			}
+			hook(t, map[string]any{"hook_event_name": "SessionEnd", "cwd": repo})
+			for n := range 3 { // worktrees removed
+				if n > 0 {
+					git(t, repo, "worktree", "remove", "--force", filepath.Join(base, order[n-1]))
+				}
+				for _, when := range []string{"before", "after"} { // before and after the session goes on
+					if err := processCmd.RunE(processCmd, nil); err != nil {
+						t.Fatal(err)
+					}
+					if len(in.sent) == 0 {
+						t.Fatal("nothing sent")
+					}
+					p := in.sent[len(in.sent)-1]
+					var paths []string
+					for _, c := range p.Commits {
+						paths = append(paths, c.Path)
+					}
+					slices.Sort(paths)
+					if !slices.Equal(paths, []string{"w1.go", "w2.go"}) || p.Repos[0].AILinesKept != 2 {
+						t.Errorf("%d removed, %s more events: committed %v, repos %+v", n, when, paths, p.Repos)
+					}
+					hook(t, map[string]any{"session_id": "s", "hook_event_name": "UserPromptSubmit", "cwd": repo, "prompt": "another"})
+					hook(t, map[string]any{"session_id": "s", "hook_event_name": "SessionEnd", "cwd": repo})
+				}
+			}
+		})
+	}
+}
+
 // Every run notes the worktrees' prompt settings, also one that can't deliver.
 func TestOptOutSeenWhileNotDelivering(t *testing.T) {
 	for _, why := range []string{"backing off", "no token"} {
@@ -855,6 +901,43 @@ func TestOptOutSeenWhileNotDelivering(t *testing.T) {
 				t.Errorf("sent %+v, want one session with its prompts withheld", in.sent)
 			}
 		})
+	}
+}
+
+// A commit pushed after the last run that saw its worktree is still sent, and stays sent
+// when the remote branch is deleted.
+func TestCommitPushedBeforeWorktreeRemoved(t *testing.T) {
+	in, base := newIngest(t), tempDir(t)
+	repo, worktree := newRepoAt(t, filepath.Join(base, "app")), filepath.Join(base, "wt")
+	configure(t, repo, in.srv.URL, "tok")
+	inBackground(t)
+	projectIn(t, repo)
+	git(t, repo, "worktree", "add", "-q", worktree)
+	agentWritesAndCommits(t, worktree, filepath.Join(worktree, "a.go"), "var a = 1\n")
+	for _, step := range []struct {
+		name    string
+		do      func()
+		commits int
+	}{
+		{"not pushed", func() {}, 0},
+		{"pushed, worktree removed", func() {
+			git(t, worktree, "update-ref", "refs/remotes/origin/wt", "HEAD")
+			git(t, repo, "worktree", "remove", "--force", worktree)
+		}, 1},
+		{"remote branch deleted", func() { git(t, repo, "update-ref", "-d", "refs/remotes/origin/wt") }, 1},
+	} {
+		step.do()
+		hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "cwd": repo, "prompt": step.name})
+		hook(t, map[string]any{"hook_event_name": "SessionEnd", "cwd": repo})
+		if err := processCmd.RunE(processCmd, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(in.sent) == 0 {
+			t.Fatalf("%s: nothing sent", step.name)
+		}
+		if p := in.sent[len(in.sent)-1]; len(p.Commits) != step.commits {
+			t.Errorf("%s: commits %+v, want %d", step.name, p.Commits, step.commits)
+		}
 	}
 }
 

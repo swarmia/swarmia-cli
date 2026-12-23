@@ -941,24 +941,25 @@ func addedLines(e Edit) []string {
 // replacements are matched. Pushed status is refreshed every time.
 //
 // A repository that can't be read (its worktrees were removed) keeps the
-// commits it had.
+// commits it had, except that they can still become pushed (see updatePushed).
 func Attribute(sessions []*Session, opts Options, now time.Time) error {
 	repos := map[string]*repoCommits{} // by repository (see repoKeyOf)
-	keyOf := map[string]string{}       // worktree root -> repository
+	known := map[string]string{}       // worktree root -> repository
+	keysOf := map[*Session]map[string]string{}
 	for _, s := range sessions {
+		keyOf := s.repoKeys(known)
+		keysOf[s] = keyOf
 		for _, e := range s.Edits {
 			if e.Root == "" {
 				continue // from a session stored outside any repository
 			}
-			key, ok := keyOf[e.Root]
-			if !ok {
-				key = repoKeyOf(e.Root)
-				keyOf[e.Root] = key
-			}
+			key := keyOf[e.Root]
 			rc := repos[key]
 			if rc == nil {
 				rc = &repoCommits{root: e.Root}
 				repos[key] = rc
+			} else if known[rc.root] != key {
+				rc.root = e.Root // that one was removed
 			}
 			if rc.earliest.IsZero() || e.At.Before(rc.earliest) {
 				rc.earliest = e.At
@@ -968,9 +969,13 @@ func Attribute(sessions []*Session, opts Options, now time.Time) error {
 	for _, rc := range repos {
 		rc.load(opts)
 	}
+	clones := map[string]*repo{} // of removed worktrees, by git common dir
 	for _, s := range sessions {
 		if len(s.Edits) > 0 {
-			s.Try(FailedAttribution, func() { attributeSession(s, repos, keyOf, now) })
+			s.Try(FailedAttribution, func() {
+				attributeSession(s, repos, keysOf[s], now)
+				s.updatePushed(repos, keysOf[s], clones)
+			})
 		}
 	}
 	return nil
@@ -1069,9 +1074,20 @@ func attributeSession(s *Session, repos map[string]*repoCommits, keyOf map[strin
 		})
 		s.Attribution = &Attribution{Key: key, ComputedAt: now, Commits: commits, Matched: matched}
 	}
+}
+
+// updatePushed refreshes which of the session's commits are pushed. In a removed worktree,
+// one can only become pushed: the commits that replaced it are no longer matched there.
+func (s *Session) updatePushed(repos map[string]*repoCommits, keyOf map[string]string, clones map[string]*repo) {
 	for i, c := range s.Attribution.Commits {
+		dir := s.Worktrees[c.Root].CommonDir
 		if rc := repos[keyOf[c.Root]]; rc != nil && rc.ok {
 			s.Attribution.Commits[i].Pushed = rc.r.isPushed(c.SHA)
+		} else if !c.Pushed && dir != "" {
+			if clones[dir] == nil {
+				clones[dir] = newRepo(dir)
+			}
+			s.Attribution.Commits[i].Pushed = clones[dir].isPushed(c.SHA)
 		}
 	}
 }
@@ -1109,6 +1125,31 @@ func (rc *repoCommits) load(opts Options) {
 		}
 	}
 	rc.commits, rc.ok = commits, true
+}
+
+// repoKeys is repoKeyOf (cached in known) for each worktree the session edited in. A removed
+// one's is its clone if the session also edited in a worktree of it that still exists.
+func (s *Session) repoKeys(known map[string]string) map[string]string {
+	keyOf := map[string]string{}
+	readable := map[string]bool{}
+	for _, e := range s.Edits {
+		if _, ok := keyOf[e.Root]; ok || e.Root == "" {
+			continue
+		}
+		key, ok := known[e.Root]
+		if !ok {
+			key = repoKeyOf(e.Root)
+			known[e.Root] = key
+		}
+		keyOf[e.Root] = key
+		readable[key] = key != e.Root
+	}
+	for root, key := range keyOf {
+		if dir := s.Worktrees[root].CommonDir; key == root && readable[dir] {
+			keyOf[root] = dir
+		}
+	}
+	return keyOf
 }
 
 // repoKeyOf identifies the repository of a worktree, so the worktrees of one
