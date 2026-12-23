@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -130,6 +131,18 @@ func TestParseCursorDesktopSubagent(t *testing.T) {
 	}
 	if got := new(GrokParents).RecordSessionID(Cursor.Name, payload); got != "top" {
 		t.Errorf("RecordSessionID = %q", got)
+	}
+	// Its own subagent names it, not the session both are part of.
+	nested := bytes.Replace(bytes.Replace(payload, []byte(`"child"`), []byte(`"nested"`), 1), []byte(`"parent_agent_id":"top"`), []byte(`"parent_agent_id":"child"`), 1)
+	var parents GrokParents
+	for _, p := range [][]byte{payload, nested} {
+		ev, _ := Cursor.Parse(p)
+		if parents.Resolve(&ev); ev.SessionID != "top" || !ev.Subagent {
+			t.Errorf("resolved as %+v", ev)
+		}
+		if got := parents.RecordSessionID(Cursor.Name, p); got != "top" {
+			t.Errorf("RecordSessionID = %q", got)
+		}
 	}
 }
 

@@ -44,7 +44,7 @@ A `Write` payload doesn't say what the file held before. Taking all of `content`
 - When a stop hook makes the agent go on, the app sends the hook's text like a developer's prompt, as a new turn. The `loop_count` of that turn's `stop` is above 0, and 0 again for the developer's next prompt. Until then, it counts as the developer's.
 - When a background command or subagent ends, the agent goes on without a prompt event, and its `stop` has an id that no prompt had. The turn counts from the agent's first tool call after the turn before, or else from its end.
 
-**Subagents** have a session id of their own. `parent_agent_id` in their tool events names the parent, and the events are folded into its session. Their usage isn't reported, and the parent's doesn't seem to include it.
+**Subagents** have a session id of their own. `parent_agent_id` in their tool events names the parent, and the events are folded into its session. A subagent's own subagents name that subagent, whose earlier events name its parent, so they are folded into the same session. Their usage isn't reported, and the parent's doesn't seem to include it.
 
 **Background commands** return a result without an exit code, which is taken as still running. As in the CLI, they are logged but not compared.
 
@@ -77,7 +77,7 @@ Payloads have Claude Code's field names next to grok's own, and grok's tool name
 - **Large edits:** grok drops a tool's result over 128 KiB, and shortens such an input. The edit is then found from the content saved before it, as in the desktop app.
 - **Failures:** a failed edit arrives as `PostToolUse`, with the error as its result. In case a message isn't about an error, the edit is recorded anyway if the file holds exactly what it would have written. A shell command that exits nonzero does too, and is read as `failed` with its exit code, or without a status if a large output pushed the exit code out of the payload.
 - **Background commands** are logged but not compared, as their writes can't be told apart from later work.
-- **Subagents** have a session id of their own. In the unified build, their transcript's path names the parent, and their events are folded into its session. A subagent's own subagents are folded into the same session. In the standard build, no payload names it, but the parent's directory has a `subagents/<id>`, which grok creates before the subagent's first event. A background run looks it up once and keeps the answer in the session. If neither names the parent, they are a session of their own. A subagent's first events have no transcript path yet and are left out.
+- **Subagents** have a session id of their own. In the unified build, their transcript's path names the parent, and their events are folded into its session. A subagent's own subagents are folded into the same session. In the standard build, no payload names it, but the parent's directory has a `subagents/<id>`, which grok creates before the subagent's first event. A background run looks it up once and keeps the answer in the session. If neither names the parent, they are a session of their own. A subagent's first events have no transcript path yet and are left out. A later one without it counts in the session that an earlier one named.
 - **`Execute` cells** run JavaScript that can write files, run commands and start agents. In the unified build, each of these runs the hooks as a call of its own, and is captured like the model's own calls. The results are JSON in a string: `{"file_path":…,"success":true}` or `{"output":…,"exitCode":0}`. A write that fails is a `PostToolUseFailure`.
 - **Line endings:** for a file with CRLF, the payloads have LF. The lines are compared without their endings.
 - **Turns of its own:** when a background task ends, grok goes on without a prompt hook, and only a `Stop` follows. Its `promptId` is one that no prompt had, so it is stored as an automatic turn. When that turn started isn't said: it counts from the first tool call after the turn before, or else from its end. The standard build does run the prompt hook, with a text in `<system-reminder>`, which makes the turn automatic too.
@@ -103,7 +103,6 @@ A tool with a name we don't know is treated the same way if it names a file, but
 
 - The payloads of the other edit tools.
 - Whether the desktop app ever repeats a payload, for example by running the same command twice under one `tool_use_id`. The second would be taken for a copy of the first. None did in our captures.
-- Subagents of subagents in the desktop app. They may become sessions of their own.
 - Which hooks run for what saved workflows and `monitor` commands write. Workflows use the same functions as `Execute` cells, so we expect theirs to be captured.
 - A desktop session that is continued in the CLI. Its usage from the CLI wouldn't be counted.
 - Cloud agents, and Windows.

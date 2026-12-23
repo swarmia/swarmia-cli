@@ -230,6 +230,9 @@ type Event struct {
 	At time.Time
 	// Subagent is set on the events of a Grok Build subagent, part of its parent's session.
 	Subagent bool
+	// SubagentID is that subagent's own session id. The parent its payload names, now
+	// SessionID, can be a subagent too (see GrokParents).
+	SubagentID string
 	// SubagentDir is set instead if the payload is a subagent's but doesn't name the parent:
 	// where grok stores the subagent's session (see GrokParents).
 	SubagentDir string

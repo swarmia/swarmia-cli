@@ -177,8 +177,8 @@ type Session struct {
 	// GrokEvents identifies the latest Grok Build events folded in, so one that two
 	// hooks logged counts once (see addGrokEvent).
 	GrokEvents []string `json:"grok_events,omitempty"`
-	// GrokSubagents are the ids of the subagents whose events are in this session because
-	// grok's stored sessions said so. They stay in it, even if that changes.
+	// GrokSubagents are the ids of the subagents whose events are in this session. They
+	// stay in it, even if grok's stored sessions no longer say so.
 	GrokSubagents []string `json:"grok_subagents,omitempty"`
 	// GrokStartedAt is StartedAt as the grok CLI gave it, with fractions of a second.
 	GrokStartedAt *time.Time   `json:"grok_started_at,omitempty"`
@@ -642,13 +642,7 @@ func fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 				return // from a newer swarmia-cli
 			}
 			ev, ok := ag.Parse(rec.Event)
-			subagent := ""
-			if ev.SubagentDir != "" {
-				own := ev.SessionID
-				if parents.Resolve(&ev); ev.Subagent {
-					subagent = own
-				}
-			}
+			parents.Resolve(&ev)
 			if !ok || ev.SessionID == "" {
 				return
 			}
@@ -686,8 +680,8 @@ func fold(sessions map[string]*Session, recs []events.Record, fallbackRoot strin
 			if s.AILinesByRoot == nil {
 				s.AILinesByRoot = map[string]map[string]int{}
 			}
-			if subagent != "" && !slices.Contains(s.GrokSubagents, subagent) {
-				s.GrokSubagents = append(s.GrokSubagents, subagent)
+			if ev.SubagentID != "" && !slices.Contains(s.GrokSubagents, ev.SubagentID) {
+				s.GrokSubagents = append(s.GrokSubagents, ev.SubagentID)
 			}
 			if ag == agent.Cursor {
 				if !s.addGrokEvent(rec) {

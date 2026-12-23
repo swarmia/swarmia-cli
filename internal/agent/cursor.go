@@ -149,6 +149,7 @@ func parseCursor(payload []byte) (Event, bool) {
 
 // joinParent makes a subagent's event one of its parent's session.
 func (ev *Event) joinParent(id, transcript string) {
+	ev.SubagentID = ev.SessionID
 	ev.SessionID, ev.TranscriptPath, ev.Subagent, ev.SubagentDir = id, transcript, true, ""
 	switch ev.Name {
 	case "UserPromptSubmit", "Stop", "StopCancelled", "SessionStart", "SessionEnd":
@@ -324,8 +325,8 @@ func grokParent(transcript string) (id, path string) {
 const grokUpdates = "updates.jsonl"
 
 // GrokParents finds the sessions that grok subagents work for when their payloads don't
-// say (see Event.SubagentDir). It searches grok's stored sessions, so not in a hook, and
-// once per subagent, so every event of one gets the same answer.
+// say (see Event.SubagentID and SubagentDir). It can search grok's stored sessions, so not in
+// a hook, and once per subagent, so every event of one gets the same answer.
 type GrokParents struct {
 	found map[string]string // a session's directory -> its topmost parent's, or its own
 	known map[string]string // a session's id -> the id of the one its events are in
@@ -340,8 +341,20 @@ func (g *GrokParents) Know(id, in string) {
 	g.known[id] = in
 }
 
-// Resolve makes a subagent's event one of its parent's session, if it has one.
+// Resolve makes a subagent's event one of its topmost parent's session, if it has one. It
+// needs the events in order: a subagent's own come before those of the ones it starts.
 func (g *GrokParents) Resolve(ev *Event) {
+	if ev.SubagentID != "" && ev.SessionID == "" {
+		ev.SessionID = g.known[ev.SubagentID] // from an event that did name its parent
+		return
+	}
+	if ev.SubagentID != "" {
+		if id, ok := g.known[ev.SessionID]; ok {
+			ev.SessionID = id
+		}
+		g.Know(ev.SubagentID, ev.SessionID)
+		return
+	}
 	if ev.SubagentDir == "" {
 		return
 	}

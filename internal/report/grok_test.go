@@ -175,6 +175,27 @@ func TestFoldCursorDesktopAutomaticTurns(t *testing.T) {
 	}
 }
 
+// A desktop subagent's own subagent names only the subagent, whose events can be from an earlier run.
+func TestFoldCursorDesktopNestedSubagent(t *testing.T) {
+	read := func(sec int, session, parent string) events.Record {
+		return grokRec(sec, fmt.Sprintf(`{"session_id":%q,"parent_agent_id":%q,"hook_event_name":"postToolUse","cursor_version":"headless","tool_name":"Read","tool_use_id":"u%d","tool_input":{"file_path":"/none/a"}}`, session, parent, sec))
+	}
+	for name, runs := range map[string][][]events.Record{
+		"one run":    {{read(0, "child", "s"), read(1, "nested", "child"), read(2, "deeper", "nested")}},
+		"three runs": {{read(0, "child", "s")}, {read(1, "nested", "child")}, {read(2, "deeper", "nested")}},
+	} {
+		sessions := map[string]*Session{}
+		for _, recs := range runs {
+			if failed := Fold(sessions, recs, ""); len(failed) != 0 {
+				t.Fatal(failed)
+			}
+		}
+		if s := sessions["s"]; len(sessions) != 1 || s == nil || len(s.Tools) != 3 {
+			t.Errorf("%s: %d sessions, s = %+v", name, len(sessions), s)
+		}
+	}
+}
+
 // If no receipt could be written, each hook logs the event. Its usage counts once.
 func TestFoldGrokEventLoggedTwice(t *testing.T) {
 	sessions := map[string]*Session{}

@@ -899,3 +899,17 @@ func TestLogHookCursorEditThenFormatted(t *testing.T) {
 		t.Errorf("%d AI lines in %+v, want the added one alone", s.AILines(), s.Edits)
 	}
 }
+
+// Some of a subagent's events don't name a transcript, which is what names its parent.
+func TestLogHookGrokSubagentWithoutTranscript(t *testing.T) {
+	_, path := cursorLab(t)
+	tool := func(transcript, id string) string {
+		return fmt.Sprintf(`{"hookEventName":"x","hook_event_name":"PostToolUse","session_id":"child","agent_type":"g","transcript_path":%q,"tool_name":"read_file","tool_use_id":%q}`, transcript, id)
+	}
+	logEvent(t, `{"hookEventName":"x","hook_event_name":"UserPromptSubmit","session_id":"s","prompt":"hi"}`)
+	logEvent(t, tool("/h/projects/p/agent-transcripts/s/subagents/child/child.jsonl", "a"))
+	logEvent(t, tool("", "b"))
+	if s := foldLog(t, path); len(s.Tools) != 2 {
+		t.Errorf("tools %+v, want both calls", s.Tools)
+	}
+}
