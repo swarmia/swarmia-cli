@@ -2,10 +2,12 @@ package deliver
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -265,9 +267,17 @@ func TestRedirects(t *testing.T) {
 	self, other := httptest.NewTLSServer(handler), httptest.NewTLSServer(handler)
 	defer self.Close()
 	defer other.Close()
-	// The default client, but trusting the test servers' certificate.
+	// The default client, but trusting the test servers' certificate, which is
+	// for example.com, and reaching self for every host but other.
+	transport := self.Client().Transport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != other.Listener.Addr().String() {
+			addr = self.Listener.Addr().String()
+		}
+		return new(net.Dialer).DialContext(ctx, network, addr)
+	}
 	old := http.DefaultTransport
-	http.DefaultTransport = self.Client().Transport
+	http.DefaultTransport = transport
 	defer func() { http.DefaultTransport = old }()
 
 	for _, tc := range []struct {
@@ -276,17 +286,22 @@ func TestRedirects(t *testing.T) {
 		location string
 		follow   bool
 	}{
-		{"308 on the same host", 308, self.URL + "/new", true},
-		{"307 on the same host", 307, self.URL + "/new", true},
-		{"302 loses the body", 302, self.URL + "/new", false},
+		{"308 on the same host", 308, "https://example.com/new", true},
+		{"307 on the same host", 307, "https://example.com/new", true},
+		{"the default port written out", 308, "https://example.com:443/new", true},
+		{"the host in another case", 308, "https://EXAMPLE.com/new", true},
+		{"302 loses the body", 302, "https://example.com/new", false},
 		{"another host", 308, other.URL + "/new", false},
-		{"http", 308, strings.Replace(self.URL, "https:", "http:", 1) + "/new", false},
-		{"loop", 308, self.URL + "/cli/sessions", false},
+		{"another port", 308, "https://example.com:8443/new", false},
+		{"http", 308, "http://example.com/new", false},
+		{"loop", 308, "https://example.com/cli/sessions", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status, location, posts, received = tc.status, tc.location, 0, 0
 			a := sess("a", true)
-			out, err := Deliver([]*report.Session{a}, (&server{srv: self}).opts(t, now))
+			opts := (&server{srv: self}).opts(t, now)
+			opts.Endpoint = "https://example.com/cli"
+			out, err := Deliver([]*report.Session{a}, opts)
 			if tc.follow {
 				if err != nil || out.Accepted != 1 || received != 1 {
 					t.Errorf("out = %+v, err = %v, received %d; want it delivered", out, err, received)

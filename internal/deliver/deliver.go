@@ -22,6 +22,7 @@ package deliver
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,7 +30,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -430,10 +433,16 @@ func post(client *http.Client, opts Options, sessions []payload.Payload) ([]Resu
 // 301, 302 and 303: a 2xx reply to that would mark unsent sessions as received.
 // A redirect it doesn't follow is an error reply like any other.
 func checkRedirect(req *http.Request, via []*http.Request) error {
-	if req.Method != http.MethodPost || req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host || len(via) > maxRedirects {
+	if req.Method != http.MethodPost || req.URL.Scheme != "https" || hostPort(req.URL) != hostPort(via[0].URL) || len(via) > maxRedirects {
 		return http.ErrUseLastResponse
 	}
 	return nil
+}
+
+// hostPort is an https URL's host and port in one spelling: lowercase, with
+// the default port written out.
+func hostPort(u *url.URL) string {
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), cmp.Or(u.Port(), "443"))
 }
 
 // displayable makes a server message safe to print in a terminal: control
