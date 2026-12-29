@@ -90,14 +90,14 @@ func TestFilterDriversAreNotRun(t *testing.T) {
 			t.Run(setting+scope, func(t *testing.T) {
 				isolateConfig(t, "")
 				f := newFixture(t)
-				f.commit(map[string]string{".gitattributes": "README filter=a.b\n", "README": "hi\n"})
+				f.commit(map[string]string{".gitattributes": "README filter=a.process\n", "README": "hi\n"})
 				marker, cmd := ran(t, "cat")
 				if setting == "process" {
 					marker, cmd = ran(t, "false")
 				}
 				f.git(f.repo.Root, "config", "extensions.worktreeConfig", "true")
-				f.git(f.repo.Root, "config", scope, "filter.a.b."+setting, cmd)
-				f.git(f.repo.Root, "config", scope, "filter.a.b.required", "true")
+				f.git(f.repo.Root, "config", scope, "filter.a.process."+setting, cmd)
+				f.git(f.repo.Root, "config", scope, "filter.a.process.required", "true")
 				f.write("README", "hi\n") // same content, new mtime: status re-cleans it
 				f.recordedWithout(marker)
 			})
@@ -196,45 +196,44 @@ func TestFileMissingFromPartialCloneIsNotCredited(t *testing.T) {
 	}
 }
 
-// The user's own filters, such as Git LFS's, still run, even in a repository
-// that sets the same driver.
-func TestUsersFilterStillRuns(t *testing.T) {
-	isolateConfig(t, "[filter \"up\"]\n\tclean = tr a-z A-Z\n\trequired = true\n")
-	f := newFixture(t)
-	f.commit(map[string]string{"README": "HI\n", ".gitattributes": "README filter=up\n"})
+// The user's own filters are off too: Git LFS, for one, runs the
+// lfs.extension commands that a repository sets.
+func TestUsersFilterIsNotRun(t *testing.T) {
 	marker, cmd := ran(t, "cat")
-	f.git(f.repo.Root, "config", "filter.up.clean", cmd)
-	f.write("README", "hi\n") // clean once filtered
-	snap, err := f.store.Take(context.Background(), f.repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(snap.Files) != 0 || exists(marker) {
-		t.Errorf("dirty = %v, repository's command ran: %v; want none, not run", snap.Files, exists(marker))
-	}
+	isolateConfig(t, "[filter \"up\"]\n\tclean = \""+cmd+"\"\n\trequired = true\n")
+	f := newFixture(t)
+	f.commit(map[string]string{"README": "hi\n", ".gitattributes": "README filter=up\n"})
+	f.write("README", "hi\n") // same content, new mtime: status re-cleans it
+	f.recordedWithout(marker)
 }
 
-func TestOverrides(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		list []string
-		want []string
-	}{
-		{"nothing set", nil, []string{"-c", "core.fsmonitor=false"}},
-		{"built-in fsmonitor", []string{"local", "core.fsmonitor\ntrue"}, []string{"-c", "core.fsmonitor=true"}},
-		{"key without a value", []string{"global", "core.fsmonitor"}, []string{"-c", "core.fsmonitor=true"}},
-		{"last fsmonitor wins", []string{"global", "core.fsmonitor\ntrue", "local", "core.fsmonitor\nhook"},
-			[]string{"-c", "core.fsmonitor=false"}},
-		{"user's filter only", []string{"global", "filter.lfs.clean\ngit-lfs clean"}, []string{"-c", "core.fsmonitor=false"}},
-		{"both set the filter", []string{"global", "filter.lfs.clean\ngit-lfs clean -- %f", "local", "filter.lfs.process\nx"},
-			[]string{"-c", "core.fsmonitor=false", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"}},
-		{"git lfs install --local too", []string{"global", "filter.lfs.clean\ngit-lfs clean -- %f", "global", "filter.lfs.required\ntrue",
-			"local", "filter.lfs.clean\nx", "local", "filter.lfs.smudge\nx", "local", "filter.lfs.required\ntrue"},
-			[]string{"-c", "core.fsmonitor=false", "-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "filter.lfs.required=true"}},
+// With filters off, files in Git LFS can look modified when they aren't. git
+// has a pointer in their place, so their lines aren't the command's.
+func TestLFSFilesAreNotCredited(t *testing.T) {
+	isolateConfig(t, "")
+	const pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 4\n"
+	f := newFixture(t)
+	f.commit(map[string]string{"old.csv": pointer})
+	got := f.run(func() {
+		f.commit(map[string]string{"pulled.csv": pointer})
+		f.write("old.csv", "a,b\n")
+		f.write("pulled.csv", "c,d\n")
+		f.write("new.go", "package x\n")
+	})
+	check(t, got, map[string][]string{"new.go": {"package x"}})
+}
+
+func TestBuiltInFsmonitorStaysOn(t *testing.T) {
+	for config, want := range map[string]string{
+		"":                               "false",
+		"[core]\n\tfsmonitor = true\n":   "true",
+		"[core]\n\tfsmonitor\n":          "true",
+		"[core]\n\tfsmonitor = a-hook\n": "false",
 	} {
-		got, err := overrides(strings.Join(append(tt.list, ""), "\x00"))
-		if err != nil || !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("%s: %q, %v; want %q", tt.name, got, err, tt.want)
+		isolateConfig(t, config)
+		opts, err := noCommands(context.Background(), newFixture(t).repo.Root)
+		if want := []string{"-c", "core.fsmonitor=" + want}; err != nil || !reflect.DeepEqual(opts, want) {
+			t.Errorf("%q: %q, %v; want %q", config, opts, err, want)
 		}
 	}
 }

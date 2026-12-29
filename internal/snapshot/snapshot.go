@@ -291,6 +291,7 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 
 	var changes []Change
 	var missing error
+files:
 	for _, path := range sortedKeys(candidates) {
 		if ctx.Err() != nil {
 			return nil, ErrBudget
@@ -321,6 +322,9 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 		if err != nil {
 			return nil, err
 		}
+		if isLFSPointer(preHead) {
+			continue
+		}
 		before := preHead
 		if wasDirty {
 			before = ""
@@ -343,20 +347,19 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 		if st.Head != pre.Head {
 			revs = append([]string{st.Head}, revs...)
 		}
-		lacking := false
 		for _, rev := range revs {
 			content, err := gitShow(ctx, repo.Root, rev, path)
 			if errors.Is(err, errMissingBlob) {
-				missing, lacking = err, true
-				break
+				missing = err
+				continue files
 			}
 			if err != nil {
 				return nil, err
 			}
+			if isLFSPointer(content) {
+				continue files
+			}
 			refs = append(refs, content)
-		}
-		if lacking {
-			continue
 		}
 		if busy {
 			refs = append(refs, conflictMarkers(after))
@@ -400,8 +403,7 @@ func gitShow(ctx context.Context, root, rev, path string) (string, error) {
 	}
 	// A new file is the common case, so its message saves a process.
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && (bytes.Contains(exit.Stderr, []byte("does not exist in")) ||
-		bytes.Contains(exit.Stderr, []byte("exists on disk, but not in"))) {
+	if errors.As(err, &exit) && bytes.Contains(exit.Stderr, []byte("exists on disk, but not in")) {
 		return "", nil
 	}
 	exists := gitCommand(ctx, root, "rev-parse", "-q", "--verify", rev+":"+path).Run() == nil
@@ -572,9 +574,9 @@ func removeOlderThan(dir string, cutoff time.Time) {
 // git status from refreshing the index, which takes index.lock: a git command
 // the agent runs at the same time (parallel tool calls) would fail on it.
 // --ignore-submodules=all also keeps git from running in submodules, whose own
-// config configOverrides doesn't see.
+// config noCommands doesn't see.
 func dirtyPaths(ctx context.Context, root string) ([]string, error) {
-	opts, err := configOverrides(ctx, root)
+	opts, err := noCommands(ctx, root)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ErrBudget

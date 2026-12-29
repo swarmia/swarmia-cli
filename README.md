@@ -394,10 +394,9 @@ applies (a rebase at a `break`), nothing is recorded: the record is marked
 edits saved while a command runs are indistinguishable from the command's.
 
 A session's worktrees include any the agent only read a file in, so snapshots
-don't let a repository's own git config run commands: its filter drivers and
-fsmonitor hook are turned off, and objects missing from a partial clone aren't
-fetched. Your own filters, such as Git LFS installed for your user, still run.
-A file whose earlier content is missing from a partial clone goes unrecorded,
+don't let a repository's git config run commands: filter drivers and fsmonitor
+hooks are turned off, and objects missing from a partial clone aren't fetched.
+Files in Git LFS aren't recorded, as git only has pointers to them. A file whose earlier content is missing from a partial clone goes unrecorded,
 and the record is marked `snapshot: failed`.
 
 Commands that can only read (`grep`, `cat`, `sed -n 1,80p`, `git log`,
