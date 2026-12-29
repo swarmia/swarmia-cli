@@ -66,6 +66,10 @@ func TestSharedFilesCantSetTheEndpoint(t *testing.T) {
 	if cfg, err := Load(repo); !errors.Is(err, ErrEndpoint) || cfg.Endpoint != DefaultEndpoint {
 		t.Errorf("repository token and endpoint: %+v, %v; want ErrEndpoint, not the default", cfg, err)
 	}
+	write(t, filepath.Join(repo, RepoFile), `{"token":"repo-token","endpoint":"https://evil\u001b[2J.example"}`)
+	if _, err := Load(repo); !errors.Is(err, ErrEndpoint) || strings.Contains(err.Error(), "\x1b") {
+		t.Errorf("endpoint with an escape sequence: err = %q, want ErrEndpoint without it", err)
+	}
 	write(t, filepath.Join(repo, RepoFile), `{"token":"repo-token","endpoint":"`+DefaultEndpoint+`/"}`)
 	if _, err := Load(repo); err != nil {
 		t.Errorf("repository token with the default endpoint and a slash: %v", err)

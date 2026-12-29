@@ -618,6 +618,16 @@ func TestNothingIsSentWithARejectedEndpoint(t *testing.T) {
 	if err := sendCmd.RunE(sendCmd, nil); !errors.Is(err, config.ErrEndpoint) {
 		t.Errorf("send = %v, want ErrEndpoint", err)
 	}
+	// The other commands still show what they can.
+	if text := runReportFor(t, false); text == "" {
+		t.Error("report printed nothing")
+	}
+	var out bytes.Buffer
+	configCmd.SetOut(&out)
+	t.Cleanup(func() { configCmd.SetOut(nil) })
+	if err := configCmd.RunE(configCmd, nil); !errors.Is(err, config.ErrEndpoint) || !strings.Contains(out.String(), "prompts: ") {
+		t.Errorf("config = %v, printed %q; want ErrEndpoint after the settings", err, out.String())
+	}
 
 	processBackground = true
 	t.Cleanup(func() {
