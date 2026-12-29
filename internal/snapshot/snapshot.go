@@ -3,11 +3,11 @@
 // content into a small content-addressed store); afterwards it diffs every file
 // that changed and keeps only the lines the command authored.
 //
-// It runs inside agent hooks, so it is built to be cheap: one `git status`
-// per snapshot, and file contents are only re-read when size or mtime changed
-// since the previous snapshot of that worktree. A command may be snapshotted
-// in several worktrees (see Scope), in parallel; each side of a command gets
-// at most Budget, so it delays the agent by that much at worst.
+// It runs inside agent hooks, so it is built to be cheap: one `git config` and
+// one `git status` per snapshot, and file contents are only re-read when size
+// or mtime changed since the previous snapshot of that worktree. A command may
+// be snapshotted in several worktrees (see Scope), in parallel; each side of a
+// command gets at most Budget, so it delays the agent by that much at worst.
 package snapshot
 
 import (
@@ -43,8 +43,8 @@ var ErrBudget = errors.New("snapshot exceeded its time budget")
 var ErrUnknownSource = errors.New("git operation in progress with no known source commit")
 
 // errMissingBlob means a file's content from before the command couldn't be read
-// or stored, or is gone from the store, so what the command authored in that file
-// is unknown.
+// or stored, or is gone from the store, or a version of it in git is missing from
+// a partial clone, so what the command authored in that file is unknown.
 var errMissingBlob = errors.New("a file's content from before the command is missing")
 
 // maxFileSize skips files too large to be hand-written source (bundles,
@@ -314,6 +314,10 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 		after := string(data)
 
 		preHead, err := gitShow(ctx, repo.Root, pre.Head, path)
+		if errors.Is(err, errMissingBlob) {
+			missing = err
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -339,12 +343,20 @@ func (s Store) Changes(ctx context.Context, repo gitrepo.Repo, pre Snapshot) ([]
 		if st.Head != pre.Head {
 			revs = append([]string{st.Head}, revs...)
 		}
+		lacking := false
 		for _, rev := range revs {
 			content, err := gitShow(ctx, repo.Root, rev, path)
+			if errors.Is(err, errMissingBlob) {
+				missing, lacking = err, true
+				break
+			}
 			if err != nil {
 				return nil, err
 			}
 			refs = append(refs, content)
+		}
+		if lacking {
+			continue
 		}
 		if busy {
 			refs = append(refs, conflictMarkers(after))
@@ -371,21 +383,35 @@ func conflictMarkers(content string) string {
 	return strings.Join(out, "\n")
 }
 
-// gitShow returns a file's content at rev: "" if it isn't there. The only
-// error is running out of the budget, since an empty base for a file that
-// does exist would credit the command with all of it.
+// gitShow returns a file's content at rev: "" if it isn't there. It fails when
+// it runs out of the budget, or with errMissingBlob when a partial clone lacks
+// the content, since an empty base for a file that does exist would credit the
+// command with all of it.
 func gitShow(ctx context.Context, root, rev, path string) (string, error) {
 	if rev == "" {
 		return "", nil
 	}
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "show", rev+":"+path).Output()
+	out, err := gitCommand(ctx, root, "show", rev+":"+path).Output()
 	if ctx.Err() != nil {
 		return "", ErrBudget
 	}
-	if err != nil {
+	if err == nil {
+		return string(out), nil
+	}
+	// A new file is the common case, so its message saves a process.
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && (bytes.Contains(exit.Stderr, []byte("does not exist in")) ||
+		bytes.Contains(exit.Stderr, []byte("exists on disk, but not in"))) {
 		return "", nil
 	}
-	return string(out), nil
+	exists := gitCommand(ctx, root, "rev-parse", "-q", "--verify", rev+":"+path).Run() == nil
+	if ctx.Err() != nil {
+		return "", ErrBudget
+	}
+	if exists {
+		return "", errMissingBlob
+	}
+	return "", nil
 }
 
 const (
@@ -545,9 +571,18 @@ func removeOlderThan(dir string, cutoff time.Time) {
 // not ignored ones), relative to the worktree root. --no-optional-locks keeps
 // git status from refreshing the index, which takes index.lock: a git command
 // the agent runs at the same time (parallel tool calls) would fail on it.
+// --ignore-submodules=all also keeps git from running in submodules, whose own
+// config configOverrides doesn't see.
 func dirtyPaths(ctx context.Context, root string) ([]string, error) {
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "--no-optional-locks", "status", "--porcelain=v1", "-z",
-		"--untracked-files=all", "--no-renames", "--ignore-submodules=all").Output()
+	opts, err := configOverrides(ctx, root)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ErrBudget
+		}
+		return nil, err
+	}
+	out, err := gitCommand(ctx, root, append(opts, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+		"--untracked-files=all", "--no-renames", "--ignore-submodules=all")...).Output()
 	if ctx.Err() != nil {
 		return nil, ErrBudget
 	}
