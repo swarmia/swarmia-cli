@@ -397,6 +397,7 @@ to upgrade.
 
 | Status | When | Client behaviour |
 |---|---|---|
+| `3xx` | A redirect. | Follows a `307` or `308` to `https` on the same host and port, at most 3 in a row. Backs off exponentially on any other. |
 | `400` | Body isn't valid gzip or JSON (or not an object), `schema_version` isn't `1`, `cli_version` or `sent_at` is missing or invalid, or `sessions` is empty. | Backs off exponentially (1 min doubling, max 6 h) and retries. |
 | `401` | No `Authorization` header, or the token isn't `swm_cli_` followed by 64+ lowercase hex characters. | Pauses delivery for 6 hours. (`swarmia-cli config` and `send` warn about a malformed token up front.) |
 | `404` / `405` | Any path other than `/cli/sessions`, or any method other than `POST`. | Backs off exponentially (a misconfigured `endpoint`). |

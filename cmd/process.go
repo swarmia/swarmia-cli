@@ -83,6 +83,12 @@ var processCmd = &cobra.Command{
 				logDeliveryError(err)
 				return quietIf(processBackground, err) // not logged again as process_failed
 			}
+		} else if errors.Is(err, config.ErrEndpoint) {
+			if processBackground {
+				errlog.Error("endpoint_rejected", "", err)
+			} else {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %v; nothing will be sent.\n", err)
+			}
 		} else if err != nil && processBackground {
 			errlog.Error("config_unreadable", "", err)
 		}

@@ -87,10 +87,10 @@ The contract is in `docs/ingest-api.md`.
 
 ### Client rules
 
-- **One delivery target per session.** The token and endpoint come from the
-  configuration where the agent was started (its repo, else the nearest
-  directory file), plus the user's file and the environment as always. The
-  whole session goes there; repos' own tokens don't route parts of it
+- **One delivery target per session.** The token comes from the configuration
+  where the agent was started (its repo, else the nearest directory file),
+  plus the user's file and the environment as always; only those two can set
+  the endpoint. The whole session goes there; repos' own tokens don't route parts of it
   elsewhere. A developer belongs to one organization, and several tokens for
   one would only be a source of confusion. (An earlier version split the
   session by each repo's token; it couldn't keep commands and prompts from

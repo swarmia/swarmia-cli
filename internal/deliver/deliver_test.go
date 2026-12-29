@@ -2,9 +2,12 @@ package deliver
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -241,6 +244,80 @@ func TestMissingResultIsRetried(t *testing.T) {
 	Deliver([]*report.Session{a}, o)
 	if a.Delivery == nil || len(srv.sessionsSent()) != 2 {
 		t.Errorf("not retried: delivery=%+v sent=%v", a.Delivery, srv.sessionsSent())
+	}
+}
+
+// A redirect is followed only if it keeps the sessions on the same host, over
+// https and in a POST; otherwise nothing counts as sent.
+func TestRedirects(t *testing.T) {
+	var status, posts, received int
+	var location string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cli/sessions" {
+			posts++
+			w.Header().Set("Location", location)
+			w.WriteHeader(status)
+			return
+		}
+		if body, _ := io.ReadAll(r.Body); r.Method == http.MethodPost && len(body) > 0 && r.Header.Get("Authorization") == "Bearer tok" {
+			received++
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	self, other := httptest.NewTLSServer(handler), httptest.NewTLSServer(handler)
+	defer self.Close()
+	defer other.Close()
+	// The default client, but trusting the test servers' certificate, which is
+	// for example.com, and reaching self for every host but other.
+	transport := self.Client().Transport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != other.Listener.Addr().String() {
+			addr = self.Listener.Addr().String()
+		}
+		return new(net.Dialer).DialContext(ctx, network, addr)
+	}
+	old := http.DefaultTransport
+	http.DefaultTransport = transport
+	defer func() { http.DefaultTransport = old }()
+
+	for _, tc := range []struct {
+		name     string
+		status   int
+		location string
+		follow   bool
+	}{
+		{"308 on the same host", 308, "https://example.com/new", true},
+		{"307 on the same host", 307, "https://example.com/new", true},
+		{"the default port written out", 308, "https://example.com:443/new", true},
+		{"the host in another case", 308, "https://EXAMPLE.com/new", true},
+		{"302 loses the body", 302, "https://example.com/new", false},
+		{"another host", 308, other.URL + "/new", false},
+		{"another port", 308, "https://example.com:8443/new", false},
+		{"http", 308, "http://example.com/new", false},
+		{"loop", 308, "https://example.com/cli/sessions", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, location, posts, received = tc.status, tc.location, 0, 0
+			a := sess("a", true)
+			opts := (&server{srv: self}).opts(t, now)
+			opts.Endpoint = "https://example.com/cli"
+			out, err := Deliver([]*report.Session{a}, opts)
+			if tc.follow {
+				if err != nil || out.Accepted != 1 || received != 1 {
+					t.Errorf("out = %+v, err = %v, received %d; want it delivered", out, err, received)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", tc.status)) {
+				t.Errorf("err = %v, want HTTP %d", err, tc.status)
+			}
+			if out.Sent != 0 || a.Delivery != nil || received != 0 {
+				t.Errorf("out = %+v, delivery = %+v, received %d; want nothing sent", out, a.Delivery, received)
+			}
+			if posts > maxRedirects+1 {
+				t.Errorf("%d requests, want at most %d", posts, maxRedirects+1)
+			}
+		})
 	}
 }
 

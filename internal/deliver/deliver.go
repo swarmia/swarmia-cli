@@ -22,6 +22,7 @@ package deliver
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,7 +30,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,6 +56,7 @@ const (
 	maxBatchSessions = 25
 	maxBatchBytes    = 4 << 20
 	requestTimeout   = 30 * time.Second
+	maxRedirects     = 3
 	maxBackoff       = 6 * time.Hour
 	authBackoff      = 6 * time.Hour
 	// upgradeMemory is how long what the server said about a version is kept;
@@ -203,7 +207,7 @@ func Deliver(sessions []*report.Session, opts Options) (Outcome, error) {
 
 	client := opts.Client
 	if client == nil {
-		client = &http.Client{Timeout: requestTimeout}
+		client = &http.Client{Timeout: requestTimeout, CheckRedirect: checkRedirect}
 	}
 	limit := maxBatchSessions // halved on 413
 	stateChanged := false
@@ -422,6 +426,25 @@ func post(client *http.Client, opts Options, sessions []payload.Payload) ([]Resu
 	default:
 		return nil, nil, &httpError{status: resp.StatusCode, msg: strings.TrimSpace(string(data)), retryAfter: resp.Header.Get("Retry-After")}
 	}
+}
+
+// checkRedirect follows a redirect only to https on the same host, so it can't
+// take the sessions elsewhere. Go turns a POST into a GET without a body for
+// 301, 302 and 303: a 2xx reply to that would mark unsent sessions as received.
+// A redirect it doesn't follow is an error reply like any other.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if req.Method != http.MethodPost || req.URL.Scheme != "https" || hostPort(req.URL) != hostPort(via[0].URL) || len(via) > maxRedirects {
+		return http.ErrUseLastResponse
+	}
+	// Go before 1.27 drops the token if only the case of the host differs.
+	req.Header.Set("Authorization", via[0].Header.Get("Authorization"))
+	return nil
+}
+
+// hostPort is an https URL's host and port in one spelling: lowercase, with
+// the default port written out.
+func hostPort(u *url.URL) string {
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), cmp.Or(u.Port(), "443"))
 }
 
 // displayable makes a server message safe to print in a terminal: control

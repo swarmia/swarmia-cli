@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/swarmia/swarmia-cli/internal/config"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
@@ -209,13 +211,14 @@ func newIngest(t *testing.T) *ingest {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	t.Cleanup(in.srv.Close)
+	t.Setenv("SWARMIA_ENDPOINT", in.srv.URL) // only the user can set it
 	return in
 }
 
 // configure commits a .swarmia.json with token to repo.
-func configure(t *testing.T, repo, endpoint, token string) {
+func configure(t *testing.T, repo, token string) {
 	t.Helper()
-	data, _ := json.Marshal(map[string]string{"token": token, "endpoint": endpoint})
+	data, _ := json.Marshal(map[string]string{"token": token})
 	if err := os.WriteFile(filepath.Join(repo, ".swarmia.json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -230,8 +233,8 @@ func TestSendUsesTheProjectsConfiguration(t *testing.T) {
 	in := newIngest(t)
 	parent := tempDir(t)
 	app, client, oss := newRepoAt(t, filepath.Join(parent, "app")), newRepoAt(t, filepath.Join(parent, "client")), newRepoAt(t, filepath.Join(parent, "oss"))
-	configure(t, app, in.srv.URL, "swm_cli_"+strings.Repeat("a", 64))
-	configure(t, client, in.srv.URL, "swm_cli_"+strings.Repeat("c", 64))
+	configure(t, app, "swm_cli_"+strings.Repeat("a", 64))
+	configure(t, client, "swm_cli_"+strings.Repeat("c", 64))
 	projectIn(t, parent)
 
 	agentWritesAndCommits(t, app, filepath.Join(app, "app.go"), "var app = \"from the agent\"\n")
@@ -259,12 +262,12 @@ func TestSendWithTokenInParentDirectory(t *testing.T) {
 	in := newIngest(t)
 	parent := tempDir(t)
 	dirToken, clientToken := "swm_cli_"+strings.Repeat("d", 64), "swm_cli_"+strings.Repeat("c", 64)
-	data, _ := json.Marshal(map[string]string{"token": dirToken, "endpoint": in.srv.URL})
+	data, _ := json.Marshal(map[string]string{"token": dirToken})
 	if err := os.WriteFile(filepath.Join(parent, ".swarmia.json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, b, client := newRepoAt(t, filepath.Join(parent, "a")), newRepoAt(t, filepath.Join(parent, "b")), newRepoAt(t, filepath.Join(parent, "client"))
-	configure(t, client, in.srv.URL, clientToken)
+	configure(t, client, clientToken)
 	projectIn(t, parent)
 
 	agentWritesAndCommits(t, a, filepath.Join(a, "a.go"), "var a = \"from the agent\"\n")
@@ -453,7 +456,8 @@ func TestBackgroundRunLogsFailedDelivery(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
-	configure(t, repo, srv.URL, "swm_cli_"+strings.Repeat("a", 64))
+	t.Setenv("SWARMIA_ENDPOINT", srv.URL)
+	configure(t, repo, "swm_cli_"+strings.Repeat("a", 64))
 	projectIn(t, repo)
 	agentWritesAndCommits(t, repo, filepath.Join(repo, "app.go"), "var app = \"from the agent\"\n")
 	pushed(t, repo)
@@ -582,3 +586,75 @@ func TestBackgroundRunLogsBrokenConfigOnce(t *testing.T) {
 		t.Errorf("config_unreadable logged %d times over two runs, want once", n)
 	}
 }
+
+// A configuration with a rejected endpoint still holds a token and the default
+// endpoint: neither process nor send may use them.
+func TestNothingIsSentWithARejectedEndpoint(t *testing.T) {
+	var requests int
+	old := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody, Request: r}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = old })
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	agentWritesAndCommits(t, repo, filepath.Join(repo, "app.go"), "var app = \"from the agent\"\n")
+	pushed(t, repo)
+	file := filepath.Join(repo, ".swarmia.json")
+	writeFile(t, file, `{"token":"t","endpoint":"https://staging.example/cli"}`)
+
+	var stderr bytes.Buffer
+	processCmd.SetErr(&stderr)
+	t.Cleanup(func() { processCmd.SetErr(nil) })
+	if err := processCmd.RunE(processCmd, nil); err != nil {
+		t.Errorf("process = %v, want nil", err)
+	}
+	if !strings.Contains(stderr.String(), "nothing will be sent") {
+		t.Errorf("process printed %q, want a warning", stderr.String())
+	}
+	if err := sendCmd.RunE(sendCmd, nil); !errors.Is(err, config.ErrEndpoint) {
+		t.Errorf("send = %v, want ErrEndpoint", err)
+	}
+	// The other commands still show what they can.
+	if text := runReportFor(t, false); text == "" {
+		t.Error("report printed nothing")
+	}
+	var out bytes.Buffer
+	configCmd.SetOut(&out)
+	t.Cleanup(func() { configCmd.SetOut(nil) })
+	if err := configCmd.RunE(configCmd, nil); !errors.Is(err, config.ErrEndpoint) || !strings.Contains(out.String(), "prompts: ") {
+		t.Errorf("config = %v, printed %q; want ErrEndpoint after the settings", err, out.String())
+	}
+
+	processBackground = true
+	t.Cleanup(func() {
+		processBackground = false
+		errlog.Setup("", "", "")
+		debug.SetCrashOutput(nil, debug.CrashOptions{})
+	})
+	if err := processCmd.RunE(processCmd, nil); err != nil {
+		t.Errorf("process --background = %v, want nil", err)
+	}
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged, _ := os.ReadFile(errlog.Path(state))
+	if !strings.Contains(string(logged), " endpoint_rejected: ") || strings.Contains(string(logged), "config_unreadable") {
+		t.Errorf("error log = %q, want endpoint_rejected", logged)
+	}
+	if requests != 0 {
+		t.Errorf("%d request(s) made, want none", requests)
+	}
+
+	// The session was there to send: the token alone delivers it.
+	writeFile(t, file, `{"token":"t"}`)
+	if err := sendCmd.RunE(sendCmd, nil); err != nil || requests != 1 {
+		t.Errorf("send with a usable configuration: %v, %d request(s), want 1", err, requests)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
