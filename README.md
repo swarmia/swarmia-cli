@@ -77,7 +77,7 @@ as a budget:
 | Hook | Typical cost |
 |---|---|
 | Prompts, edits, reads and other tool calls | ~5–7 ms per event: an append to a local file, a read of `.git/HEAD` and of a few environment variables, with no `git` process |
-| Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side, or ~7 ms while a worktree is skipped because its snapshots got nowhere in that time (see below) |
+| Shell commands (Bash) | read-only ones (`grep`, `cat`, `sed -n`, `git log`, …): like other tool calls; the rest: one `git config` and one `git status` before and after, for the snapshot: ~35 ms per command in a small repository, ~140 ms in a 14k-file one, at most 500 ms per side, or ~7 ms while a worktree is skipped because its snapshots got nowhere in that time (see below) |
 | Session end, and a turn end at most every 15 minutes | starts the background run and returns immediately |
 
 - Anything heavier — folding the log, matching edits to commits, delivery,
@@ -392,6 +392,12 @@ If the command leaves such an operation stopped without naming the commit it
 applies (a rebase at a `break`), nothing is recorded: the record is marked
 `snapshot: git-operation`. Files over 1 MB and binary files are skipped; human
 edits saved while a command runs are indistinguishable from the command's.
+
+A session's worktrees include any the agent only read a file in, so snapshots
+don't let a repository's git config run commands: filter drivers and fsmonitor
+hooks are turned off, and objects missing from a partial clone aren't fetched.
+Files in Git LFS aren't recorded, as git only has pointers to them. A file whose earlier content is missing from a partial clone goes unrecorded,
+and the record is marked `snapshot: failed`.
 
 Commands that can only read (`grep`, `cat`, `sed -n 1,80p`, `git log`,
 `gh pr view`, …, recognized conservatively: no redirections to files, command
