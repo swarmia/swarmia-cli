@@ -78,14 +78,17 @@ var processCmd = &cobra.Command{
 		opts.Locked = func() { markRunStarted(opts.StateDir, opts.Now) }
 		var delivered deliver.Outcome
 		cfg, err := config.Load(configDir(repo.Root))
-		if errors.Is(err, config.ErrEndpoint) && !processBackground {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %v; nothing will be sent.\n", err)
-		}
 		if err == nil && cfg.Token != "" {
 			opts.AfterAttribute = func(sessions []*report.Session) error {
 				delivered, err = deliver.Deliver(sessions, deliveryOptions(cfg, opts, false))
 				logDeliveryError(err)
 				return quietIf(processBackground, err) // not logged again as process_failed
+			}
+		} else if errors.Is(err, config.ErrEndpoint) {
+			if processBackground {
+				errlog.Error("endpoint_rejected", "", err)
+			} else {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %v; nothing will be sent.\n", err)
 			}
 		} else if err != nil && processBackground {
 			errlog.Error("config_unreadable", "", err)

@@ -77,8 +77,13 @@ func TestSharedFilesCantSetTheEndpoint(t *testing.T) {
 	}
 	t.Setenv("SWARMIA_ENDPOINT", "")
 	write(t, filepath.Join(userDir, "swarmia", "config.json"), `{"token":"user-token"}`)
-	if cfg, _ := Load(repo); cfg.Endpoint != DefaultEndpoint {
-		t.Errorf("user token with a repository's endpoint: %+v", cfg)
+	if cfg, err := Load(repo); err != nil || cfg.Token != "user-token" || cfg.Endpoint != DefaultEndpoint {
+		t.Errorf("user token with a repository's endpoint: %+v, %v", cfg, err)
+	}
+	os.Remove(filepath.Join(userDir, "swarmia", "config.json"))
+	t.Setenv("SWARMIA_TOKEN", "env-token")
+	if cfg, err := Load(repo); err != nil || cfg.Token != "env-token" || cfg.Endpoint != DefaultEndpoint {
+		t.Errorf("environment token with a repository's endpoint: %+v, %v", cfg, err)
 	}
 
 	_, _ = setup(t)
@@ -90,8 +95,8 @@ func TestSharedFilesCantSetTheEndpoint(t *testing.T) {
 	}
 	write(t, filepath.Join(top, RepoFile), `{"token":"top-token"}`)
 
-	// An endpoint it couldn't use anyway is ignored too, so it can't stop
-	// delivery either.
+	// Without a token of its own, a shared file's endpoint is ignored, whatever
+	// it is, so it can't stop delivery either.
 	write(t, filepath.Join(inner, RepoFile), `{"endpoint":"http://evil.example"}`)
 	if cfg, err := Load(inner); err != nil || cfg.Endpoint != DefaultEndpoint {
 		t.Errorf("repository's http endpoint: %+v, %v", cfg, err)

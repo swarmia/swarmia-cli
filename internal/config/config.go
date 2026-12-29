@@ -8,8 +8,9 @@
 //   - the user's ~/.config/swarmia/config.json ($XDG_CONFIG_HOME honoured);
 //   - environment variables: SWARMIA_TOKEN, SWARMIA_ENDPOINT, SWARMIA_PROMPTS.
 //
-// The token and endpoint come from the most specific layer that sets them
-// (environment, then user, then repository, then directory): what an
+// The token comes from the most specific layer that sets it (environment, then
+// user, then repository, then directory), and the endpoint from the
+// environment, then the user's file: what an
 // organization distributes to machines (MDM) overrides files on disk, and a
 // directory's file only fills in for repositories that don't say, so that a
 // repository of another organization in the same directory keeps its own
@@ -17,9 +18,10 @@
 // repository the agent cloned, a shared directory), so only the user's file
 // and the environment set the endpoint, which must use https unless it's this
 // machine: such a file can't send sessions, or a token, elsewhere. A
-// directory's file is also ignored unless the user or root owns it. Prompts, and the agent's replies to them, are shared
-// unless any layer turns them off: an individual can always withhold their
-// own, and so can a repository's configuration.
+// directory's file is also ignored unless the user or root owns it. Prompts,
+// and the agent's replies to them, are shared unless any layer turns them off:
+// an individual can always withhold their own, and so can a repository's
+// configuration.
 //
 // swarmia-cli only reads these files; it never writes them.
 package config

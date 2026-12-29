@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/swarmia/swarmia-cli/internal/config"
 	"github.com/swarmia/swarmia-cli/internal/deliver"
 	"github.com/swarmia/swarmia-cli/internal/errlog"
 	"github.com/swarmia/swarmia-cli/internal/events"
@@ -584,3 +586,69 @@ func TestBackgroundRunLogsBrokenConfigOnce(t *testing.T) {
 		t.Errorf("config_unreadable logged %d times over two runs, want once", n)
 	}
 }
+
+// A configuration with a rejected endpoint still holds a token and the default
+// endpoint: neither process nor send may use them.
+func TestNothingIsSentWithARejectedEndpoint(t *testing.T) {
+	var requests int
+	old := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody, Request: r}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = old })
+	repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
+	projectIn(t, repo)
+	agentWritesAndCommits(t, repo, filepath.Join(repo, "app.go"), "var app = \"from the agent\"\n")
+	pushed(t, repo)
+	file := filepath.Join(repo, ".swarmia.json")
+	if err := os.WriteFile(file, []byte(`{"token":"t","endpoint":"https://staging.example/cli"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	processCmd.SetErr(&stderr)
+	t.Cleanup(func() { processCmd.SetErr(nil) })
+	if err := processCmd.RunE(processCmd, nil); err != nil {
+		t.Errorf("process = %v, want nil", err)
+	}
+	if !strings.Contains(stderr.String(), "nothing will be sent") {
+		t.Errorf("process printed %q, want a warning", stderr.String())
+	}
+	if err := sendCmd.RunE(sendCmd, nil); !errors.Is(err, config.ErrEndpoint) {
+		t.Errorf("send = %v, want ErrEndpoint", err)
+	}
+
+	processBackground = true
+	t.Cleanup(func() {
+		processBackground = false
+		errlog.Setup("", "", "")
+		debug.SetCrashOutput(nil, debug.CrashOptions{})
+	})
+	if err := processCmd.RunE(processCmd, nil); err != nil {
+		t.Errorf("process --background = %v, want nil", err)
+	}
+	state, err := repoStateDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged, _ := os.ReadFile(errlog.Path(state))
+	if !strings.Contains(string(logged), " endpoint_rejected: ") || strings.Contains(string(logged), "config_unreadable") {
+		t.Errorf("error log = %q, want endpoint_rejected", logged)
+	}
+	if requests != 0 {
+		t.Errorf("%d request(s) made, want none", requests)
+	}
+
+	// The session was there to send: the token alone delivers it.
+	if err := os.WriteFile(file, []byte(`{"token":"t"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sendCmd.RunE(sendCmd, nil); err != nil || requests != 1 {
+		t.Errorf("send with a usable configuration: %v, %d request(s), want 1", err, requests)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
