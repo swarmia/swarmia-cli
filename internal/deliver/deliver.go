@@ -436,6 +436,8 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	if req.Method != http.MethodPost || req.URL.Scheme != "https" || hostPort(req.URL) != hostPort(via[0].URL) || len(via) > maxRedirects {
 		return http.ErrUseLastResponse
 	}
+	// Go before 1.27 drops the token if only the case of the host differs.
+	req.Header.Set("Authorization", via[0].Header.Get("Authorization"))
 	return nil
 }
 
