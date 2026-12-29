@@ -248,46 +248,45 @@ func TestMissingResultIsRetried(t *testing.T) {
 // A redirect is followed only if it keeps the sessions on the same host, over
 // https and in a POST; otherwise nothing counts as sent.
 func TestRedirects(t *testing.T) {
+	var status, posts, received int
+	var location string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cli/sessions" {
+			posts++
+			w.Header().Set("Location", location)
+			w.WriteHeader(status)
+			return
+		}
+		if body, _ := io.ReadAll(r.Body); r.Method == http.MethodPost && len(body) > 0 && r.Header.Get("Authorization") == "Bearer tok" {
+			received++
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	self, other := httptest.NewTLSServer(handler), httptest.NewTLSServer(handler)
+	defer self.Close()
+	defer other.Close()
+	// The default client, but trusting the test servers' certificate.
+	old := http.DefaultTransport
+	http.DefaultTransport = self.Client().Transport
+	defer func() { http.DefaultTransport = old }()
+
 	for _, tc := range []struct {
 		name     string
 		status   int
-		location func(self, other, plain string) string
+		location string
 		follow   bool
 	}{
-		{"308 on the same host", 308, func(self, _, _ string) string { return self + "/new" }, true},
-		{"307 on the same host", 307, func(self, _, _ string) string { return self + "/new" }, true},
-		{"302 loses the body", 302, func(self, _, _ string) string { return self + "/new" }, false},
-		{"another host", 308, func(_, other, _ string) string { return other + "/new" }, false},
-		{"http", 308, func(_, _, plain string) string { return plain + "/new" }, false},
-		{"loop", 308, func(self, _, _ string) string { return self + "/cli/sessions" }, false},
+		{"308 on the same host", 308, self.URL + "/new", true},
+		{"307 on the same host", 307, self.URL + "/new", true},
+		{"302 loses the body", 302, self.URL + "/new", false},
+		{"another host", 308, other.URL + "/new", false},
+		{"http", 308, strings.Replace(self.URL, "https:", "http:", 1) + "/new", false},
+		{"loop", 308, self.URL + "/cli/sessions", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var location string
-			var posts, received int
-			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/cli/sessions" {
-					posts++
-					w.Header().Set("Location", location)
-					w.WriteHeader(tc.status)
-					return
-				}
-				if body, _ := io.ReadAll(r.Body); r.Method == http.MethodPost && len(body) > 0 && r.Header.Get("Authorization") == "Bearer tok" {
-					received++
-				}
-				w.WriteHeader(http.StatusAccepted)
-			})
-			self, other := httptest.NewTLSServer(handler), httptest.NewTLSServer(handler)
-			defer self.Close()
-			defer other.Close()
-			location = tc.location(self.URL, other.URL, strings.Replace(self.URL, "https:", "http:", 1))
-			// The default client, but trusting the test servers' certificate.
-			old := http.DefaultTransport
-			http.DefaultTransport = self.Client().Transport
-			defer func() { http.DefaultTransport = old }()
-
-			opts := (&server{srv: self}).opts(t, now)
+			status, location, posts, received = tc.status, tc.location, 0, 0
 			a := sess("a", true)
-			out, err := Deliver([]*report.Session{a}, opts)
+			out, err := Deliver([]*report.Session{a}, (&server{srv: self}).opts(t, now))
 			if tc.follow {
 				if err != nil || out.Accepted != 1 || received != 1 {
 					t.Errorf("out = %+v, err = %v, received %d; want it delivered", out, err, received)

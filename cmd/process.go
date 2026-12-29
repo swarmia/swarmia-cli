@@ -77,8 +77,7 @@ var processCmd = &cobra.Command{
 		}()
 		opts.Locked = func() { markRunStarted(opts.StateDir, opts.Now) }
 		var delivered deliver.Outcome
-		cfg, err := config.Load(configDir(repo.Root))
-		if err == nil && cfg.Token != "" {
+		if cfg, err := config.Load(configDir(repo.Root)); err == nil && cfg.Token != "" {
 			opts.AfterAttribute = func(sessions []*report.Session) error {
 				delivered, err = deliver.Deliver(sessions, deliveryOptions(cfg, opts, false))
 				logDeliveryError(err)

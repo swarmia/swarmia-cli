@@ -602,9 +602,7 @@ func TestNothingIsSentWithARejectedEndpoint(t *testing.T) {
 	agentWritesAndCommits(t, repo, filepath.Join(repo, "app.go"), "var app = \"from the agent\"\n")
 	pushed(t, repo)
 	file := filepath.Join(repo, ".swarmia.json")
-	if err := os.WriteFile(file, []byte(`{"token":"t","endpoint":"https://staging.example/cli"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, file, `{"token":"t","endpoint":"https://staging.example/cli"}`)
 
 	var stderr bytes.Buffer
 	processCmd.SetErr(&stderr)
@@ -651,9 +649,7 @@ func TestNothingIsSentWithARejectedEndpoint(t *testing.T) {
 	}
 
 	// The session was there to send: the token alone delivers it.
-	if err := os.WriteFile(file, []byte(`{"token":"t"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, file, `{"token":"t"}`)
 	if err := sendCmd.RunE(sendCmd, nil); err != nil || requests != 1 {
 		t.Errorf("send with a usable configuration: %v, %d request(s), want 1", err, requests)
 	}

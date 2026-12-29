@@ -10,18 +10,17 @@
 //
 // The token comes from the most specific layer that sets it (environment, then
 // user, then repository, then directory), and the endpoint from the
-// environment, then the user's file: what an
-// organization distributes to machines (MDM) overrides files on disk, and a
-// directory's file only fills in for repositories that don't say, so that a
-// repository of another organization in the same directory keeps its own
-// token. A repository's or directory's file may come from someone else (a
-// repository the agent cloned, a shared directory), so only the user's file
-// and the environment set the endpoint, which must use https unless it's this
-// machine: such a file can't send sessions, or a token, elsewhere. A
-// directory's file is also ignored unless the user or root owns it. Prompts,
-// and the agent's replies to them, are shared unless any layer turns them off:
-// an individual can always withhold their own, and so can a repository's
-// configuration.
+// environment, then the user's file: what an organization distributes to
+// machines (MDM) overrides files on disk, and a directory's file only fills in
+// for repositories that don't say, so that a repository of another
+// organization in the same directory keeps its own token. A repository's or
+// directory's file may come from someone else (a repository the agent cloned,
+// a shared directory), so only the user's file and the environment set the
+// endpoint, which must use https unless it's this machine: such a file can't
+// send sessions, or a token, elsewhere. A directory's file is also ignored
+// unless the user or root owns it. Prompts, and the agent's replies to them,
+// are shared unless any layer turns them off: an individual can always
+// withhold their own, and so can a repository's configuration.
 //
 // swarmia-cli only reads these files; it never writes them.
 package config
@@ -124,9 +123,10 @@ func Load(dir string) (Config, error) {
 	}
 	layers = append(layers, layer{"environment", env, false})
 
+	var paired string // the endpoint in the file the token comes from
 	for _, l := range layers {
 		if l.file.Token != "" {
-			cfg.Token, cfg.TokenSource = l.file.Token, l.name
+			cfg.Token, cfg.TokenSource, paired = l.file.Token, l.name, l.file.Endpoint
 		}
 	}
 	for _, l := range layers {
@@ -138,15 +138,12 @@ func Load(dir string) (Config, error) {
 			cfg.Prompts, cfg.PromptsSource = false, l.name
 		}
 	}
-	for _, l := range layers {
-		// A file pairing its token with an endpoint meant it for that endpoint:
-		// send nowhere rather than to the default. Quoted, as the file may hold
-		// terminal escape sequences.
-		if l.shared && l.name == cfg.TokenSource && l.file.Endpoint != "" &&
-			strings.TrimRight(l.file.Endpoint, "/") != DefaultEndpoint && cfg.EndpointSource == "default" {
-			return cfg, fmt.Errorf("%w %q (%s): only your user config or SWARMIA_ENDPOINT can set it",
-				ErrEndpoint, l.file.Endpoint, l.name)
-		}
+	// A shared file pairing its token with an endpoint meant it for that endpoint:
+	// send nowhere rather than to the default. Quoted, as the file may hold
+	// terminal escape sequences.
+	if cfg.EndpointSource == "default" && paired != "" && strings.TrimRight(paired, "/") != DefaultEndpoint {
+		return cfg, fmt.Errorf("%w %q (%s): only your user config or SWARMIA_ENDPOINT can set it",
+			ErrEndpoint, paired, cfg.TokenSource)
 	}
 	if err := checkEndpoint(cfg.Endpoint); err != nil {
 		return cfg, fmt.Errorf("%w %q (%s): %v", ErrEndpoint, cfg.Endpoint, cfg.EndpointSource, err)
@@ -232,18 +229,12 @@ var ErrEndpoint = errors.New("can't send to endpoint")
 // checkEndpoint requires https, except to this machine (a local test server).
 func checkEndpoint(endpoint string) error {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("not an http(s) URL")
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return errors.New("not an http(s) URL")
 	}
-	switch u.Scheme {
-	case "https":
-		return nil
-	case "http":
-		host := u.Hostname()
-		if ip := net.ParseIP(host); strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback()) {
-			return nil
-		}
-		return fmt.Errorf("must use https")
+	host := u.Hostname()
+	if u.Scheme == "http" && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+		return errors.New("must use https")
 	}
-	return fmt.Errorf("not an http(s) URL")
+	return nil
 }

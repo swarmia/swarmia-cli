@@ -90,7 +90,7 @@ func TestSharedFilesCantSetTheEndpoint(t *testing.T) {
 		t.Errorf("environment token with a repository's endpoint: %+v, %v", cfg, err)
 	}
 
-	_, _ = setup(t)
+	setup(t)
 	top := t.TempDir()
 	write(t, filepath.Join(top, RepoFile), `{"token":"top-token","endpoint":"https://top.example"}`)
 	inner := mkRepo(t, filepath.Join(top, "inner"))

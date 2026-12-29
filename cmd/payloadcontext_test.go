@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -17,9 +16,7 @@ func TestRepoPromptsWithAnUnusableEndpoint(t *testing.T) {
 		`{"token":`: false,
 	} {
 		repo := newRepoAt(t, filepath.Join(tempDir(t), "app"))
-		if err := os.WriteFile(filepath.Join(repo, ".swarmia.json"), []byte(file), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeFile(t, filepath.Join(repo, ".swarmia.json"), file)
 		if got := payloadContext(config.Config{Prompts: true}).Repo(repo).Prompts; got != want {
 			t.Errorf("%s: prompts %v, want %v", file, got, want)
 		}

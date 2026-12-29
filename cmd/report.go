@@ -315,7 +315,7 @@ func payloadContext(cfg config.Config) payload.Context {
 			Slug:        payload.RepoSlug(gitOutput(root, "remote", "get-url", "origin"), sshHostName),
 			AuthorEmail: authorEmail(root),
 		}
-		// A broken config withholds them; one that only can't send is complete.
+		// A broken config withholds them; with ErrEndpoint, the config is complete.
 		if cfg, err := config.Load(root); err == nil || errors.Is(err, config.ErrEndpoint) {
 			ri.Prompts = cfg.Prompts
 		}
