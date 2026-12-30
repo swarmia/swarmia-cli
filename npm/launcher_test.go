@@ -65,6 +65,51 @@ func installNpm(t *testing.T, repo, launcher string) string {
 	return bin
 }
 
+// installNpmGlobal lays out what npm install -g --prefix usr installs in repo,
+// and returns the platform binary's real path.
+func installNpmGlobal(t *testing.T, repo, launcher string) string {
+	bin := installNpm(t, filepath.Join(repo, "usr", "lib"), launcher)
+	symlink(t, "../lib/node_modules/@swarmia/cli/bin/swarmia-cli", filepath.Join(repo, "usr", "bin", "swarmia-cli"))
+	return bin
+}
+
+// installNpmNested lays out npm nesting the platform package under
+// @swarmia/cli, and returns the platform binary's real path.
+func installNpmNested(t *testing.T, repo, launcher string) string {
+	pkg := filepath.Join(repo, "node_modules", "@swarmia", "cli")
+	write(t, filepath.Join(pkg, "bin", "swarmia-cli"), launcher)
+	bin := filepath.Join(pkg, "node_modules", "@swarmia", "cli-linux-x64", "bin", "swarmia-cli")
+	write(t, bin, fakeBinary)
+	return bin
+}
+
+// installNpmLinked adds an absolute symlink to node_modules/.bin's own symlink
+// to what npm installs, and returns the platform binary's real path.
+func installNpmLinked(t *testing.T, repo, launcher string) string {
+	bin := installNpm(t, repo, launcher)
+	symlink(t, filepath.Join(repo, "node_modules", ".bin", "swarmia-cli"), filepath.Join(repo, "tools", "bin", "swarmia-cli"))
+	return bin
+}
+
+// installNpmCopied is what npm installs after a copy that follows symlinks
+// (cp -L), and returns the platform binary's real path.
+func installNpmCopied(t *testing.T, repo, launcher string) string {
+	bin := installNpm(t, repo, launcher)
+	shim := filepath.Join(repo, "node_modules", ".bin", "swarmia-cli")
+	if err := os.Remove(shim); err != nil {
+		t.Fatal(err)
+	}
+	write(t, shim, launcher)
+	return bin
+}
+
+// writeDecoy adds a file to repo that the launcher must never run: "../../"
+// from node_modules/.bin (or usr/bin) is repo, where anyone who can commit to
+// a repository could put one.
+func writeDecoy(t *testing.T, repo string) {
+	write(t, filepath.Join(repo, "cli-linux-x64", "bin", "swarmia-cli"), fakeBinary)
+}
+
 // TestLauncher checks the launcher runs the platform binary by its real,
 // clean path (macOS 27 breaks TLS in a binary started through a symlink
 // followed by "..", which pnpm's layout gives), and leaves everything else as
@@ -86,6 +131,10 @@ func TestLauncher(t *testing.T) {
 		{"pnpm", installPnpm, "node_modules/@swarmia/cli/bin/swarmia-cli"},
 		{"npm", installNpm, "node_modules/@swarmia/cli/bin/swarmia-cli"},
 		{"npm .bin", installNpm, "node_modules/.bin/swarmia-cli"},
+		{"npm nested", installNpmNested, "node_modules/@swarmia/cli/bin/swarmia-cli"},
+		{"link to npm .bin", installNpmLinked, "tools/bin/swarmia-cli"},
+		{"copied npm .bin", installNpmCopied, "node_modules/.bin/swarmia-cli"},
+		{"npm global", installNpmGlobal, "usr/bin/swarmia-cli"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp, err := filepath.EvalSymlinks(t.TempDir())
@@ -94,6 +143,7 @@ func TestLauncher(t *testing.T) {
 			}
 			repo := filepath.Join(tmp, "a repo") // a space, as in real paths
 			bin := tc.install(t, repo, string(launcher))
+			writeDecoy(t, repo)
 			// The working directory is reached through a symlink, which the
 			// binary must still see it by.
 			if err := os.MkdirAll(filepath.Join(repo, "src"), 0o755); err != nil {
@@ -121,6 +171,9 @@ func TestLauncher(t *testing.T) {
 					})
 				}
 			}
+			t.Run("bare name", func(t *testing.T) {
+				testRun(t, "sh", "swarmia-cli", filepath.Dir(filepath.Join(cwd, tc.run)), bin)
+			})
 		})
 	}
 }
@@ -210,6 +263,7 @@ func TestLauncherNoPlatformPackage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeDecoy(t, filepath.Join(tmp, "repo"))
 	modules := filepath.Join(tmp, "repo", "node_modules")
 	write(t, filepath.Join(modules, "@swarmia", "cli", "bin", "swarmia-cli"), string(launcher))
 	symlink(t, "../@swarmia/cli/bin/swarmia-cli", filepath.Join(modules, ".bin", "swarmia-cli"))
