@@ -9,21 +9,23 @@
 # POSIX sh rather than Node (~85 ms to start), and its common path forks no
 # process at all: no $(...), no uname, no dirname.
 
-# find_in <dir> <platforms>: look for an installed platform package relative to
-# <dir> (where this script was invoked from, or where it really lives), trying
-# <platforms> in order. Sets $count to the number of platforms found and
-# $first to the first one's binary.
-#   <dir>/../../cli-<p>                     the script's own bin/ dir: npm (hoisted,
-#                                           global) and pnpm keep the packages side by side
-#   <dir>/../@swarmia/cli-<p>               npm's node_modules/.bin
-#   <dir>/../node_modules/@swarmia/cli-<p>  npm nesting it under @swarmia/cli
+# find_in <platforms>: look for an installed platform package relative to $dir,
+# this script's bin/ directory, trying <platforms> in order. Sets $count to the
+# number of platforms found and $first to the first one's binary. Every path
+# names node_modules/@swarmia, so that a wrong $dir can't lead to a file
+# committed to the repository.
+#   $dir/../../../../node_modules/@swarmia/cli-<p>  npm (hoisted, global) and pnpm keep
+#                                                   the packages side by side
+#   $dir/../node_modules/@swarmia/cli-<p>           npm nesting it under @swarmia/cli
+#   $dir/../../node_modules/@swarmia/cli-<p>        node_modules/.bin, when this is a copy
+#                                                   there rather than a symlink
 find_in() {
   count=0
   first=
-  for p in $2; do
-    for b in "$1/../../cli-$p/bin/swarmia-cli" \
-      "$1/../@swarmia/cli-$p/bin/swarmia-cli" \
-      "$1/../node_modules/@swarmia/cli-$p/bin/swarmia-cli"; do
+  for p in $1; do
+    for b in "$dir/../../../../node_modules/@swarmia/cli-$p/bin/swarmia-cli" \
+      "$dir/../node_modules/@swarmia/cli-$p/bin/swarmia-cli" \
+      "$dir/../../node_modules/@swarmia/cli-$p/bin/swarmia-cli"; do
       if [ -x "$b" ]; then
         count=$((count + 1))
         [ -n "$first" ] || first=$b
@@ -33,25 +35,21 @@ find_in() {
   done
 }
 
-all="darwin-arm64 darwin-x64 linux-arm64 linux-x64"
-
-dir=${0%/*}
-[ "$dir" = "$0" ] && dir=.
-find_in "$dir" "$all"
-
-if [ "$count" -eq 0 ]; then
-  # Not next to how we were invoked: follow symlinks to the real script.
-  self=$0
-  while [ -L "$self" ]; do
-    link=$(readlink "$self")
-    case $link in
-      /*) self=$link ;;
-      *) self=${self%/*}/$link ;;
-    esac
-  done
-  dir=${self%/*}
-  find_in "$dir" "$all"
-fi
+# Follow symlinks to the real script first: npm's node_modules/.bin has one.
+# Hooks normally call the script itself, so this forks nothing for them.
+case $0 in
+  */*) self=$0 ;;
+  *) self=./$0 ;;
+esac
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=${self%/*}/$link ;;
+  esac
+done
+dir=${self%/*}
+find_in "darwin-arm64 darwin-x64 linux-arm64 linux-x64"
 
 if [ "$count" -gt 1 ]; then
   # Several platforms installed (rare): prefer the host's own.
@@ -62,7 +60,7 @@ if [ "$count" -gt 1 ]; then
     Linux-x86_64) want=linux-x64 ;;
     *) want= ;;
   esac
-  find_in "$dir" "$want"
+  find_in "$want"
 fi
 
 if [ "$count" -gt 0 ]; then
